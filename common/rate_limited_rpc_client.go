@@ -1,6 +1,8 @@
 package common
 
 import (
+	"context"
+	"crypto/tls"
 	"encoding/json"
 	"io"
 	"net"
@@ -45,7 +47,7 @@ func (t *RateLimitLoggingTransport) RoundTrip(req *http.Request) (*http.Response
 
 	h := resp.Header
 	logger.Warn("request rate limited (429)",
-		"method", RequestMethodName(req),
+		"method", requestLogName(req),
 		"host", req.URL.Host,
 		"limit", h.Get("X-Ratelimit-Limit"),
 		"remaining", h.Get("X-Ratelimit-Remaining"),
@@ -54,6 +56,32 @@ func (t *RateLimitLoggingTransport) RoundTrip(req *http.Request) (*http.Response
 	)
 
 	return resp, nil
+}
+
+type routeLabelKey struct{}
+
+// WithRouteLabel returns a context that names the route of the requests made with it, such as
+// "GET /address/:addr/utxo". The 429 report logs the label instead of the URL path: the path of
+// a hosted API usually carries the API key.
+func WithRouteLabel(ctx context.Context, label string) context.Context {
+	return context.WithValue(ctx, routeLabelKey{}, label)
+}
+
+// requestLogName names a request for the 429 report without ever including the URL path or
+// query, which can hold credentials: the JSON-RPC method(s), else the route label the caller
+// set with WithRouteLabel, else only the HTTP method.
+func requestLogName(req *http.Request) string {
+	if req.Method == http.MethodPost {
+		if method := jsonRPCMethodFromRequest(req); method != "" {
+			return method
+		}
+	}
+
+	if label, ok := req.Context().Value(routeLabelKey{}).(string); ok && label != "" {
+		return label
+	}
+
+	return req.Method
 }
 
 // RequestMethodName names the call a request makes, for logs and per-method limits: the
@@ -141,14 +169,16 @@ func (t *RateLimitedTransport) RoundTrip(req *http.Request) (*http.Response, err
 
 const (
 	// Fail fast so indexer routines do not block for long when a node goes dark.
-	defaultHTTPTimeout         = 15 * time.Second
-	defaultHTTPKeepAlive       = 30 * time.Second
-	defaultMaxIdleConnsPerHost = 100
+	defaultHTTPTimeout           = 15 * time.Second
+	defaultHTTPKeepAlive         = 30 * time.Second
+	defaultMaxIdleConnsPerHost   = 100
+	defaultResponseHeaderTimeout = 10 * time.Second
 )
 
 // newRPCHTTPTransport builds the HTTP transport every third-party client uses.
-func newRPCHTTPTransport() *http.Transport {
+func newRPCHTTPTransport(tlsCfg *tls.Config, responseHeaderTimeout time.Duration) *http.Transport {
 	return &http.Transport{
+		TLSClientConfig:     tlsCfg,
 		IdleConnTimeout:     defaultHTTPTimeout,
 		MaxIdleConns:        defaultMaxIdleConnsPerHost,
 		MaxConnsPerHost:     defaultMaxIdleConnsPerHost,
@@ -160,7 +190,7 @@ func newRPCHTTPTransport() *http.Transport {
 		}).DialContext,
 		ForceAttemptHTTP2:     true,
 		TLSHandshakeTimeout:   10 * time.Second,
-		ResponseHeaderTimeout: 10 * time.Second,
+		ResponseHeaderTimeout: responseHeaderTimeout,
 	}
 }
 
@@ -171,8 +201,26 @@ func NewRateLimitedHTTPClient(rps int, logger hclog.Logger) *http.Client {
 	return &http.Client{
 		Timeout: defaultHTTPTimeout,
 		Transport: &RateLimitLoggingTransport{
-			Base:   NewRateLimitedTransport(newRPCHTTPTransport(), rps),
+			Base:   NewRateLimitedTransport(newRPCHTTPTransport(nil, defaultResponseHeaderTimeout), rps),
 			Logger: logger,
 		},
+	}
+}
+
+// NewHTTPClient is NewRateLimitedHTTPClient with the settings a backend that sets its own
+// per-attempt timeouts needs: tlsCfg for the connection (nil for the defaults), a client-wide
+// timeout (0 for none, the caller's contexts then bound every request) and no limit when
+// rps <= 0. Redirects are not followed: the 3xx response is returned, so credentials are never
+// sent to another host. Every 429 is logged without the URL path.
+func NewHTTPClient(rps int, tlsCfg *tls.Config, timeout time.Duration, logger hclog.Logger) *http.Client {
+	var base http.RoundTripper = newRPCHTTPTransport(tlsCfg, timeout)
+	if rps > 0 {
+		base = NewRateLimitedTransport(base, rps)
+	}
+
+	return &http.Client{
+		Timeout:       timeout,
+		Transport:     &RateLimitLoggingTransport{Base: base, Logger: logger},
+		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
 	}
 }

@@ -13,11 +13,16 @@ import (
 	"time"
 
 	"github.com/btcsuite/btcd/wire/v2"
+	"github.com/hashicorp/go-hclog"
 	"github.com/stretchr/testify/require"
 
 	"github.com/Ethernal-Tech/bitcoin-infrastructure/common"
 	"github.com/Ethernal-Tech/bitcoin-infrastructure/provider"
 )
+
+type writerFunc func(p []byte) (int, error)
+
+func (f writerFunc) Write(p []byte) (int, error) { return f(p) }
 
 type esploraReq struct {
 	Method string
@@ -479,47 +484,52 @@ func TestEsploraContext(t *testing.T) {
 
 		var calls atomic.Int32
 
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+
 		srv := httptest.NewServer(http.HandlerFunc(func(_ http.ResponseWriter, r *http.Request) {
 			calls.Add(1)
+			cancel() // the cancellation happens while the request is in flight
 
-			select {
-			case <-r.Context().Done():
-			case <-time.After(5 * time.Second):
-			}
+			<-r.Context().Done()
 		}))
 		t.Cleanup(srv.Close)
 
-		ctx, cancel := context.WithCancel(context.Background())
-		time.AfterFunc(50*time.Millisecond, cancel)
-
-		start := time.Now().UTC()
 		_, err := newTestEsplora(t, srv.URL).GetUtxos(ctx, "bc1q")
 
 		require.ErrorIs(t, err, context.Canceled)
 		require.NotErrorIs(t, err, common.ErrRetryTimeout)
-		require.Less(t, time.Since(start), 2*time.Second)
 		require.EqualValues(t, 1, calls.Load())
 	})
 
 	t.Run("cancelled during the pause between attempts", func(t *testing.T) {
 		t.Parallel()
 
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+
 		esplora := newMockEsplora(t, func(esploraReq, int) (int, string) { return http.StatusServiceUnavailable, "down" })
+
+		// The retry loop logs the failed attempt right before it pauses: cancelling from the
+		// log sink puts the cancellation exactly into the pause.
+		sink := writerFunc(func(p []byte) (int, error) {
+			cancel()
+
+			return len(p), nil
+		})
 
 		client, err := provider.NewEsploraClient(provider.EsploraConfig{
 			BaseURL: esplora.URL, RPS: 1000,
-			Retry: provider.RetryConfig{Timeout: time.Second, RetryCount: 5, RetryWait: time.Minute},
+			Retry:  provider.RetryConfig{Timeout: time.Second, RetryCount: 5, RetryWait: time.Minute},
+			Logger: hclog.New(&hclog.LoggerOptions{Output: sink, Level: hclog.Info}),
 		})
 		require.NoError(t, err)
-
-		ctx, cancel := context.WithCancel(context.Background())
-		time.AfterFunc(100*time.Millisecond, cancel)
 
 		start := time.Now().UTC()
 		_, err = client.GetUtxos(ctx, "bc1q")
 
 		require.ErrorIs(t, err, context.Canceled)
-		require.Less(t, time.Since(start), 5*time.Second)
+		require.Less(t, time.Since(start), 30*time.Second, "the minute-long pause was cut short")
 		require.Len(t, esplora.requests(), 1)
 	})
 

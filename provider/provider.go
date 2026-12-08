@@ -22,7 +22,16 @@ func feeRateFromSatPerKvB(satPerKvB int64) FeeRate {
 // SatPerKvB returns the fee rate in sat/kvB, the integer unit the indexer stores, rounded to
 // the nearest whole number.
 func (f FeeRate) SatPerKvB() int64 {
-	return int64(math.Round(float64(f) * vbytesPerKvB))
+	v := float64(f) * vbytesPerKvB
+
+	switch {
+	case math.IsNaN(v) || v <= 0:
+		return 0
+	case v >= math.MaxInt64:
+		return math.MaxInt64
+	default:
+		return int64(math.Round(v))
+	}
 }
 
 // Utxo is an unspent transaction output of an address.
@@ -97,7 +106,8 @@ type ITxProvider interface {
 	// Broadcast submits tx to the network and returns its txid. A transaction the network
 	// already has is reported as ErrAlreadyKnown or ErrAlreadyInChain, one that spends outputs
 	// that do not exist or are spent as ErrMissingInputs; callers that only need the
-	// transaction to be on its way treat the first two as success. (bitcoind itself returns
+	// transaction to be on its way treat the first two as success, and for them the txid
+	// computed from tx is returned along with the error. (bitcoind itself returns
 	// the txid for a transaction already in its mempool; an Esplora server relays whatever its
 	// node says.)
 	Broadcast(ctx context.Context, tx *wire.MsgTx) (chainhash.Hash, error)
@@ -111,4 +121,11 @@ const (
 	vbytesPerKvB   = 1000
 	satsPerBTC     = 100_000_000
 	maxAmountChars = 40
+	// maxSatoshi is the Bitcoin supply cap, 21,000,000 BTC, in satoshis: no amount a node
+	// reports can be larger.
+	maxSatoshi = 21_000_000 * satsPerBTC
+
+	// DefaultMaxFeeRate is the fee rate in sat/vB above which a backend's answer is refused as
+	// invalid (see BitcoindConfig.MaxFeeRate).
+	DefaultMaxFeeRate FeeRate = 10_000
 )

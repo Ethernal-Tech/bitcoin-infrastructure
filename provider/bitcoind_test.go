@@ -13,6 +13,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -179,8 +180,8 @@ func TestBitcoindConfigValidation(t *testing.T) {
 		ok  bool
 	}{
 		"plain":            {provider.BitcoindConfig{URL: "http://127.0.0.1:8332"}, true},
-		"basic auth":       {provider.BitcoindConfig{URL: "http://h", User: "u", Password: "p"}, true},
-		"cookie":           {provider.BitcoindConfig{URL: "http://h", CookieFile: cookie}, true},
+		"basic auth":       {provider.BitcoindConfig{URL: "https://h", User: "u", Password: "p"}, true},
+		"cookie":           {provider.BitcoindConfig{URL: "https://h", CookieFile: cookie}, true},
 		"key in url":       {provider.BitcoindConfig{URL: "https://host.example/v1/key"}, true},
 		"https with tls":   {provider.BitcoindConfig{URL: "https://h", TLS: provider.TLSConfig{InsecureSkipVerify: true}}, true},
 		"empty url":        {provider.BitcoindConfig{}, false},
@@ -367,7 +368,7 @@ func TestBitcoindFeeRateConversion(t *testing.T) {
 		"fractional":      {"0.00012345", 12.345, 12345},
 		"min relay":       {"0.00000100", 0.1, 100},
 		"exponent":        {"1e-05", 1, 1000},
-		"integer":         {"1", 100_000, 100_000_000},
+		"large":           {"0.05", 5_000, 5_000_000},
 		"no float errors": {"0.00001001", 1.001, 1001},
 	} {
 		t.Run(name, func(t *testing.T) {
@@ -520,39 +521,26 @@ func TestBitcoindContext(t *testing.T) {
 	t.Run("cancel while waiting for the answer", func(t *testing.T) {
 		t.Parallel()
 
-		var (
-			mu    sync.Mutex
-			calls int
-		)
+		var calls atomic.Int32
+
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
 
 		srv := httptest.NewServer(http.HandlerFunc(func(_ http.ResponseWriter, r *http.Request) {
 			_, _ = io.Copy(io.Discard, r.Body) // the server notices a closed connection only after the body is read
 
-			mu.Lock()
-			calls++
-			mu.Unlock()
+			calls.Add(1)
+			cancel() // the cancellation happens while the request is in flight
 
-			select {
-			case <-r.Context().Done():
-			case <-time.After(5 * time.Second):
-			}
+			<-r.Context().Done()
 		}))
 		t.Cleanup(srv.Close)
 
-		ctx, cancel := context.WithCancel(context.Background())
-		time.AfterFunc(50*time.Millisecond, cancel)
-
-		start := time.Now().UTC()
 		_, err := newTestBitcoind(t, srv.URL).GetBestBlockHash(ctx)
 
 		require.ErrorIs(t, err, context.Canceled)
 		require.NotErrorIs(t, err, common.ErrRetryTimeout)
-		require.Less(t, time.Since(start), 2*time.Second)
-
-		mu.Lock()
-		defer mu.Unlock()
-
-		require.Equal(t, 1, calls, "a cancelled call is not retried")
+		require.EqualValues(t, 1, calls.Load(), "a cancelled call is not retried")
 	})
 
 	t.Run("context already done", func(t *testing.T) {
@@ -589,20 +577,12 @@ func TestBitcoindContext(t *testing.T) {
 	t.Run("attempt timeout is retried", func(t *testing.T) {
 		t.Parallel()
 
-		var (
-			mu    sync.Mutex
-			calls int
-		)
+		var calls atomic.Int32
 
 		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			_, _ = io.Copy(io.Discard, r.Body)
 
-			mu.Lock()
-			calls++
-			n := calls
-			mu.Unlock()
-
-			if n == 1 {
+			if calls.Add(1) == 1 {
 				<-r.Context().Done()
 
 				return
@@ -620,11 +600,7 @@ func TestBitcoindContext(t *testing.T) {
 		hash, err := client.GetBestBlockHash(context.Background())
 		require.NoError(t, err)
 		require.Equal(t, hashOf(t, strings.Repeat("cd", 32)), hash)
-
-		mu.Lock()
-		defer mu.Unlock()
-
-		require.Equal(t, 2, calls)
+		require.EqualValues(t, 2, calls.Load())
 	})
 }
 

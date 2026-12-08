@@ -31,9 +31,19 @@ var (
 	// ErrPackageRejected means submitpackage did not accept every transaction of the package.
 	ErrPackageRejected = errors.New("package rejected")
 	// ErrPrevoutsUnavailable means a block came back without the prevouts of its inputs, which
-	// bitcoind leaves out when it has no undo data for the block (pruned, or not on the best
-	// chain). The indexer must not use such a block.
+	// bitcoind leaves out when it has no undo data for the block (a pruned block). The indexer
+	// must not use such a block.
 	ErrPrevoutsUnavailable = errors.New("block prevouts unavailable")
+	// ErrNotOnBestChain means the block exists but is not on the node's best chain any more
+	// (a stale block after a reorg).
+	ErrNotOnBestChain = errors.New("block is not on the best chain")
+	// ErrTxIndexRequired means the node cannot look up a confirmed transaction by txid because
+	// it runs without -txindex; run bitcoind with -txindex=1 for GetTx and GetTxStatus.
+	ErrTxIndexRequired = errors.New("node needs -txindex to look up confirmed transactions")
+	// ErrInvalidResponse means the backend answered with data that is inconsistent or out of
+	// range: a block that does not hash to its id, a transaction that is not the one asked
+	// for, an amount above the Bitcoin supply, a fee rate above the configured cap.
+	ErrInvalidResponse = errors.New("invalid response")
 	// ErrMethodNotFound means the endpoint does not offer the RPC method, as with hosted
 	// providers that leave out submitpackage or verbosity-3 blocks.
 	ErrMethodNotFound = errors.New("rpc method not found")
@@ -109,6 +119,19 @@ func (e *RPCError) classify() {
 	default:
 		e.kind = mapRejection(e.Message)
 	}
+}
+
+// txIndexRequired maps bitcoind's "-5 ... Use -txindex or provide a block hash" answer, which
+// getrawtransaction gives for a transaction that is not in the mempool when the node has no
+// transaction index, to ErrTxIndexRequired and returns every other error as it is.
+func txIndexRequired(err error) error {
+	var rpcErr *RPCError
+	if errors.As(err, &rpcErr) && rpcErr.Code == rpcCodeInvalidAddressOrKey &&
+		strings.Contains(rpcErr.Message, "-txindex") {
+		return fmt.Errorf("%w: %w", ErrTxIndexRequired, err)
+	}
+
+	return err
 }
 
 // notFoundOnCode maps an RPC error with one of the codes to ErrNotFound and returns every other

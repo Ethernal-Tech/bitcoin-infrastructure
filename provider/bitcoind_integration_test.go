@@ -256,12 +256,12 @@ func TestIntegrationBitcoindIndexerCalls(t *testing.T) {
 	require.Len(t, block.Txs, 2)
 
 	coinbase := block.Txs[0]
-	require.True(t, coinbase.IsCoinbase())
+	require.True(t, coinbase.Coinbase)
 	require.Nil(t, coinbase.Prevouts)
 	require.Zero(t, coinbase.Fee)
 
 	payment := block.Txs[1]
-	require.False(t, payment.IsCoinbase())
+	require.False(t, payment.Coinbase)
 	require.Len(t, payment.Prevouts, len(payment.Tx.TxIn))
 	require.Equal(t, payment.Tx.TxHash(), payment.Txid)
 
@@ -573,10 +573,9 @@ func TestIntegrationBitcoindProvider(t *testing.T) {
 
 	blockHashes := node.Mine(t, 1)
 
-	status, err = txProvider.GetTxStatus(ctx, txid)
-	require.NoError(t, err)
-
 	if hasTxIndex(t, node) {
+		status, err = txProvider.GetTxStatus(ctx, txid)
+		require.NoError(t, err)
 		require.Equal(t, provider.TxStateConfirmed, status.State)
 		require.Equal(t, blockHashes[0], status.BlockHash.String())
 		require.Equal(t, node.BlockCount(t), status.BlockHeight)
@@ -586,7 +585,11 @@ func TestIntegrationBitcoindProvider(t *testing.T) {
 		require.NoError(t, err)
 		require.Equal(t, txid, fetched.TxHash())
 	} else {
-		// Without -txindex bitcoind cannot find a confirmed transaction by txid.
-		require.Equal(t, provider.TxStateNotFound, status.State)
+		// Without -txindex bitcoind cannot find a confirmed transaction by txid, and says so.
+		_, err = txProvider.GetTxStatus(ctx, txid)
+		require.ErrorIs(t, err, provider.ErrTxIndexRequired)
+
+		_, err = txProvider.GetTx(ctx, txid)
+		require.ErrorIs(t, err, provider.ErrTxIndexRequired)
 	}
 }

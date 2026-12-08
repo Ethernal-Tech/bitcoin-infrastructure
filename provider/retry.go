@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"strings"
 	"time"
 
 	"github.com/hashicorp/go-hclog"
@@ -81,14 +82,27 @@ func withRetry[T any](
 	return result, err
 }
 
+// permanentError marks an error that must end the retry loop although its cause alone would be
+// retried, such as a timed-out scan that was aborted.
+type permanentError struct{ err error }
+
+func (e *permanentError) Error() string { return e.err.Error() }
+func (e *permanentError) Unwrap() error { return e.err }
+
 // isRetryable reports whether a failed attempt is worth repeating: transport failures and
 // timeouts, 408/429/5xx responses, a node that is warming up and a scan that has to wait.
 func isRetryable(err error) bool {
-	var statusErr *HTTPStatusError
+	var (
+		statusErr *HTTPStatusError
+		permanent *permanentError
+	)
 
 	switch {
-	case err == nil, errors.Is(err, context.Canceled):
+	case err == nil, errors.Is(err, context.Canceled), errors.As(err, &permanent):
 		return false
+	case strings.Contains(err.Error(), "would exceed context deadline"):
+		// the client-side rate limiter could not fit the request into this attempt's time
+		return true
 	case errors.Is(err, common.ErrRetryTryAgain), errors.Is(err, context.DeadlineExceeded),
 		errors.Is(err, ErrNodeWarmingUp), errors.Is(err, ErrScanInProgress):
 		return true

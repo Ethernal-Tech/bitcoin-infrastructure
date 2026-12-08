@@ -4,9 +4,11 @@ import (
 	"context"
 	"encoding/hex"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/btcsuite/btcd/chainhash/v2"
 	"github.com/btcsuite/btcd/wire/v2"
@@ -15,70 +17,113 @@ import (
 	"github.com/Ethernal-Tech/bitcoin-infrastructure/provider"
 )
 
-func TestBitcoindGetBlockWithPrevouts(t *testing.T) {
-	t.Parallel()
+// testHeader builds the JSON of a block header that is consistent: the hash is the hash of the
+// header made from the other fields.
+func testHeader(t *testing.T, height int64, prev, merkle chainhash.Hash, confirmations int64) (chainhash.Hash, map[string]any) {
+	t.Helper()
+
+	const bits = uint32(0x1d00ffff)
+
+	blockTime := 1_700_000_000 + height
+	header := wire.BlockHeader{
+		Version: 0x20000000, PrevBlock: prev, MerkleRoot: merkle, Timestamp: time.Unix(blockTime, 0), Bits: bits, Nonce: 42,
+	}
+	hash := header.BlockHash()
+
+	out := map[string]any{
+		"hash": hash.String(), "height": height, "confirmations": confirmations, "time": blockTime,
+		"mediantime": blockTime - 600, "version": 0x20000000, "merkleroot": merkle.String(),
+		"nonce": 42, "bits": fmt.Sprintf("%08x", bits), "nTx": 1,
+	}
+
+	if prev != (chainhash.Hash{}) {
+		out["previousblockhash"] = prev.String()
+	}
+
+	return hash, out
+}
+
+func pairMerkle(a, b chainhash.Hash) chainhash.Hash {
+	return chainhash.DoubleHashH(append(append([]byte{}, a[:]...), b[:]...))
+}
+
+// testBlock is a block of a coinbase and a spend with the node's JSON for it.
+type testBlock struct {
+	hash     chainhash.Hash
+	coinbase *wire.MsgTx
+	spend    *wire.MsgTx
+	json     map[string]any
+}
+
+func newTestBlock(t *testing.T, prevout any) testBlock {
+	t.Helper()
 
 	coinbase := wire.NewMsgTx(2)
 	coinbase.AddTxIn(wire.NewTxIn(wire.NewOutPoint(&chainhash.Hash{}, wire.MaxPrevOutIndex), []byte{1, 2}, nil))
 	coinbase.AddTxOut(wire.NewTxOut(5_000_000_000, []byte{0x51}))
 
 	spend := sampleTx(t, 3, 9)
-	prevoutScript := []byte{0x51, 0x20, 1, 2, 3}
+	prev := hashOf(t, strings.Repeat("0b", 32))
 
-	blockHash := strings.Repeat("0a", 32)
-	prevHash := strings.Repeat("0b", 32)
-
-	blockJSON := func(prevout any) map[string]any {
-		return map[string]any{
-			"hash": blockHash, "height": 840_000, "confirmations": 1, "time": 1_700_000_000, "mediantime": 1_699_999_000,
-			"nTx": 2, "previousblockhash": prevHash,
-			"tx": []any{
-				map[string]any{
-					"txid": coinbase.TxHash().String(), "hex": serialize(t, coinbase),
-					"vin": []any{map[string]any{"coinbase": "0102", "sequence": 0}},
-				},
-				map[string]any{
-					"txid": spend.TxHash().String(), "hex": serialize(t, spend), "fee": json.RawMessage("0.00001234"),
-					"vin": []any{map[string]any{"txid": "aa", "vout": 9, "prevout": prevout}},
-				},
-			},
-		}
+	hash, blockJSON := testHeader(t, 840_000, prev, pairMerkle(coinbase.TxHash(), spend.TxHash()), 1)
+	blockJSON["nTx"] = 2
+	blockJSON["tx"] = []any{
+		map[string]any{
+			"txid": coinbase.TxHash().String(), "hex": serialize(t, coinbase),
+			"vin": []any{map[string]any{"coinbase": "0102", "sequence": 0}},
+		},
+		map[string]any{
+			"txid": spend.TxHash().String(), "hex": serialize(t, spend), "fee": json.RawMessage("0.00001234"),
+			"vin": []any{map[string]any{"txid": "aa", "vout": 9, "prevout": prevout}},
+		},
 	}
 
-	good := map[string]any{
+	return testBlock{hash: hash, coinbase: coinbase, spend: spend, json: blockJSON}
+}
+
+func goodPrevout(script []byte) map[string]any {
+	return map[string]any{
 		"height": 800_000, "value": json.RawMessage("0.00012345"),
-		"scriptPubKey": map[string]any{"hex": hex.EncodeToString(prevoutScript)},
+		"scriptPubKey": map[string]any{"hex": hex.EncodeToString(script)},
 	}
+}
+
+func TestBitcoindGetBlockWithPrevouts(t *testing.T) {
+	t.Parallel()
+
+	prevoutScript := []byte{0x51, 0x20, 1, 2, 3}
 
 	t.Run("verbosity 3 block", func(t *testing.T) {
 		t.Parallel()
 
+		blk := newTestBlock(t, goodPrevout(prevoutScript))
 		node := newMockNode(t, func(call rpcCall, _ int) rpcReply {
 			require.Equal(t, "getblock", call.Method)
-			require.JSONEq(t, `"`+blockHash+`"`, string(call.Params[0]))
+			require.JSONEq(t, `"`+blk.hash.String()+`"`, string(call.Params[0]))
 			require.JSONEq(t, `3`, string(call.Params[1]))
 
-			return result(blockJSON(good))
+			return result(blk.json)
 		})
 
-		block, err := newTestBitcoind(t, node.URL).GetBlock(context.Background(), hashOf(t, blockHash))
+		block, err := newTestBitcoind(t, node.URL).GetBlock(context.Background(), blk.hash)
 		require.NoError(t, err)
 
-		require.Equal(t, hashOf(t, blockHash), block.Hash)
+		require.Equal(t, blk.hash, block.Hash)
 		require.EqualValues(t, 840_000, block.Height)
-		require.Equal(t, hashOf(t, prevHash), *block.PrevHash)
+		require.Equal(t, hashOf(t, strings.Repeat("0b", 32)), *block.PrevHash)
 		require.Nil(t, block.NextHash)
 		require.EqualValues(t, 2, block.TxCount)
 		require.Len(t, block.Txs, 2)
 
-		require.True(t, block.Txs[0].IsCoinbase())
-		require.Equal(t, coinbase.TxHash(), block.Txs[0].Txid)
+		require.True(t, block.Txs[0].Coinbase)
+		require.Nil(t, block.Txs[0].Prevouts)
+		require.Equal(t, blk.coinbase.TxHash(), block.Txs[0].Txid)
 		require.Zero(t, block.Txs[0].Fee)
 
 		tx := block.Txs[1]
-		require.False(t, tx.IsCoinbase())
-		require.Equal(t, spend.TxHash(), tx.Txid)
-		require.Equal(t, spend.TxHash(), tx.Tx.TxHash())
+		require.False(t, tx.Coinbase)
+		require.Equal(t, blk.spend.TxHash(), tx.Txid)
+		require.Equal(t, blk.spend.TxHash(), tx.Tx.TxHash())
 		require.EqualValues(t, 1_234, tx.Fee)
 		require.Len(t, tx.Prevouts, 1)
 		require.EqualValues(t, 12_345, tx.Prevouts[0].Value)
@@ -88,26 +133,13 @@ func TestBitcoindGetBlockWithPrevouts(t *testing.T) {
 	t.Run("missing prevouts fail closed", func(t *testing.T) {
 		t.Parallel()
 
-		node := newMockNode(t, func(rpcCall, int) rpcReply { return result(blockJSON(nil)) })
+		blk := newTestBlock(t, nil)
+		node := newMockNode(t, func(rpcCall, int) rpcReply { return result(blk.json) })
 
-		block, err := newTestBitcoind(t, node.URL).GetBlock(context.Background(), hashOf(t, blockHash))
+		block, err := newTestBitcoind(t, node.URL).GetBlock(context.Background(), blk.hash)
 		require.ErrorIs(t, err, provider.ErrPrevoutsUnavailable)
 		require.Nil(t, block)
 		require.Equal(t, 1, node.count(""))
-	})
-
-	t.Run("txid that does not match the hex", func(t *testing.T) {
-		t.Parallel()
-
-		node := newMockNode(t, func(rpcCall, int) rpcReply {
-			b := blockJSON(good)
-			b["tx"].([]any)[1].(map[string]any)["txid"] = strings.Repeat("00", 32)
-
-			return result(b)
-		})
-
-		_, err := newTestBitcoind(t, node.URL).GetBlock(context.Background(), hashOf(t, blockHash))
-		require.ErrorContains(t, err, "does not match")
 	})
 
 	t.Run("unknown block", func(t *testing.T) {
@@ -115,19 +147,130 @@ func TestBitcoindGetBlockWithPrevouts(t *testing.T) {
 
 		node := newMockNode(t, func(rpcCall, int) rpcReply { return rpcErr(-5, "Block not found") })
 		client := newTestBitcoind(t, node.URL)
+		hash := hashOf(t, strings.Repeat("0a", 32))
 
-		_, err := client.GetBlock(context.Background(), hashOf(t, blockHash))
+		_, err := client.GetBlock(context.Background(), hash)
 		require.ErrorIs(t, err, provider.ErrNotFound)
 
-		_, err = client.GetBlockHeader(context.Background(), hashOf(t, blockHash))
+		_, err = client.GetBlockHeader(context.Background(), hash)
 		require.ErrorIs(t, err, provider.ErrNotFound)
 	})
+}
+
+// TestBitcoindGetBlockRejectsTamperedAnswers: an endpoint that lies about a block is caught.
+func TestBitcoindGetBlockRejectsTamperedAnswers(t *testing.T) {
+	t.Parallel()
+
+	script := []byte{0x51, 0x20, 1, 2, 3}
+
+	for name, tc := range map[string]struct {
+		tamper func(_ *testing.T, blk testBlock) (answer map[string]any, ask chainhash.Hash)
+		want   error
+	}{
+		"block not on the best chain": {
+			func(_ *testing.T, blk testBlock) (map[string]any, chainhash.Hash) {
+				blk.json["confirmations"] = -1
+
+				return blk.json, blk.hash
+			}, provider.ErrNotOnBestChain,
+		},
+		"answer for another block": {
+			func(_ *testing.T, blk testBlock) (map[string]any, chainhash.Hash) {
+				return blk.json, hashOf(t, strings.Repeat("0f", 32))
+			}, provider.ErrInvalidResponse,
+		},
+		"header field changed": {
+			func(_ *testing.T, blk testBlock) (map[string]any, chainhash.Hash) {
+				blk.json["nonce"] = 43
+
+				return blk.json, blk.hash
+			}, provider.ErrInvalidResponse,
+		},
+		"bits changed": {
+			func(_ *testing.T, blk testBlock) (map[string]any, chainhash.Hash) {
+				blk.json["bits"] = "1d00fffe"
+
+				return blk.json, blk.hash
+			}, provider.ErrInvalidResponse,
+		},
+		"bad bits": {
+			func(_ *testing.T, blk testBlock) (map[string]any, chainhash.Hash) {
+				blk.json["bits"] = "zz"
+
+				return blk.json, blk.hash
+			}, provider.ErrInvalidResponse,
+		},
+		"nTx does not match": {
+			func(_ *testing.T, blk testBlock) (map[string]any, chainhash.Hash) {
+				blk.json["nTx"] = 3
+
+				return blk.json, blk.hash
+			}, provider.ErrInvalidResponse,
+		},
+		"transaction dropped": {
+			func(_ *testing.T, blk testBlock) (map[string]any, chainhash.Hash) {
+				blk.json["tx"] = blk.json["tx"].([]any)[:1]
+				blk.json["nTx"] = 1
+
+				return blk.json, blk.hash
+			}, provider.ErrInvalidResponse,
+		},
+		"transactions swapped for others": {
+			// a valid header, with the Merkle root of other transactions than it carries
+			func(_ *testing.T, blk testBlock) (map[string]any, chainhash.Hash) {
+				other := sampleTx(t, 2, 77)
+				hash, header := testHeader(t, 840_000, hashOf(t, strings.Repeat("0b", 32)),
+					pairMerkle(blk.coinbase.TxHash(), other.TxHash()), 1)
+				header["nTx"] = 2
+				header["tx"] = blk.json["tx"]
+
+				return header, hash
+			}, provider.ErrInvalidResponse,
+		},
+		"txid that does not match the hex": {
+			func(_ *testing.T, blk testBlock) (map[string]any, chainhash.Hash) {
+				blk.json["tx"].([]any)[1].(map[string]any)["txid"] = strings.Repeat("00", 32)
+
+				return blk.json, blk.hash
+			}, provider.ErrInvalidResponse,
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+
+			blk := newTestBlock(t, goodPrevout(script))
+			answer, ask := tc.tamper(t, blk)
+			node := newMockNode(t, func(rpcCall, int) rpcReply { return result(answer) })
+
+			block, err := newTestBitcoind(t, node.URL).GetBlock(context.Background(), ask)
+			require.ErrorIs(t, err, tc.want)
+			require.Nil(t, block)
+		})
+	}
+}
+
+func TestBitcoindGetBlockHeaderRejectsTamperedAnswers(t *testing.T) {
+	t.Parallel()
+
+	hash, header := testHeader(t, 10, hashOf(t, strings.Repeat("0b", 32)), hashOf(t, strings.Repeat("0c", 32)), 1)
+	node := newMockNode(t, func(rpcCall, int) rpcReply { return result(header) })
+	client := newTestBitcoind(t, node.URL)
+
+	got, err := client.GetBlockHeader(context.Background(), hash)
+	require.NoError(t, err)
+	require.Equal(t, hash, got.Hash)
+
+	header["merkleroot"] = strings.Repeat("0d", 32)
+
+	_, err = client.GetBlockHeader(context.Background(), hash)
+	require.ErrorIs(t, err, provider.ErrInvalidResponse)
 }
 
 func TestBitcoindHeaderAndHashes(t *testing.T) {
 	t.Parallel()
 
-	hashA, hashB := strings.Repeat("0a", 32), strings.Repeat("0b", 32)
+	prev := hashOf(t, strings.Repeat("0b", 32))
+	hashA, header := testHeader(t, 7, prev, hashOf(t, strings.Repeat("0c", 32)), 1)
 
 	node := newMockNode(t, func(call rpcCall, _ int) rpcReply {
 		switch call.Method {
@@ -136,16 +279,13 @@ func TestBitcoindHeaderAndHashes(t *testing.T) {
 				return rpcErr(-8, "Block height out of range")
 			}
 
-			return result(hashA)
+			return result(hashA.String())
 		case "getbestblockhash":
-			return result(hashA)
+			return result(hashA.String())
 		case "getblockheader":
 			require.JSONEq(t, "true", string(call.Params[1]))
 
-			return result(map[string]any{
-				"hash": hashA, "height": 7, "confirmations": 1, "time": 10, "mediantime": 9, "nTx": 3,
-				"previousblockhash": hashB,
-			})
+			return result(header)
 		default:
 			t.Errorf("unexpected method %s", call.Method)
 
@@ -157,16 +297,16 @@ func TestBitcoindHeaderAndHashes(t *testing.T) {
 
 	hash, err := client.GetBlockHash(ctx, 7)
 	require.NoError(t, err)
-	require.Equal(t, hashOf(t, hashA), hash)
+	require.Equal(t, hashA, hash)
 
 	_, err = client.GetBlockHash(ctx, 99_999_999)
 	require.ErrorIs(t, err, provider.ErrNotFound)
 
-	header, err := client.GetBlockHeader(ctx, hash)
+	got, err := client.GetBlockHeader(ctx, hash)
 	require.NoError(t, err)
-	require.EqualValues(t, 7, header.Height)
-	require.Equal(t, hashOf(t, hashB), *header.PrevHash)
-	require.EqualValues(t, 9, header.MedianTime)
+	require.EqualValues(t, 7, got.Height)
+	require.Equal(t, prev, *got.PrevHash)
+	require.EqualValues(t, 1_700_000_007-600, got.MedianTime)
 
 	// GetTip: the height comes from the header of the best hash.
 	tip, err := client.GetTip(ctx)
@@ -412,32 +552,49 @@ func TestBitcoindGetTxAndStatus(t *testing.T) {
 
 	tx := sampleTx(t, 2, 5)
 	txid := tx.TxHash()
-	blockHash := strings.Repeat("0d", 32)
+	blockHash, header := testHeader(t, 321, hashOf(t, strings.Repeat("0b", 32)), hashOf(t, strings.Repeat("0c", 32)), 5)
+	_, staleHeader := testHeader(t, 321, hashOf(t, strings.Repeat("0b", 32)), hashOf(t, strings.Repeat("0c", 32)), -1)
 
-	// state decides what the node knows: "mempool", "chain" or "unknown".
+	// state decides what the node knows: "mempool", "chain", "stale" (in a block that left the
+	// best chain), "unknown", "noindex" (no -txindex), "wrongtx" (answers with another tx).
 	newNode := func(t *testing.T, state string) *mockNode {
 		t.Helper()
 
-		return newMockNode(t, func(call rpcCall, _ int) rpcReply {
+		return newMockNode(t, func(call rpcCall, n int) rpcReply {
 			switch call.Method {
 			case "getmempoolentry":
-				if state == "mempool" {
+				// the stale transaction is not in the mempool at first and has returned by the second look
+				if state == "mempool" || (state == "stale-remempool" && n > 2) {
 					return result(map[string]any{"vsize": 100, "fees": map[string]any{"base": json.RawMessage("0.00001")}})
 				}
 
 				return rpcErr(-5, "Transaction not in mempool")
 			case "getrawtransaction":
-				if state == "unknown" {
+				switch state {
+				case "unknown":
 					return rpcErr(-5, "No such mempool or blockchain transaction. Use gettransaction for wallet transactions.")
+				case "noindex":
+					return rpcErr(-5, "No such mempool transaction. Use -txindex or provide a block hash to enable "+
+						"blockchain transaction queries. Use gettransaction for wallet transactions.")
+				case "wrongtx":
+					if string(call.Params[1]) == "false" {
+						return result(serialize(t, sampleTx(t, 2, 6)))
+					}
+
+					return result(map[string]any{"txid": strings.Repeat("00", 32), "blockhash": blockHash.String()})
 				}
 
 				if string(call.Params[1]) == "false" {
 					return result(serialize(t, tx))
 				}
 
-				return result(map[string]any{"txid": txid.String(), "blockhash": blockHash, "blocktime": 1_700_000_123})
+				return result(map[string]any{"txid": txid.String(), "blockhash": blockHash.String(), "blocktime": 1_700_000_123})
 			case "getblockheader":
-				return result(map[string]any{"hash": blockHash, "height": 321, "confirmations": 5})
+				if strings.HasPrefix(state, "stale") {
+					return result(staleHeader)
+				}
+
+				return result(header)
 			default:
 				return rpcErr(-32601, "no")
 			}
@@ -461,8 +618,24 @@ func TestBitcoindGetTxAndStatus(t *testing.T) {
 		status, err := newTestBitcoind(t, newNode(t, "chain").URL).GetTxStatus(context.Background(), txid)
 		require.NoError(t, err)
 		require.Equal(t, provider.TxStatus{
-			State: provider.TxStateConfirmed, BlockHeight: 321, BlockHash: hashOf(t, blockHash), BlockTime: 1_700_000_123,
+			State: provider.TxStateConfirmed, BlockHeight: 321, BlockHash: blockHash, BlockTime: 1_700_000_123,
 		}, status)
+	})
+
+	t.Run("block left the best chain: not confirmed, not in the mempool", func(t *testing.T) {
+		t.Parallel()
+
+		status, err := newTestBitcoind(t, newNode(t, "stale").URL).GetTxStatus(context.Background(), txid)
+		require.NoError(t, err)
+		require.Equal(t, provider.TxStatus{State: provider.TxStateNotFound}, status)
+	})
+
+	t.Run("block left the best chain: back in the mempool", func(t *testing.T) {
+		t.Parallel()
+
+		status, err := newTestBitcoind(t, newNode(t, "stale-remempool").URL).GetTxStatus(context.Background(), txid)
+		require.NoError(t, err)
+		require.Equal(t, provider.TxStatus{State: provider.TxStateMempool}, status)
 	})
 
 	t.Run("unknown", func(t *testing.T) {
@@ -476,6 +649,21 @@ func TestBitcoindGetTxAndStatus(t *testing.T) {
 
 		_, err = client.GetTx(context.Background(), txid)
 		require.ErrorIs(t, err, provider.ErrNotFound)
+		require.NotErrorIs(t, err, provider.ErrTxIndexRequired)
+	})
+
+	t.Run("node without txindex", func(t *testing.T) {
+		t.Parallel()
+
+		client := newTestBitcoind(t, newNode(t, "noindex").URL)
+
+		_, err := client.GetTxStatus(context.Background(), txid)
+		require.ErrorIs(t, err, provider.ErrTxIndexRequired)
+		require.NotErrorIs(t, err, provider.ErrNotFound)
+
+		_, err = client.GetTx(context.Background(), txid)
+		require.ErrorIs(t, err, provider.ErrTxIndexRequired)
+		require.NotErrorIs(t, err, provider.ErrNotFound)
 	})
 
 	t.Run("GetTx", func(t *testing.T) {
@@ -484,6 +672,18 @@ func TestBitcoindGetTxAndStatus(t *testing.T) {
 		got, err := newTestBitcoind(t, newNode(t, "chain").URL).GetTx(context.Background(), txid)
 		require.NoError(t, err)
 		require.Equal(t, txid, got.TxHash())
+	})
+
+	t.Run("another transaction than asked for", func(t *testing.T) {
+		t.Parallel()
+
+		client := newTestBitcoind(t, newNode(t, "wrongtx").URL)
+
+		_, err := client.GetTx(context.Background(), txid)
+		require.ErrorIs(t, err, provider.ErrInvalidResponse)
+
+		_, err = client.GetTxStatus(context.Background(), txid)
+		require.ErrorIs(t, err, provider.ErrInvalidResponse)
 	})
 
 	t.Run("other errors surface", func(t *testing.T) {

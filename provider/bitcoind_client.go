@@ -3,7 +3,6 @@ package provider
 import (
 	"bytes"
 	"context"
-	"crypto/tls"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -17,8 +16,11 @@ import (
 	"github.com/Ethernal-Tech/bitcoin-infrastructure/common"
 )
 
-// maxRPCResponse caps a response body. A verbosity-3 block of 4 MWU is about 30 MB of JSON.
-const maxRPCResponse = 256 << 20
+const (
+	defaultScanTimeout = 5 * time.Minute
+	// abortScanTimeout bounds the best-effort scantxoutset abort after a scan was given up.
+	abortScanTimeout = 5 * time.Second
+)
 
 var _ ITxProvider = (*BitcoindClient)(nil)
 
@@ -31,17 +33,32 @@ var _ ITxProvider = (*BitcoindClient)(nil)
 //   - ITxProvider on top of those: see the method documentation. Besides the calls above it
 //     uses scantxoutset (GetUtxos) and getrawtransaction (GetTx, GetTxStatus).
 //
-// bitcoind 29 or newer is required (TRUC and pay-to-anchor relay for submitpackage). A hosted
-// provider that does not offer a method makes it return ErrMethodNotFound.
+// bitcoind 29 or newer is required (TRUC and pay-to-anchor relay for submitpackage). GetTx and
+// GetTxStatus find confirmed transactions only on a node that runs with -txindex; without it
+// they return ErrTxIndexRequired. A hosted provider that does not offer a method makes it
+// return ErrMethodNotFound.
 //
 // Every call goes through the retry policy of the config. A BitcoindClient is safe for
 // concurrent use.
 type BitcoindClient struct {
-	cfg        BitcoindConfig
-	retry      RetryConfig
-	logger     hclog.Logger
-	httpClient *http.Client
-	nextID     atomic.Uint64
+	cfg         BitcoindConfig
+	retry       RetryConfig
+	scanTimeout time.Duration
+	maxFeeRate  FeeRate
+	maxResponse int64
+	logger      hclog.Logger
+	httpClient  *http.Client
+	nextID      atomic.Uint64
+}
+
+// String shows the client without its configuration, which holds credentials.
+func (c *BitcoindClient) String() string {
+	return "BitcoindClient{host: " + hostOf(c.cfg.URL) + "}"
+}
+
+// GoString is String, so %#v does not print the configuration either.
+func (c *BitcoindClient) GoString() string {
+	return c.String()
 }
 
 // NewBitcoindClient validates cfg and returns a client; it makes no request.
@@ -62,15 +79,38 @@ func NewBitcoindClient(cfg BitcoindConfig) (*BitcoindClient, error) {
 			return nil, err
 		}
 
-		httpClient = newRPCHTTPClient(cfg.RPS, tlsCfg, logger)
+		if cfg.TLS.InsecureSkipVerify {
+			logger.Warn("TLS certificate verification is turned off", "host", hostOf(cfg.URL))
+		}
+
+		// No client-wide timeout: every attempt is bounded by its context, so a slow
+		// verbosity-3 block or a UTXO scan is not cut short.
+		httpClient = common.NewHTTPClient(cfg.RPS, tlsCfg, 0, logger)
 	}
 
-	return &BitcoindClient{
-		cfg:        cfg,
-		retry:      cfg.Retry.withDefaults(),
-		logger:     logger,
-		httpClient: httpClient,
-	}, nil
+	client := &BitcoindClient{
+		cfg:         cfg,
+		retry:       cfg.Retry.withDefaults(),
+		scanTimeout: cfg.ScanTimeout,
+		maxFeeRate:  cfg.MaxFeeRate,
+		maxResponse: cfg.MaxResponseBytes,
+		logger:      logger,
+		httpClient:  httpClient,
+	}
+
+	if client.scanTimeout == 0 {
+		client.scanTimeout = defaultScanTimeout
+	}
+
+	if client.maxFeeRate == 0 {
+		client.maxFeeRate = DefaultMaxFeeRate
+	}
+
+	if client.maxResponse == 0 {
+		client.maxResponse = DefaultMaxRPCResponseBytes
+	}
+
+	return client, nil
 }
 
 type rpcRequest struct {
@@ -81,8 +121,21 @@ type rpcRequest struct {
 }
 
 type rpcResponse struct {
-	Result json.RawMessage `json:"result"`
-	Error  *RPCError       `json:"error"`
+	// Result is the caller's output value; the decoder writes the result straight into it.
+	Result any       `json:"result"`
+	Error  *RPCError `json:"error"`
+}
+
+// headBuffer keeps the first bytes written to it, for the error message of a response that is
+// not JSON.
+type headBuffer struct{ buf []byte }
+
+func (h *headBuffer) Write(p []byte) (int, error) {
+	if room := maxErrorBody - len(h.buf); room > 0 {
+		h.buf = append(h.buf, p[:min(room, len(p))]...)
+	}
+
+	return len(p), nil
 }
 
 // call runs one JSON-RPC method, with retries, and decodes the result into out (skipped when
@@ -128,72 +181,31 @@ func (c *BitcoindClient) callOnce(ctx context.Context, method string, out any, p
 	}
 	defer resp.Body.Close()
 
-	raw, err := io.ReadAll(io.LimitReader(resp.Body, maxRPCResponse+1))
-	if err != nil {
-		return fmt.Errorf("%s: read response: %w", method, stripRequestURL(err))
-	}
-
-	if len(raw) > maxRPCResponse {
-		return fmt.Errorf("%s: response larger than %d bytes", method, maxRPCResponse)
-	}
+	// Decode straight from the body, so a block is not held twice. One byte over the cap
+	// tells that the response was cut.
+	limited := &io.LimitedReader{R: resp.Body, N: c.maxResponse + 1}
+	head := &headBuffer{}
+	decoded := rpcResponse{Result: out}
 
 	// bitcoind answers RPC errors with HTTP 404 or 500 and a JSON body, so the body decides
 	// before the status does.
-	var decoded rpcResponse
-	if err := json.Unmarshal(raw, &decoded); err != nil {
-		if resp.StatusCode != http.StatusOK {
-			return fmt.Errorf("%s: %w", method, newHTTPStatusError(resp.StatusCode, raw))
-		}
+	decodeErr := json.NewDecoder(io.TeeReader(limited, head)).Decode(&decoded)
 
-		return fmt.Errorf("%s: decode response: %w", method, err)
-	}
-
-	if decoded.Error != nil {
+	switch {
+	case limited.N <= 0:
+		return fmt.Errorf("%s: response larger than %d bytes", method, c.maxResponse)
+	case decodeErr != nil && resp.StatusCode != http.StatusOK:
+		return fmt.Errorf("%s: %w", method, newHTTPStatusError(resp.StatusCode, head.buf))
+	case decodeErr != nil:
+		return fmt.Errorf("%s: decode response: %w", method, stripRequestURL(decodeErr))
+	case decoded.Error != nil:
 		decoded.Error.method = method
 		decoded.Error.classify()
 
 		return decoded.Error
-	}
-
-	if resp.StatusCode != http.StatusOK {
-		return fmt.Errorf("%s: %w", method, newHTTPStatusError(resp.StatusCode, raw))
-	}
-
-	if out == nil {
-		return nil
-	}
-
-	if err := json.Unmarshal(decoded.Result, out); err != nil {
-		return fmt.Errorf("%s: decode result: %w", method, err)
+	case resp.StatusCode != http.StatusOK:
+		return fmt.Errorf("%s: %w", method, newHTTPStatusError(resp.StatusCode, head.buf))
 	}
 
 	return nil
 }
-
-// newRPCHTTPClient builds the HTTP client of a node: the rate limiting and 429 logging of
-// common, with the TLS settings of the config. It has no client-wide timeout; every attempt
-// is bounded by its context, so a slow verbosity-3 block is not cut short.
-func newRPCHTTPClient(rps int, tlsCfg *tls.Config, logger hclog.Logger) *http.Client {
-	transport := &http.Transport{
-		Proxy:                 http.ProxyFromEnvironment,
-		TLSClientConfig:       tlsCfg,
-		ForceAttemptHTTP2:     true,
-		MaxIdleConnsPerHost:   rpcMaxIdleConns,
-		IdleConnTimeout:       rpcIdleConnTimeout,
-		TLSHandshakeTimeout:   rpcTLSHandshakeTimeout,
-		ResponseHeaderTimeout: 0,
-	}
-
-	var base http.RoundTripper = transport
-	if rps > 0 {
-		base = common.NewRateLimitedTransport(base, rps)
-	}
-
-	return &http.Client{Transport: &common.RateLimitLoggingTransport{Base: base, Logger: logger}}
-}
-
-const (
-	rpcMaxIdleConns        = 16
-	rpcIdleConnTimeout     = 30 * time.Second
-	rpcTLSHandshakeTimeout = 10 * time.Second
-)

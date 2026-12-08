@@ -2,7 +2,10 @@ package provider
 
 import (
 	"encoding/json"
+	"math"
 	"testing"
+
+	"github.com/btcsuite/btcd/chainhash/v2"
 
 	"github.com/stretchr/testify/require"
 )
@@ -11,17 +14,18 @@ func TestBtcToSats(t *testing.T) {
 	t.Parallel()
 
 	for in, want := range map[string]int64{
-		"0":          0,
-		"0.00000001": 1,
-		"0.00012345": 12_345,
-		"1":          100_000_000,
-		"1.5":        150_000_000,
-		"50.0":       5_000_000_000,
-		"21000000":   2_100_000_000_000_000,
-		"1e-05":      1_000,
-		"1E-8":       1,
-		"0.1":        10_000_000,
-		"0.29":       29_000_000, // 0.29*1e8 is 28999999.999999996 in floating point
+		"0":                 0,
+		"0.00000001":        1,
+		"0.00012345":        12_345,
+		"1":                 100_000_000,
+		"1.5":               150_000_000,
+		"50.0":              5_000_000_000,
+		"21000000":          2_100_000_000_000_000,
+		"1e-05":             1_000,
+		"1E-8":              1,
+		"0.1":               10_000_000,
+		"0.29":              29_000_000, // 0.29*1e8 is 28999999.999999996 in floating point
+		"21000000.00000000": 2_100_000_000_000_000,
 	} {
 		got, err := btcToSats(json.Number(in))
 		require.NoError(t, err, in)
@@ -31,6 +35,7 @@ func TestBtcToSats(t *testing.T) {
 	for _, in := range []string{
 		"", "-1", "abc", "0.000000001", "1.5.2", "NaN", "9223372036854775807", "0x10", "1e400",
 		"00000000000000000000000000000000000000001",
+		"21000000.00000001", "21000001", "-0.00000001", "1e9",
 	} {
 		_, err := btcToSats(json.Number(in))
 		require.Error(t, err, in)
@@ -73,4 +78,56 @@ func TestTxStateString(t *testing.T) {
 	require.Equal(t, "mempool", TxStateMempool.String())
 	require.Equal(t, "confirmed", TxStateConfirmed.String())
 	require.Equal(t, "unknown", TxState(42).String())
+}
+
+func TestSatPerKvBIsSafe(t *testing.T) {
+	t.Parallel()
+
+	require.EqualValues(t, 0, FeeRate(math.NaN()).SatPerKvB())
+	require.EqualValues(t, 0, FeeRate(-5).SatPerKvB())
+	require.EqualValues(t, 0, FeeRate(math.Inf(-1)).SatPerKvB())
+	require.EqualValues(t, math.MaxInt64, FeeRate(math.Inf(1)).SatPerKvB())
+	require.EqualValues(t, math.MaxInt64, FeeRate(1e300).SatPerKvB())
+}
+
+func TestCheckFeeRate(t *testing.T) {
+	t.Parallel()
+
+	for rate, ok := range map[FeeRate]bool{
+		0: true, 1: true, 10_000: true, 10_000.01: false, -1: false,
+		FeeRate(math.NaN()): false, FeeRate(math.Inf(1)): false,
+	} {
+		_, err := checkFeeRate(rate, 0)
+		require.Equal(t, ok, err == nil, "%v", float64(rate))
+
+		if err != nil {
+			require.ErrorIs(t, err, ErrInvalidResponse)
+		}
+	}
+
+	_, err := checkFeeRate(60, 50)
+	require.ErrorIs(t, err, ErrInvalidResponse)
+}
+
+func TestMerkleRoot(t *testing.T) {
+	t.Parallel()
+
+	a, b, c := chainhash.Hash{1}, chainhash.Hash{2}, chainhash.Hash{3}
+
+	one, err := merkleRoot([]chainhash.Hash{a})
+	require.NoError(t, err)
+	require.Equal(t, a, one)
+
+	pair := func(x, y chainhash.Hash) chainhash.Hash { return chainhash.DoubleHashH(append(x[:], y[:]...)) }
+
+	three, err := merkleRoot([]chainhash.Hash{a, b, c})
+	require.NoError(t, err)
+	require.Equal(t, pair(pair(a, b), pair(c, c)), three)
+
+	// [a b c c] has the root of [a b c]; it is refused (CVE-2012-2459).
+	_, err = merkleRoot([]chainhash.Hash{a, b, c, c})
+	require.ErrorIs(t, err, ErrInvalidResponse)
+
+	_, err = merkleRoot(nil)
+	require.ErrorIs(t, err, ErrInvalidResponse)
 }

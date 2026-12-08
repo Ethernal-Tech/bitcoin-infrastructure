@@ -1,7 +1,9 @@
 package provider
 
 import (
+	"encoding/json"
 	"fmt"
+	"log/slog"
 	"net/http"
 	"strings"
 
@@ -12,17 +14,35 @@ import (
 // mempool.space instances limit anonymous clients to a few requests per second.
 const DefaultEsploraRPS = 5
 
+// Default response caps in bytes.
+const (
+	// DefaultMaxRPCResponseBytes is enough for a verbosity-3 block of 4 MWU.
+	DefaultMaxRPCResponseBytes = 64 << 20
+	// DefaultMaxEsploraResponseBytes is enough for the UTXO list of an address.
+	DefaultMaxEsploraResponseBytes = 32 << 20
+)
+
 // EsploraConfig configures an EsploraClient.
+//
+// A key carried in the URL path or query is a secret: it is never logged or put in an error,
+// and String, GoString, MarshalJSON and LogValue show only scheme and host. The host is not a
+// secret: transport errors keep it.
 type EsploraConfig struct {
 	// BaseURL is the API root, for example "https://mempool.space/api" or
-	// "https://blockstream.info/api" (testnet: ".../testnet4/api"). A key carried in the URL is
-	// never logged or put in an error.
+	// "https://blockstream.info/api" (testnet: ".../testnet4/api").
 	BaseURL string `json:"baseUrl"`
 	// RPS caps the requests per second across all calls. DefaultEsploraRPS when zero.
 	RPS int `json:"rps"`
-	// Retry sets the timeout per attempt and the retries. The HTTP client of common also ends
-	// every request after 15s.
+	// Retry sets the timeout per attempt and the retries; there is no other client timeout.
 	Retry RetryConfig `json:"retry"`
+	// MaxFeeRate is the fee rate in sat/vB above which an estimate is refused as invalid.
+	// DefaultMaxFeeRate when zero.
+	MaxFeeRate FeeRate `json:"maxFeeRate"`
+	// MaxResponseBytes caps the size of a response. DefaultMaxEsploraResponseBytes when zero.
+	MaxResponseBytes int64 `json:"maxResponseBytes"`
+	// AllowInsecureHTTP permits an API key in the URL path or query over plain http to a host
+	// that is not loopback. Without it such a config is refused.
+	AllowInsecureHTTP bool `json:"allowInsecureHttp"`
 
 	// HTTPClient replaces the rate-limited client of common (tests, custom transports); RPS
 	// then has no effect.
@@ -41,14 +61,34 @@ func (c EsploraConfig) GoString() string {
 	return c.String()
 }
 
+// MarshalJSON writes the config with the URL cut to scheme and host.
+func (c EsploraConfig) MarshalJSON() ([]byte, error) {
+	type plain EsploraConfig // drops the methods: no recursion
+
+	redacted := plain(c)
+	redacted.BaseURL = redactURL(c.BaseURL)
+
+	return json.Marshal(redacted)
+}
+
+// LogValue makes slog print String() instead of the fields.
+func (c EsploraConfig) LogValue() slog.Value {
+	return slog.StringValue(c.String())
+}
+
 // validate checks the config and returns the base URL without a trailing slash.
 func (c EsploraConfig) validate() (string, error) {
-	if _, err := parseHTTPURL(c.BaseURL); err != nil {
+	u, err := parseHTTPURL(c.BaseURL)
+	if err != nil {
 		return "", fmt.Errorf("%w: baseUrl: %w", ErrInvalidConfig, err)
 	}
 
-	if c.RPS < 0 {
-		return "", fmt.Errorf("%w: rps must not be negative", ErrInvalidConfig)
+	if c.RPS < 0 || c.MaxFeeRate < 0 || c.MaxResponseBytes < 0 {
+		return "", fmt.Errorf("%w: rps, maxFeeRate and maxResponseBytes must not be negative", ErrInvalidConfig)
+	}
+
+	if err := checkTransportSecurity(u, false, c.AllowInsecureHTTP); err != nil {
+		return "", err
 	}
 
 	return strings.TrimRight(c.BaseURL, "/"), nil

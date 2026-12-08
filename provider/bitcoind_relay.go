@@ -143,12 +143,12 @@ func (c *BitcoindClient) EstimateSmartFee(ctx context.Context, confTarget int) (
 		return FeeEstimate{}, fmt.Errorf("%w: %s", ErrNoFeeEstimate, strings.Join(raw.Errors, "; "))
 	}
 
-	satPerKvB, err := btcToSats(raw.FeeRate)
+	rate, err := btcPerKvBToFeeRate(raw.FeeRate, c.maxFeeRate)
 	if err != nil {
-		return FeeEstimate{}, fmt.Errorf("estimatesmartfee: fee rate: %w", err)
+		return FeeEstimate{}, fmt.Errorf("estimatesmartfee: %w", err)
 	}
 
-	return FeeEstimate{FeeRate: feeRateFromSatPerKvB(satPerKvB), Blocks: raw.Blocks}, nil
+	return FeeEstimate{FeeRate: rate, Blocks: raw.Blocks}, nil
 }
 
 // MempoolAcceptResult is the verdict testmempoolaccept gives for one transaction.
@@ -238,7 +238,7 @@ func (c *BitcoindClient) TestMempoolAccept(ctx context.Context, txs ...*wire.Msg
 			}
 		}
 
-		if res.Fee, res.EffectiveFeeRate, err = parseFees(r.Fees); err != nil {
+		if res.Fee, res.EffectiveFeeRate, err = parseFees(r.Fees, c.maxFeeRate); err != nil {
 			return nil, fmt.Errorf("testmempoolaccept: %w", err)
 		}
 
@@ -316,7 +316,7 @@ func (c *BitcoindClient) SubmitPackage(ctx context.Context, txs []*wire.MsgTx) (
 		if r, ok := raw.TxResults[wtxid.String()]; ok {
 			res.VSize, res.Error = r.VSize, r.Error
 
-			if res.Fee, res.EffectiveFeeRate, err = parseFees(r.Fees); err != nil {
+			if res.Fee, res.EffectiveFeeRate, err = parseFees(r.Fees, c.maxFeeRate); err != nil {
 				return nil, fmt.Errorf("submitpackage: %w", err)
 			}
 		}
@@ -340,7 +340,8 @@ func (c *BitcoindClient) SubmitPackage(ctx context.Context, txs []*wire.MsgTx) (
 // Broadcast submits tx with sendrawtransaction. It is ITxProvider.Broadcast; see there for the
 // typed errors. bitcoind answers a transaction that is already in its mempool with the txid, not
 // an error, so a retry after a timeout is harmless; ErrAlreadyInChain is what a transaction that
-// was mined in the meantime gets.
+// was mined in the meantime gets. With ErrAlreadyKnown or ErrAlreadyInChain the txid computed
+// from tx is returned along with the error.
 func (c *BitcoindClient) Broadcast(ctx context.Context, tx *wire.MsgTx) (chainhash.Hash, error) {
 	rawTx, err := encodeTx(tx)
 	if err != nil {
@@ -349,10 +350,30 @@ func (c *BitcoindClient) Broadcast(ctx context.Context, tx *wire.MsgTx) (chainha
 
 	var txid string
 	if err := c.call(ctx, "sendrawtransaction", &txid, rawTx); err != nil {
+		return broadcastResult(tx, err)
+	}
+
+	got, err := parseHash("sendrawtransaction", txid)
+	if err != nil {
 		return chainhash.Hash{}, err
 	}
 
-	return parseHash("sendrawtransaction", txid)
+	if got != tx.TxHash() {
+		return chainhash.Hash{}, fmt.Errorf("sendrawtransaction: %w: node returned txid %s for transaction %s",
+			ErrInvalidResponse, got, tx.TxHash())
+	}
+
+	return got, nil
+}
+
+// broadcastResult returns the local txid with an "already there" error, which callers treat as
+// success, and the zero hash with any other error.
+func broadcastResult(tx *wire.MsgTx, err error) (chainhash.Hash, error) {
+	if errors.Is(err, ErrAlreadyKnown) || errors.Is(err, ErrAlreadyInChain) {
+		return tx.TxHash(), err
+	}
+
+	return chainhash.Hash{}, err
 }
 
 func encodeTxs(txs []*wire.MsgTx) ([]string, error) {
@@ -389,7 +410,7 @@ func parseHashes(in []string) ([]chainhash.Hash, error) {
 
 // parseFees converts the fees object of testmempoolaccept and submitpackage: the base fee in
 // BTC and the effective fee rate in BTC/kvB; both are absent for a transaction not accepted.
-func parseFees(f rawFees) (fee int64, rate FeeRate, err error) {
+func parseFees(f rawFees, maxRate FeeRate) (fee int64, rate FeeRate, err error) {
 	if f.Base != "" {
 		if fee, err = btcToSats(f.Base); err != nil {
 			return 0, 0, fmt.Errorf("fee: %w", err)
@@ -397,12 +418,9 @@ func parseFees(f rawFees) (fee int64, rate FeeRate, err error) {
 	}
 
 	if f.EffectiveFeeRate != "" {
-		satPerKvB, err := btcToSats(f.EffectiveFeeRate)
-		if err != nil {
-			return 0, 0, fmt.Errorf("effective fee rate: %w", err)
+		if rate, err = btcPerKvBToFeeRate(f.EffectiveFeeRate, maxRate); err != nil {
+			return 0, 0, fmt.Errorf("effective %w", err)
 		}
-
-		rate = feeRateFromSatPerKvB(satPerKvB)
 	}
 
 	return fee, rate, nil

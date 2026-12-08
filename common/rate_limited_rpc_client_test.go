@@ -2,6 +2,7 @@ package common
 
 import (
 	"bytes"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -108,4 +109,25 @@ func TestNewRateLimitedHTTPClient(t *testing.T) {
 	// 20 rps: one request every 50ms, so five requests take at least 4 intervals.
 	assert.GreaterOrEqual(t, time.Since(start), 190*time.Millisecond)
 	assert.Equal(t, int32(5), requests.Load())
+}
+
+func TestRequestLogNameNeverHasThePath(t *testing.T) {
+	t.Parallel()
+
+	get, err := http.NewRequest(http.MethodGet, "https://host.example/v1/SECRETKEY/api/blocks/tip/height?k=SECRETKEY", nil)
+	require.NoError(t, err)
+	assert.Equal(t, "GET", requestLogName(get))
+
+	labelled := get.WithContext(WithRouteLabel(get.Context(), "GET /blocks/tip/height"))
+	assert.Equal(t, "GET /blocks/tip/height", requestLogName(labelled))
+
+	badPost, err := http.NewRequest(http.MethodPost, "http://node/wallet/SECRETKEY", strings.NewReader("not json"))
+	require.NoError(t, err)
+	assert.Equal(t, "POST", requestLogName(badPost))
+
+	rpc, err := http.NewRequest(http.MethodPost, "http://node/SECRETKEY", strings.NewReader(`{"method":"getblock"}`))
+	require.NoError(t, err)
+
+	rpc.GetBody = func() (io.ReadCloser, error) { return io.NopCloser(strings.NewReader(`{"method":"getblock"}`)), nil }
+	assert.Equal(t, "getblock", requestLogName(rpc))
 }

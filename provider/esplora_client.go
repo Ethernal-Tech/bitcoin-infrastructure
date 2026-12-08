@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"net/http"
 	"net/url"
 	"sort"
@@ -19,9 +20,6 @@ import (
 
 	"github.com/Ethernal-Tech/bitcoin-infrastructure/common"
 )
-
-// maxEsploraResponse caps a response body; the largest answer used is an address's UTXO list.
-const maxEsploraResponse = 32 << 20
 
 var _ ITxProvider = (*EsploraClient)(nil)
 
@@ -38,13 +36,27 @@ var _ ITxProvider = (*EsploraClient)(nil)
 //	GET  /tx/:txid/status      GetTxStatus
 //
 // Requests go through the rate-limited HTTP client of common and the retry policy of the
-// config: transport errors, timeouts, 408, 429 and 5xx are retried, any other status is not. A
-// EsploraClient is safe for concurrent use.
+// config: transport errors, timeouts, 408, 429 and 5xx are retried, any other status is not.
+// The server is not trusted: a transaction that does not hash to the txid asked for, a broadcast
+// answered with another txid, an amount above the supply and a fee rate above the cap are
+// errors (ErrInvalidResponse). An EsploraClient is safe for concurrent use.
 type EsploraClient struct {
-	baseURL    string
-	retry      RetryConfig
-	logger     hclog.Logger
-	httpClient *http.Client
+	baseURL     string
+	retry       RetryConfig
+	maxFeeRate  FeeRate
+	maxResponse int64
+	logger      hclog.Logger
+	httpClient  *http.Client
+}
+
+// String shows the client without its base URL, which may hold an API key.
+func (c *EsploraClient) String() string {
+	return "EsploraClient{host: " + hostOf(c.baseURL) + "}"
+}
+
+// GoString is String, so %#v does not print the base URL either.
+func (c *EsploraClient) GoString() string {
+	return c.String()
 }
 
 // NewEsploraClient validates cfg and returns a client; it makes no request.
@@ -66,21 +78,35 @@ func NewEsploraClient(cfg EsploraConfig) (*EsploraClient, error) {
 			rps = DefaultEsploraRPS
 		}
 
-		httpClient = common.NewRateLimitedHTTPClient(rps, logger)
+		// No client-wide timeout: Retry.Timeout bounds every attempt.
+		httpClient = common.NewHTTPClient(rps, nil, 0, logger)
 	}
 
-	return &EsploraClient{baseURL: baseURL, retry: cfg.Retry.withDefaults(), logger: logger, httpClient: httpClient}, nil
+	client := &EsploraClient{
+		baseURL: baseURL, retry: cfg.Retry.withDefaults(), logger: logger, httpClient: httpClient,
+		maxFeeRate: cfg.MaxFeeRate, maxResponse: cfg.MaxResponseBytes,
+	}
+
+	if client.maxResponse == 0 {
+		client.maxResponse = DefaultMaxEsploraResponseBytes
+	}
+
+	return client, nil
 }
 
 // do sends one request with retries and returns the body of a 2xx response. Any other status
 // is an *HTTPStatusError.
-func (c *EsploraClient) do(ctx context.Context, method, path string, body []byte) ([]byte, error) {
+// route is the label of the request for logs, such as "/address/:addr/utxo": the real path may
+// hold the address, a txid, and the API key of the base URL, and is never logged.
+func (c *EsploraClient) do(ctx context.Context, method, route, path string, body []byte) ([]byte, error) {
+	ctx = common.WithRouteLabel(ctx, method+" "+route)
+
 	return withRetry(ctx, c.retry, c.logger, func(ctx context.Context) ([]byte, error) {
-		return c.doOnce(ctx, method, path, body)
+		return c.doOnce(ctx, method, route, path, body)
 	})
 }
 
-func (c *EsploraClient) doOnce(ctx context.Context, method, path string, body []byte) ([]byte, error) {
+func (c *EsploraClient) doOnce(ctx context.Context, method, route, path string, body []byte) ([]byte, error) {
 	var reader io.Reader
 	if body != nil {
 		reader = bytes.NewReader(body)
@@ -88,7 +114,7 @@ func (c *EsploraClient) doOnce(ctx context.Context, method, path string, body []
 
 	req, err := http.NewRequestWithContext(ctx, method, c.baseURL+path, reader)
 	if err != nil {
-		return nil, fmt.Errorf("%s %s: %w", method, path, errors.New("invalid request"))
+		return nil, fmt.Errorf("%s %s: %w", method, route, errors.New("invalid request"))
 	}
 
 	if body != nil {
@@ -97,29 +123,29 @@ func (c *EsploraClient) doOnce(ctx context.Context, method, path string, body []
 
 	resp, err := c.httpClient.Do(req)
 	if err != nil {
-		return nil, fmt.Errorf("%s %s: %w", method, path, stripRequestURL(err))
+		return nil, fmt.Errorf("%s %s: %w", method, route, stripRequestURL(err))
 	}
 	defer resp.Body.Close()
 
-	raw, err := io.ReadAll(io.LimitReader(resp.Body, maxEsploraResponse+1))
+	raw, err := io.ReadAll(io.LimitReader(resp.Body, c.maxResponse+1))
 	if err != nil {
-		return nil, fmt.Errorf("%s %s: read response: %w", method, path, stripRequestURL(err))
+		return nil, fmt.Errorf("%s %s: read response: %w", method, route, stripRequestURL(err))
 	}
 
-	if len(raw) > maxEsploraResponse {
-		return nil, fmt.Errorf("%s %s: response larger than %d bytes", method, path, maxEsploraResponse)
+	if int64(len(raw)) > c.maxResponse {
+		return nil, fmt.Errorf("%s %s: response larger than %d bytes", method, route, c.maxResponse)
 	}
 
 	if resp.StatusCode < http.StatusOK || resp.StatusCode >= http.StatusMultipleChoices {
-		return nil, fmt.Errorf("%s %s: %w", method, path, newHTTPStatusError(resp.StatusCode, raw))
+		return nil, fmt.Errorf("%s %s: %w", method, route, newHTTPStatusError(resp.StatusCode, raw))
 	}
 
 	return raw, nil
 }
 
 // get fetches path and maps a 404 to ErrNotFound.
-func (c *EsploraClient) get(ctx context.Context, path string) ([]byte, error) {
-	raw, err := c.do(ctx, http.MethodGet, path, nil)
+func (c *EsploraClient) get(ctx context.Context, route, path string) ([]byte, error) {
+	raw, err := c.do(ctx, http.MethodGet, route, path, nil)
 	if err != nil {
 		var statusErr *HTTPStatusError
 		if errors.As(err, &statusErr) && statusErr.StatusCode == http.StatusNotFound {
@@ -132,14 +158,14 @@ func (c *EsploraClient) get(ctx context.Context, path string) ([]byte, error) {
 	return raw, nil
 }
 
-func (c *EsploraClient) getJSON(ctx context.Context, path string, out any) error {
-	raw, err := c.get(ctx, path)
+func (c *EsploraClient) getJSON(ctx context.Context, route, path string, out any) error {
+	raw, err := c.get(ctx, route, path)
 	if err != nil {
 		return err
 	}
 
 	if err := json.Unmarshal(raw, out); err != nil {
-		return fmt.Errorf("GET %s: decode response: %w", path, err)
+		return fmt.Errorf("GET %s: decode response: %w", route, err)
 	}
 
 	return nil
@@ -163,7 +189,7 @@ func (c *EsploraClient) GetUtxos(ctx context.Context, addr string) ([]Utxo, erro
 		Status esploraStatus `json:"status"`
 	}
 
-	if err := c.getJSON(ctx, "/address/"+url.PathEscape(addr)+"/utxo", &raw); err != nil {
+	if err := c.getJSON(ctx, "/address/:addr/utxo", "/address/"+url.PathEscape(addr)+"/utxo", &raw); err != nil {
 		return nil, err
 	}
 
@@ -173,6 +199,10 @@ func (c *EsploraClient) GetUtxos(ctx context.Context, addr string) ([]Utxo, erro
 		txid, err := chainhash.NewHashFromStr(u.Txid)
 		if err != nil {
 			return nil, fmt.Errorf("utxo txid: %w", err)
+		}
+
+		if u.Value < 0 || u.Value > maxSatoshi {
+			return nil, fmt.Errorf("%w: utxo value %d", ErrInvalidResponse, u.Value)
 		}
 
 		utxo := Utxo{OutPoint: *wire.NewOutPoint(txid, u.Vout), Value: u.Value, Confirmed: u.Status.Confirmed}
@@ -199,7 +229,7 @@ func (c *EsploraClient) GetTip(ctx context.Context) (Tip, error) {
 			return Tip{}, err
 		}
 
-		raw, err := c.get(ctx, "/blocks/tip/height")
+		raw, err := c.get(ctx, "/blocks/tip/height", "/blocks/tip/height")
 		if err != nil {
 			return Tip{}, err
 		}
@@ -223,7 +253,7 @@ func (c *EsploraClient) GetTip(ctx context.Context) (Tip, error) {
 }
 
 func (c *EsploraClient) tipHash(ctx context.Context) (chainhash.Hash, error) {
-	raw, err := c.get(ctx, "/blocks/tip/hash")
+	raw, err := c.get(ctx, "/blocks/tip/hash", "/blocks/tip/hash")
 	if err != nil {
 		return chainhash.Hash{}, err
 	}
@@ -243,7 +273,7 @@ func (c *EsploraClient) tipHash(ctx context.Context) (chainhash.Hash, error) {
 // below all. An empty answer is ErrNoFeeEstimate.
 func (c *EsploraClient) EstimateFeeRate(ctx context.Context, confTarget int) (FeeRate, error) {
 	var estimates map[string]float64
-	if err := c.getJSON(ctx, "/fee-estimates", &estimates); err != nil {
+	if err := c.getJSON(ctx, "/fee-estimates", "/fee-estimates", &estimates); err != nil {
 		return 0, err
 	}
 
@@ -251,7 +281,7 @@ func (c *EsploraClient) EstimateFeeRate(ctx context.Context, confTarget int) (Fe
 
 	for key, rate := range estimates {
 		target, err := strconv.Atoi(key)
-		if err != nil || target <= 0 || rate <= 0 {
+		if err != nil || target <= 0 || rate <= 0 || math.IsNaN(rate) || math.IsInf(rate, 0) {
 			continue
 		}
 
@@ -274,21 +304,28 @@ func (c *EsploraClient) EstimateFeeRate(ctx context.Context, confTarget int) (Fe
 		chosen = target
 	}
 
-	return FeeRate(estimates[strconv.Itoa(chosen)]), nil
+	rate, err := checkFeeRate(FeeRate(estimates[strconv.Itoa(chosen)]), c.maxFeeRate)
+	if err != nil {
+		return 0, fmt.Errorf("fee-estimates: %w", err)
+	}
+
+	return rate, nil
 }
 
 // Broadcast submits tx with POST /tx. The server relays bitcoind's verdict as a 400 whose body
 // quotes the reason, which is mapped to ErrAlreadyInChain, ErrAlreadyKnown or ErrMissingInputs;
-// other rejections are an *HTTPStatusError, and are not retried.
+// other rejections are an *HTTPStatusError, and are not retried. With ErrAlreadyKnown or
+// ErrAlreadyInChain the txid computed from tx is returned along with the error. A server that
+// answers with another txid than tx's is an ErrInvalidResponse.
 func (c *EsploraClient) Broadcast(ctx context.Context, tx *wire.MsgTx) (chainhash.Hash, error) {
 	rawTx, err := encodeTx(tx)
 	if err != nil {
 		return chainhash.Hash{}, err
 	}
 
-	raw, err := c.do(ctx, http.MethodPost, "/tx", []byte(rawTx))
+	raw, err := c.do(ctx, http.MethodPost, "/tx", "/tx", []byte(rawTx))
 	if err != nil {
-		return chainhash.Hash{}, err
+		return broadcastResult(tx, err)
 	}
 
 	txid, err := chainhash.NewHashFromStr(strings.TrimSpace(string(raw)))
@@ -296,17 +333,27 @@ func (c *EsploraClient) Broadcast(ctx context.Context, tx *wire.MsgTx) (chainhas
 		return chainhash.Hash{}, fmt.Errorf("broadcast: txid in response: %w", err)
 	}
 
+	if *txid != tx.TxHash() {
+		return chainhash.Hash{}, fmt.Errorf("broadcast: %w: server returned txid %s for transaction %s",
+			ErrInvalidResponse, txid, tx.TxHash())
+	}
+
 	return *txid, nil
 }
 
 // GetTx returns the transaction with the given txid from /tx/:txid/hex, or ErrNotFound.
 func (c *EsploraClient) GetTx(ctx context.Context, txid chainhash.Hash) (*wire.MsgTx, error) {
-	raw, err := c.get(ctx, "/tx/"+txid.String()+"/hex")
+	raw, err := c.get(ctx, "/tx/:txid/hex", "/tx/"+txid.String()+"/hex")
 	if err != nil {
 		return nil, err
 	}
 
-	return decodeTx(strings.TrimSpace(string(raw)))
+	tx, err := decodeTx(strings.TrimSpace(string(raw)))
+	if err != nil {
+		return nil, err
+	}
+
+	return tx, checkTxID(tx, txid)
 }
 
 // GetTxStatus returns the state of the transaction from /tx/:txid/status. A transaction the
@@ -314,7 +361,7 @@ func (c *EsploraClient) GetTx(ctx context.Context, txid chainhash.Hash) (*wire.M
 func (c *EsploraClient) GetTxStatus(ctx context.Context, txid chainhash.Hash) (TxStatus, error) {
 	var raw esploraStatus
 
-	err := c.getJSON(ctx, "/tx/"+txid.String()+"/status", &raw)
+	err := c.getJSON(ctx, "/tx/:txid/status", "/tx/"+txid.String()+"/status", &raw)
 
 	switch {
 	case errors.Is(err, ErrNotFound):

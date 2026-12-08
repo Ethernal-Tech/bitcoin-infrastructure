@@ -3,12 +3,16 @@ package provider
 import (
 	"crypto/tls"
 	"crypto/x509"
+	"encoding/json"
 	"errors"
 	"fmt"
+	"log/slog"
+	"net"
 	"net/http"
 	"net/url"
 	"os"
 	"strings"
+	"time"
 
 	"github.com/hashicorp/go-hclog"
 )
@@ -51,8 +55,10 @@ func (c TLSConfig) build() (*tls.Config, error) {
 // BitcoindConfig configures a BitcoindClient, one per validator or relayer endpoint.
 //
 // The endpoint may be an own node or a hosted provider. Hosted providers often carry their API
-// key in the URL, so the URL is treated as a secret: it is never logged or put in an error, and
-// String and GoString show only its host.
+// key in the URL path or query, so the URL is treated as a secret: it is never logged or put in
+// an error, and String, GoString, MarshalJSON and LogValue show only scheme and host. The host
+// is not a secret: transport errors keep it (as host:port); the path, query, userinfo, user,
+// password and cookie contents are what stay hidden.
 type BitcoindConfig struct {
 	// URL is the JSON-RPC endpoint, for example "http://127.0.0.1:8332" or "https://host/key".
 	URL string `json:"url"`
@@ -68,6 +74,19 @@ type BitcoindConfig struct {
 	RPS int `json:"rps"`
 	// Retry sets the timeout per attempt and the retries.
 	Retry RetryConfig `json:"retry"`
+	// ScanTimeout bounds one scantxoutset attempt (GetUtxos), which walks the whole UTXO set
+	// and takes far longer than other calls. Default 5 minutes. A scan that runs out of time is
+	// aborted on the node and not retried.
+	ScanTimeout time.Duration `json:"scanTimeout"`
+	// MaxFeeRate is the fee rate in sat/vB above which an estimate is refused as invalid.
+	// DefaultMaxFeeRate when zero.
+	MaxFeeRate FeeRate `json:"maxFeeRate"`
+	// MaxResponseBytes caps the size of a response. DefaultMaxRPCResponseBytes when zero.
+	MaxResponseBytes int64 `json:"maxResponseBytes"`
+	// AllowInsecureHTTP permits credentials, or a URL path or query that may hold an API key,
+	// over plain http to a host that is not loopback. Without it such a config is refused,
+	// because anyone on the path could read the secret.
+	AllowInsecureHTTP bool `json:"allowInsecureHttp"`
 
 	// HTTPClient replaces the HTTP client the backend builds (tests, custom transports). TLS
 	// and RPS then have no effect.
@@ -80,6 +99,25 @@ type BitcoindConfig struct {
 func (c BitcoindConfig) String() string {
 	return fmt.Sprintf("BitcoindConfig{host: %s, auth: %t, tls: %t, rps: %d}",
 		hostOf(c.URL), c.User != "" || c.CookieFile != "", !c.TLS.isZero(), c.RPS)
+}
+
+// MarshalJSON writes the config with the URL cut to scheme and host and the user and password
+// replaced by a marker, so a marshalled config (a log line, a debug dump) holds no secret.
+// Unmarshalling reads the fields as they are.
+func (c BitcoindConfig) MarshalJSON() ([]byte, error) {
+	type plain BitcoindConfig // drops the methods: no recursion
+
+	redacted := plain(c)
+	redacted.URL = redactURL(c.URL)
+	redacted.User = redactSecret(c.User)
+	redacted.Password = redactSecret(c.Password)
+
+	return json.Marshal(redacted)
+}
+
+// LogValue makes slog print String() instead of the fields.
+func (c BitcoindConfig) LogValue() slog.Value {
+	return slog.StringValue(c.String())
 }
 
 // GoString is String, so %#v does not print credentials either.
@@ -108,11 +146,13 @@ func (c BitcoindConfig) validate() error {
 		return fmt.Errorf("%w: tls settings need an https url", ErrInvalidConfig)
 	}
 
-	if c.RPS < 0 {
-		return fmt.Errorf("%w: rps must not be negative", ErrInvalidConfig)
+	if c.RPS < 0 || c.ScanTimeout < 0 || c.MaxFeeRate < 0 || c.MaxResponseBytes < 0 {
+		return fmt.Errorf("%w: rps, scanTimeout, maxFeeRate and maxResponseBytes must not be negative", ErrInvalidConfig)
 	}
 
-	return nil
+	hasSecret := hasBasic || c.CookieFile != ""
+
+	return checkTransportSecurity(u, hasSecret, c.AllowInsecureHTTP)
 }
 
 // authorization returns the user and password to send, reading the cookie file when set.
@@ -160,4 +200,49 @@ func parseHTTPURL(raw string) (*url.URL, error) {
 	}
 
 	return u, nil
+}
+
+// checkTransportSecurity refuses a secret (credentials, or an API key that sits in the URL path
+// or query) on plain http to a host that is not loopback.
+func checkTransportSecurity(u *url.URL, hasSecret, allowInsecure bool) error {
+	if u.Scheme != schemeHTTP || allowInsecure || isLoopbackHost(u.Hostname()) {
+		return nil
+	}
+
+	if hasSecret || u.User != nil || (u.Path != "" && u.Path != "/") || u.RawQuery != "" {
+		return fmt.Errorf("%w: credentials or an API key over plain http to a remote host; "+
+			"use https or set allowInsecureHttp", ErrInvalidConfig)
+	}
+
+	return nil
+}
+
+func isLoopbackHost(host string) bool {
+	if strings.EqualFold(host, "localhost") {
+		return true
+	}
+
+	ip := net.ParseIP(host)
+
+	return ip != nil && ip.IsLoopback()
+}
+
+// redactURL keeps scheme and host of rawURL, the only parts that are not secret.
+func redactURL(rawURL string) string {
+	u, err := url.Parse(rawURL)
+	if err != nil || u.Host == "" {
+		return "[invalid]"
+	}
+
+	return u.Scheme + "://" + u.Host
+}
+
+const redactedMarker = "[redacted]"
+
+func redactSecret(s string) string {
+	if s == "" {
+		return ""
+	}
+
+	return redactedMarker
 }
