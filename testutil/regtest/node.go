@@ -183,6 +183,7 @@ func launch(tb testing.TB, binary string) (*Node, error) {
 		"-listen=0",
 		"-fallbackfee=0.0002",
 		"-acceptnonstdtxn=0",
+		"-txindex=1", // lets getrawtransaction find confirmed transactions by txid
 		"-printtoconsole=0",
 	)
 

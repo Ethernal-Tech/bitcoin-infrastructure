@@ -1,0 +1,185 @@
+package provider
+
+import (
+	"errors"
+	"fmt"
+	"net/http"
+	"net/url"
+	"strings"
+)
+
+// Sentinel errors both backends return, wrapped with the backend's message; test them with
+// errors.Is.
+var (
+	// ErrAlreadyInChain means the transaction (or its outputs) is already in a block. bitcoind
+	// says "Transaction already in block chain" or "Transaction outputs already in utxo set".
+	ErrAlreadyInChain = errors.New("transaction already in block chain")
+	// ErrAlreadyKnown means the node already has the transaction in its mempool. bitcoind says
+	// "txn-already-known" or "txn-already-in-mempool".
+	ErrAlreadyKnown = errors.New("transaction already known")
+	// ErrMissingInputs means the transaction spends an output that does not exist or is already
+	// spent ("bad-txns-inputs-missingorspent"; "missing-inputs" in testmempoolaccept).
+	ErrMissingInputs = errors.New("transaction inputs missing or spent")
+	// ErrNotFound means the transaction, block or mempool entry does not exist.
+	ErrNotFound = errors.New("not found")
+	// ErrNoFeeEstimate means the backend has no fee estimate for the request, which is normal
+	// on a node that has just started or on regtest.
+	ErrNoFeeEstimate = errors.New("no fee estimate available")
+	// ErrRejected means the node refused a transaction for a policy or consensus reason that has
+	// no sentinel of its own (testmempoolaccept and submitpackage report these as text).
+	ErrRejected = errors.New("transaction rejected")
+	// ErrPackageRejected means submitpackage did not accept every transaction of the package.
+	ErrPackageRejected = errors.New("package rejected")
+	// ErrPrevoutsUnavailable means a block came back without the prevouts of its inputs, which
+	// bitcoind leaves out when it has no undo data for the block (pruned, or not on the best
+	// chain). The indexer must not use such a block.
+	ErrPrevoutsUnavailable = errors.New("block prevouts unavailable")
+	// ErrMethodNotFound means the endpoint does not offer the RPC method, as with hosted
+	// providers that leave out submitpackage or verbosity-3 blocks.
+	ErrMethodNotFound = errors.New("rpc method not found")
+	// ErrScanInProgress means bitcoind is busy with another scantxoutset call, which it runs
+	// one at a time. It is retried.
+	ErrScanInProgress = errors.New("scantxoutset already in progress")
+	// ErrNodeWarmingUp means bitcoind is still starting. It is retried.
+	ErrNodeWarmingUp = errors.New("node is warming up")
+	// ErrInvalidConfig means a backend configuration is unusable.
+	ErrInvalidConfig = errors.New("invalid provider config")
+)
+
+// mapRejection returns the sentinel that matches a node's rejection message, or nil. Both
+// bitcoind and Esplora-style servers quote bitcoind's reasons, so one mapping serves both.
+func mapRejection(message string) error {
+	msg := strings.ToLower(message)
+
+	switch {
+	case strings.Contains(msg, "already in block chain"),
+		strings.Contains(msg, "already in utxo set"):
+		return ErrAlreadyInChain
+	case strings.Contains(msg, "txn-already-known"),
+		strings.Contains(msg, "txn-already-in-mempool"):
+		return ErrAlreadyKnown
+	case strings.Contains(msg, "bad-txns-inputs-missingorspent"),
+		strings.Contains(msg, "missing-inputs"), // testmempoolaccept and submitpackage
+		strings.Contains(msg, "missing inputs"):
+		return ErrMissingInputs
+	default:
+		return nil
+	}
+}
+
+// bitcoind RPC error codes the client interprets (src/rpc/protocol.h).
+const (
+	rpcCodeMethodNotFound      = -32601
+	rpcCodeInvalidAddressOrKey = -5
+	rpcCodeInvalidParameter    = -8
+	rpcCodeAlreadyInChain      = -27
+	rpcCodeInWarmup            = -28
+)
+
+// RPCError is an error object a JSON-RPC endpoint returned for a call. When the error is one
+// the package recognises it unwraps to the matching sentinel (ErrAlreadyKnown, ...).
+type RPCError struct {
+	Code    int    `json:"code"`
+	Message string `json:"message"`
+
+	method string
+	kind   error
+}
+
+func (e *RPCError) Error() string {
+	return fmt.Sprintf("%s: rpc error %d: %s", e.method, e.Code, e.Message)
+}
+
+// Unwrap returns the sentinel for the error, or nil when it is not a recognised one.
+func (e *RPCError) Unwrap() error {
+	return e.kind
+}
+
+// classify sets the sentinel the error unwraps to.
+func (e *RPCError) classify() {
+	switch {
+	case e.Code == rpcCodeAlreadyInChain:
+		e.kind = ErrAlreadyInChain
+	case e.Code == rpcCodeInWarmup:
+		e.kind = ErrNodeWarmingUp
+	case e.Code == rpcCodeMethodNotFound:
+		e.kind = ErrMethodNotFound
+	case e.Code == rpcCodeInvalidParameter && strings.Contains(strings.ToLower(e.Message), "scan already in progress"):
+		e.kind = ErrScanInProgress
+	default:
+		e.kind = mapRejection(e.Message)
+	}
+}
+
+// notFoundOnCode maps an RPC error with one of the codes to ErrNotFound and returns every other
+// error as it is. bitcoind uses -5 for "no such transaction/block" but also for malformed keys
+// and descriptors, so each method names the codes that mean "not found" for it.
+func notFoundOnCode(err error, codes ...int) error {
+	var rpcErr *RPCError
+	if !errors.As(err, &rpcErr) {
+		return err
+	}
+
+	for _, code := range codes {
+		if rpcErr.Code == code {
+			return fmt.Errorf("%w: %w", ErrNotFound, err)
+		}
+	}
+
+	return err
+}
+
+// HTTPStatusError is the error for an HTTP response with a status the client cannot use. Its
+// body is cut to a short prefix.
+type HTTPStatusError struct {
+	StatusCode int
+	Body       string
+	// Rejection is the sentinel for a broadcast rejection quoted in the body, or nil.
+	Rejection error
+}
+
+func (e *HTTPStatusError) Error() string {
+	if e.Body == "" {
+		return fmt.Sprintf("http status %d", e.StatusCode)
+	}
+
+	return fmt.Sprintf("http status %d: %s", e.StatusCode, e.Body)
+}
+
+// Unwrap returns the sentinel for the rejection quoted in the body, or nil.
+func (e *HTTPStatusError) Unwrap() error {
+	return e.Rejection
+}
+
+const maxErrorBody = 512
+
+func newHTTPStatusError(status int, body []byte) *HTTPStatusError {
+	text := strings.TrimSpace(string(body))
+	if len(text) > maxErrorBody {
+		text = text[:maxErrorBody] + "..."
+	}
+
+	return &HTTPStatusError{StatusCode: status, Body: text, Rejection: mapRejection(text)}
+}
+
+// retryableStatus reports whether a server may answer differently on the next attempt.
+func retryableStatus(status int) bool {
+	switch status {
+	case http.StatusRequestTimeout, http.StatusTooManyRequests, http.StatusInternalServerError,
+		http.StatusBadGateway, http.StatusServiceUnavailable, http.StatusGatewayTimeout:
+		return true
+	default:
+		return false
+	}
+}
+
+// stripRequestURL removes the request URL from a transport error. Hosted providers often carry
+// an API key in the URL, and net/http repeats the URL in its errors.
+func stripRequestURL(err error) error {
+	var urlErr *url.Error
+	if errors.As(err, &urlErr) {
+		return fmt.Errorf("%s: %w", urlErr.Op, urlErr.Err)
+	}
+
+	return err
+}

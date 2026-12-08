@@ -15,14 +15,14 @@ Module: `github.com/Ethernal-Tech/bitcoin-infrastructure`, Go 1.27.3.
 | `indexer/db/bbolt` | bbolt storage for the indexer. |
 | `wallet/` | BIP340 keys and the two-key `Wallet` (payment and fee) kept in a `secrets` manager, k-of-n `multi_a` Taproot scripts with the NUMS internal key, bech32m addresses for every network, BIP341 script-path sighash and signing, proof of possession. Witness batches and assembly come later. |
 | `sendtx/` | User transactions (deposits with OP_RETURN metadata) and generic transfers. |
-| `provider/` | Chain data interface (UTXOs, tip, fee estimate, broadcast, tx status) with bitcoind RPC and Esplora REST backends. |
+| `provider/` | `ITxProvider` (UTXOs, tip, fee estimate in sat/vB, broadcast, transaction, transaction status) with two backends: `BitcoindClient` (JSON-RPC to an own node or hosted provider: the indexer and relayer calls incl. `getblock` verbosity 3, `testmempoolaccept` and `submitpackage`; UTXOs through `scantxoutset`) and `EsploraClient` (Esplora/mempool REST for the website). Retries through `common.ExecuteWithRetry`; typed errors (`ErrAlreadyKnown`, `ErrAlreadyInChain`, `ErrMissingInputs`, ...). |
 | `txbuilder/` | Unsigned transaction construction: input selection, outputs, change and fee. |
 | `runes/` | Runes protocol data in OP_RETURN outputs. |
 | `cmd/` | Command-line tools. |
 | `testutil/regtest` | Integration test helper: start, attach to and stop a regtest bitcoind, mine blocks, fund addresses. |
 | `gorules/` | ruleguard rules run by the linter (no `0777` file modes, no `panic`, `time.Now()` must be UTC). |
 
-`indexer`, `sendtx`, `provider`, `txbuilder`, `runes` and `cmd` hold only their package
+`indexer`, `sendtx`, `txbuilder`, `runes` and `cmd` hold only their package
 documentation so far; their code is added by later tasks.
 
 ## Make targets
@@ -52,7 +52,7 @@ and `BITCOIN_REGTEST_RPC_PASSWORD`) when it is set; otherwise it launches `bitco
 creates its own wallet (unloaded again when an attached test ends), so tests can share one node.
 Mined coinbases and `Send`/`Fund` payments go through one `regtest-funder` wallet per node, so the
 regtest subsidy halving every 150 blocks does not starve later tests. It refuses a node that is not
-on regtest. The nodes run with `-acceptnonstdtxn=0`, so what they accept is what a mainnet or
+on regtest. The nodes run with `-acceptnonstdtxn=0` and `-txindex=1`, so what they accept is what a mainnet or
 testnet4 node would relay.
 
 Run them locally:
