@@ -350,6 +350,10 @@ func (n *Node) MineTo(tb testing.TB, address string, blocks int) []string {
 	n.Call(tb, "generatetoaddress", &hashes, blocks, address)
 	require.Len(tb, hashes, blocks)
 
+	// Wallets learn of a new block asynchronously; wait until they have, so that a wallet call
+	// right after Mine (gettransaction, listunspent) sees the block's transactions as confirmed.
+	n.Call(tb, "syncwithvalidationinterfacequeue", nil)
+
 	return hashes
 }
 

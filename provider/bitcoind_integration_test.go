@@ -92,6 +92,15 @@ func (c walletCoin) outPoint(t *testing.T) *wire.OutPoint {
 	return wire.NewOutPoint(hash, c.Vout)
 }
 
+func hashFromString(t *testing.T, s string) chainhash.Hash {
+	t.Helper()
+
+	hash, err := chainhash.NewHashFromStr(s)
+	require.NoError(t, err)
+
+	return *hash
+}
+
 func decodeHex(t *testing.T, s string) []byte {
 	t.Helper()
 
@@ -214,6 +223,58 @@ func hasTxIndex(t *testing.T, node *regtest.Node) bool {
 	return ok
 }
 
+// The tests may share one regtest node with tests that mine blocks at any moment (CI runs every
+// package against one node), so a transaction that is in the mempool can be mined between two
+// calls, and the tip can move between a mining call and the next read. The helpers below let a
+// test assert what holds either way.
+
+// confirmedIn returns the hash of the block that holds txid, or "" while it is in the mempool.
+func confirmedIn(t *testing.T, node *regtest.Node, txid chainhash.Hash) string {
+	t.Helper()
+
+	var tx struct {
+		BlockHash string `json:"blockhash"`
+	}
+
+	node.Call(t, "getrawtransaction", &tx, txid.String(), true)
+
+	return tx.BlockHash
+}
+
+// mempoolEntryUnlessMined returns the mempool entry of txid, or nil when another test mined the
+// transaction in the meantime (the entry is then ErrNotFound and the transaction is in a block).
+func mempoolEntryUnlessMined(
+	t *testing.T, node *regtest.Node, client *provider.BitcoindClient, txid chainhash.Hash,
+) *provider.MempoolEntry {
+	t.Helper()
+
+	entry, err := client.GetMempoolEntry(context.Background(), txid)
+	if err == nil {
+		return entry
+	}
+
+	require.ErrorIs(t, err, provider.ErrNotFound)
+	require.NotEmpty(t, confirmedIn(t, node, txid), "transaction is neither in the mempool nor in a block")
+
+	return nil
+}
+
+// requireInMempoolOrMined checks that every txid is in the mempool list or in a block.
+func requireInMempoolOrMined(
+	t *testing.T, node *regtest.Node, client *provider.BitcoindClient, txids ...chainhash.Hash,
+) {
+	t.Helper()
+
+	mempool, err := client.GetRawMempool(context.Background())
+	require.NoError(t, err)
+
+	for _, txid := range txids {
+		if !slices.Contains(mempool, txid) {
+			require.NotEmpty(t, confirmedIn(t, node, txid), "transaction is neither in the mempool nor in a block")
+		}
+	}
+}
+
 // TestIntegrationBitcoindIndexerCalls runs getblockhash, getblockheader, getbestblockhash and
 // getblock with verbosity 3, and checks that the prevouts come back.
 func TestIntegrationBitcoindIndexerCalls(t *testing.T) {
@@ -221,46 +282,71 @@ func TestIntegrationBitcoindIndexerCalls(t *testing.T) {
 	client := newBitcoindClient(t, node)
 	ctx := context.Background()
 
-	// A block with a payment: the coinbase plus one transaction that spends a funder coin.
-	node.Fund(t, node.NewAddress(t), utxoValue)
+	// A block with a payment: the coinbase plus the transaction that spends a funder coin. Other
+	// tests may mine on top of it or put their own transactions into it, so the block is the one
+	// that holds the payment, not the tip.
+	txid := node.Fund(t, node.NewAddress(t), utxoValue)
+
+	var funding struct {
+		BlockHash   string `json:"blockhash"`
+		BlockHeight int64  `json:"blockheight"`
+	}
+
+	node.WalletCall(t, "gettransaction", &funding, txid)
+
+	blockHash := hashFromString(t, funding.BlockHash)
+
+	hashAtHeight, err := client.GetBlockHash(ctx, funding.BlockHeight)
+	require.NoError(t, err)
+	require.Equal(t, blockHash, hashAtHeight)
+
+	_, err = client.GetBlockHash(ctx, funding.BlockHeight+1_000_000)
+	require.ErrorIs(t, err, provider.ErrNotFound)
 
 	best, err := client.GetBestBlockHash(ctx)
 	require.NoError(t, err)
 
-	height := node.BlockCount(t)
-
-	hashAtHeight, err := client.GetBlockHash(ctx, height)
+	bestHeader, err := client.GetBlockHeader(ctx, best)
 	require.NoError(t, err)
-	require.Equal(t, best, hashAtHeight)
+	require.GreaterOrEqual(t, bestHeader.Height, funding.BlockHeight)
 
-	_, err = client.GetBlockHash(ctx, height+1000)
-	require.ErrorIs(t, err, provider.ErrNotFound)
-
-	header, err := client.GetBlockHeader(ctx, best)
+	header, err := client.GetBlockHeader(ctx, blockHash)
 	require.NoError(t, err)
-	require.Equal(t, best, header.Hash)
-	require.Equal(t, height, header.Height)
-	require.EqualValues(t, 1, header.Confirmations)
-	require.Nil(t, header.NextHash)
+	require.Equal(t, blockHash, header.Hash)
+	require.Equal(t, funding.BlockHeight, header.Height)
+	require.GreaterOrEqual(t, header.Confirmations, int64(1))
 	require.NotNil(t, header.PrevHash)
-	require.EqualValues(t, 2, header.TxCount)
+	require.GreaterOrEqual(t, header.TxCount, int64(2))
+
+	if header.Height < bestHeader.Height {
+		require.NotNil(t, header.NextHash)
+	}
 
 	parent, err := client.GetBlockHeader(ctx, *header.PrevHash)
 	require.NoError(t, err)
 	require.NotNil(t, parent.NextHash)
-	require.Equal(t, best, *parent.NextHash)
+	require.Equal(t, blockHash, *parent.NextHash)
 
-	block, err := client.GetBlock(ctx, best)
+	block, err := client.GetBlock(ctx, blockHash)
 	require.NoError(t, err)
-	require.Equal(t, header, block.BlockHeader)
-	require.Len(t, block.Txs, 2)
+	require.Equal(t, header.Hash, block.Hash)
+	require.Equal(t, header.Height, block.Height)
+	require.EqualValues(t, len(block.Txs), block.TxCount)
 
 	coinbase := block.Txs[0]
 	require.True(t, coinbase.Coinbase)
 	require.Nil(t, coinbase.Prevouts)
 	require.Zero(t, coinbase.Fee)
 
-	payment := block.Txs[1]
+	var payment *provider.BlockTx
+
+	for i := range block.Txs {
+		if block.Txs[i].Txid.String() == txid {
+			payment = &block.Txs[i]
+		}
+	}
+
+	require.NotNil(t, payment, "the payment is in its block")
 	require.False(t, payment.Coinbase)
 	require.Len(t, payment.Prevouts, len(payment.Tx.TxIn))
 	require.Equal(t, payment.Tx.TxHash(), payment.Txid)
@@ -320,8 +406,13 @@ func TestIntegrationBitcoindBroadcastAndMempool(t *testing.T) {
 	require.Equal(t, txid, got)
 
 	// bitcoind answers a transaction it already has in its mempool with its txid, not an error.
+	// If another test mined a block since the first send, the transaction is in the chain and
+	// the answer is ErrAlreadyInChain, with the txid.
 	got, err = client.Broadcast(ctx, tx)
-	require.NoError(t, err)
+	if err != nil {
+		require.ErrorIs(t, err, provider.ErrAlreadyInChain)
+	}
+
 	require.Equal(t, txid, got)
 
 	// testmempoolaccept reports it as already known.
@@ -331,18 +422,16 @@ func TestIntegrationBitcoindBroadcastAndMempool(t *testing.T) {
 	require.ErrorIs(t, results[0].Err(), provider.ErrAlreadyKnown)
 	require.ErrorIs(t, results[0].Err(), provider.ErrRejected)
 
-	entry, err := client.GetMempoolEntry(ctx, txid)
-	require.NoError(t, err)
-	require.EqualValues(t, 2_000, entry.BaseFee)
-	require.EqualValues(t, 2_000, entry.ModifiedFee)
-	require.Positive(t, entry.VSize)
-	require.Positive(t, entry.Weight)
-	require.EqualValues(t, 1, entry.AncestorCount)
-	require.Empty(t, entry.Depends)
+	if entry := mempoolEntryUnlessMined(t, node, client, txid); entry != nil {
+		require.EqualValues(t, 2_000, entry.BaseFee)
+		require.EqualValues(t, 2_000, entry.ModifiedFee)
+		require.Positive(t, entry.VSize)
+		require.Positive(t, entry.Weight)
+		require.EqualValues(t, 1, entry.AncestorCount)
+		require.Empty(t, entry.Depends)
+	}
 
-	mempool, err := client.GetRawMempool(ctx)
-	require.NoError(t, err)
-	require.Contains(t, mempool, txid)
+	requireInMempoolOrMined(t, node, client, txid)
 
 	// Once it is in a block, sending it again reports that its outputs are in the UTXO set.
 	node.Mine(t, 1)
@@ -410,25 +499,27 @@ func TestIntegrationBitcoindSubmitPackageTRUC(t *testing.T) {
 	require.Positive(t, result.Txs[1].EffectiveFeeRate)
 	require.Empty(t, result.Replaced)
 
-	parentEntry, err := client.GetMempoolEntry(ctx, parentID)
-	require.NoError(t, err)
-	require.Zero(t, parentEntry.BaseFee)
-	require.Equal(t, []chainhash.Hash{childID}, parentEntry.SpentBy)
-	require.EqualValues(t, 2, parentEntry.DescendantCount)
+	// Another test may mine a block at any moment and take the package into it.
+	if parentEntry := mempoolEntryUnlessMined(t, node, client, parentID); parentEntry != nil {
+		require.Zero(t, parentEntry.BaseFee)
 
-	childEntry, err := client.GetMempoolEntry(ctx, childID)
-	require.NoError(t, err)
-	require.EqualValues(t, childFee, childEntry.BaseFee)
-	require.Equal(t, []chainhash.Hash{parentID}, childEntry.Depends)
+		if childEntry := mempoolEntryUnlessMined(t, node, client, childID); childEntry != nil {
+			require.EqualValues(t, childFee, childEntry.BaseFee)
+			require.Equal(t, []chainhash.Hash{parentID}, childEntry.Depends)
+		}
+	}
 
-	mempool, err := client.GetRawMempool(ctx)
-	require.NoError(t, err)
-	require.True(t, slices.Contains(mempool, parentID) && slices.Contains(mempool, childID))
+	requireInMempoolOrMined(t, node, client, parentID, childID)
 
-	// Submitting the same package again is not an error: the transactions are in the mempool.
+	// Submitting the same package again is not an error while the transactions are in the
+	// mempool; once they are in a block the node says they are known.
 	again, err := client.SubmitPackage(ctx, []*wire.MsgTx{parent, child})
-	require.NoError(t, err)
-	require.Equal(t, "success", again.Message)
+	if err != nil {
+		require.ErrorIs(t, err, provider.ErrPackageRejected)
+		require.True(t, errors.Is(err, provider.ErrAlreadyKnown) || errors.Is(err, provider.ErrAlreadyInChain), "%v", err)
+	} else {
+		require.Equal(t, "success", again.Message)
+	}
 }
 
 // TestIntegrationBitcoindTestMempoolAcceptTRUCPackage dry-runs a TRUC parent with a pay-to-anchor
@@ -490,18 +581,10 @@ func TestIntegrationBitcoindEstimateSmartFee(t *testing.T) {
 		return
 	}
 
+	// The estimate moves with every block other tests mine, so only its shape is asserted.
 	require.Positive(t, estimate.FeeRate)
 	require.Positive(t, estimate.Blocks)
-
-	var raw struct {
-		FeeRate json.Number `json:"feerate"`
-	}
-
-	node.Call(t, "estimatesmartfee", &raw, 2)
-
-	sats, err := regtest.ParseBTC(raw.FeeRate.String())
-	require.NoError(t, err)
-	require.EqualValues(t, sats, estimate.FeeRate.SatPerKvB())
+	require.Positive(t, estimate.FeeRate.SatPerKvB())
 }
 
 // TestIntegrationBitcoindProvider runs the ITxProvider methods against a node.
@@ -522,7 +605,14 @@ func TestIntegrationBitcoindProvider(t *testing.T) {
 	require.Equal(t, fundingTxid, utxos[0].OutPoint.Hash.String())
 	require.EqualValues(t, utxoValue, utxos[0].Value)
 	require.True(t, utxos[0].Confirmed)
-	require.Equal(t, node.BlockCount(t), utxos[0].BlockHeight)
+
+	// The height of the block that holds the payment, which is not the tip when others mine.
+	var funding struct {
+		BlockHeight int64 `json:"blockheight"`
+	}
+
+	node.WalletCall(t, "gettransaction", &funding, fundingTxid)
+	require.Equal(t, funding.BlockHeight, utxos[0].BlockHeight)
 
 	empty, err := txProvider.GetUtxos(ctx, node.NewAddress(t))
 	require.NoError(t, err)
@@ -531,14 +621,21 @@ func TestIntegrationBitcoindProvider(t *testing.T) {
 	_, err = txProvider.GetUtxos(ctx, "bcrt1q) or addr(x")
 	require.Error(t, err)
 
-	// GetTip.
+	// GetTip: the tip is between the heights read before and after, and hash and height belong
+	// together.
+	before := node.BlockCount(t)
+
 	tip, err := txProvider.GetTip(ctx)
 	require.NoError(t, err)
-	require.Equal(t, node.BlockCount(t), tip.Height)
 
-	bestHash, err := client.GetBestBlockHash(ctx)
+	after := node.BlockCount(t)
+
+	require.GreaterOrEqual(t, tip.Height, before)
+	require.LessOrEqual(t, tip.Height, after)
+
+	tipHeader, err := client.GetBlockHeader(ctx, tip.Hash)
 	require.NoError(t, err)
-	require.Equal(t, bestHash, tip.Hash)
+	require.Equal(t, tip.Height, tipHeader.Height)
 
 	// EstimateFeeRate: an estimate, or ErrNoFeeEstimate on a node without history.
 	rate, err := txProvider.EstimateFeeRate(ctx, 6)
@@ -563,23 +660,39 @@ func TestIntegrationBitcoindProvider(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, txid, got)
 
+	// Another test may mine the transaction right away: it is in the mempool or confirmed.
 	status, err = txProvider.GetTxStatus(ctx, txid)
-	require.NoError(t, err)
-	require.Equal(t, provider.TxStateMempool, status.State)
+	switch {
+	case hasTxIndex(t, node):
+		require.NoError(t, err)
+		require.Contains(t, []provider.TxState{provider.TxStateMempool, provider.TxStateConfirmed}, status.State)
+	case err != nil:
+		require.ErrorIs(t, err, provider.ErrTxIndexRequired) // mined, and the node cannot look it up
+	default:
+		require.Equal(t, provider.TxStateMempool, status.State)
+	}
 
 	fetched, err := txProvider.GetTx(ctx, txid)
-	require.NoError(t, err)
-	require.Equal(t, txid, fetched.TxHash())
+	if err == nil {
+		require.Equal(t, txid, fetched.TxHash())
+	} else {
+		require.ErrorIs(t, err, provider.ErrTxIndexRequired)
+	}
 
-	blockHashes := node.Mine(t, 1)
+	node.Mine(t, 1)
 
 	if hasTxIndex(t, node) {
 		status, err = txProvider.GetTxStatus(ctx, txid)
 		require.NoError(t, err)
 		require.Equal(t, provider.TxStateConfirmed, status.State)
-		require.Equal(t, blockHashes[0], status.BlockHash.String())
-		require.Equal(t, node.BlockCount(t), status.BlockHeight)
 		require.Positive(t, status.BlockTime)
+
+		// The block is the one that holds the transaction (mine or another test's), at its height.
+		require.Equal(t, confirmedIn(t, node, txid), status.BlockHash.String())
+
+		statusHeader, err := client.GetBlockHeader(ctx, status.BlockHash)
+		require.NoError(t, err)
+		require.Equal(t, statusHeader.Height, status.BlockHeight)
 
 		fetched, err = txProvider.GetTx(ctx, txid)
 		require.NoError(t, err)
