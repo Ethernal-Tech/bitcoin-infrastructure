@@ -149,7 +149,7 @@ func TestBIP341ScriptPubKeyVectors(t *testing.T) {
 			require.Len(t, leaves, len(v.Intermediary.LeafHashes))
 
 			for j, l := range all {
-				h := TapLeafHash(l.version, l.script)
+				h := tapLeafHash(l.version, l.script)
 				require.Equal(t, v.Intermediary.LeafHashes[j], hexOf(h[:]))
 			}
 
@@ -194,8 +194,12 @@ func requireAddress(t *testing.T, want string, key XOnlyPubKey) {
 
 // TestBIP341KeyPathSighashVectors checks the signature hash of every input of the official
 // vectors for every hash type, and that the vector's signatures verify against that hash.
-// The key-path and script-path hashes share one code path that differs only by the ext_flag
-// data, and the script path is covered separately by TestSignTapscriptRunsInScriptEngine.
+//
+// The official vectors contain no script-path sighash case, and the wallet only computes
+// script-path digests, so this test checks btcd's key-path digest (through keyPathSigHash)
+// against the vectors, not the wallet's own sighash code. The script-path digest is checked
+// independently by TestSignTapscriptRunsInScriptEngine (btcd's tapscript interpreter) and by
+// the regtest spend in TestIntegrationSpendMultiATaprootScript (Bitcoin Core).
 func TestBIP341KeyPathSighashVectors(t *testing.T) {
 	t.Parallel()
 
@@ -216,7 +220,7 @@ func TestBIP341KeyPathSighashVectors(t *testing.T) {
 	require.Len(t, v.InputSpending, 7)
 
 	for _, in := range v.InputSpending {
-		got, err := sigHash(&tx, prevouts, in.Given.TxinIndex, txscript.SigHashType(in.Given.HashType), nil)
+		got, err := keyPathSigHash(&tx, prevouts, in.Given.TxinIndex, txscript.SigHashType(in.Given.HashType))
 		require.NoError(t, err)
 		require.Equal(t, in.Intermediary.SigHash, hexOf(got[:]), "input %d", in.Given.TxinIndex)
 

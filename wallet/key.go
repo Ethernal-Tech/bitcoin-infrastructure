@@ -22,6 +22,8 @@ const (
 // ErrInvalidPrivateKey is returned for private keys that are not a scalar in [1, n-1].
 var ErrInvalidPrivateKey = errors.New("invalid private key")
 
+var errNoKey = errors.New("nil or empty key")
+
 // XOnlyPubKey is a BIP340 x-only public key: the 32-byte X coordinate of a secp256k1 point
 // with an even Y.
 type XOnlyPubKey [XOnlyPubKeySize]byte
@@ -131,12 +133,26 @@ func newKey(priv *btcec.PrivateKey) *Key {
 
 // PublicKey returns the x-only public key.
 func (k *Key) PublicKey() XOnlyPubKey {
+	if k == nil {
+		return XOnlyPubKey{}
+	}
+
 	return k.pub
 }
 
-// ExportPrivateKey returns the 32-byte private key for storage in a secrets manager. Callers
-// must not log it.
-func (k *Key) ExportPrivateKey() []byte {
+// valid reports whether k holds a private key; the zero Key and a nil *Key do not.
+func (k *Key) valid() bool {
+	return k != nil && k.priv != nil
+}
+
+// exportPrivateKey returns the 32-byte private key for storage in a secrets manager, or nil
+// for a key without one. It stays unexported: keys come in through NewKey and leave only
+// through StoreWallet.
+func (k *Key) exportPrivateKey() []byte {
+	if !k.valid() {
+		return nil
+	}
+
 	return k.priv.Serialize()
 }
 
@@ -157,6 +173,10 @@ func (k *Key) GoString() string {
 // signHash signs a 32-byte digest with BIP340 and the given 32 bytes of auxiliary randomness.
 // It stays unexported: callers outside the package can only sign digests the wallet built.
 func (k *Key) signHash(hash [32]byte, aux [32]byte) ([]byte, error) {
+	if !k.valid() {
+		return nil, errNoKey
+	}
+
 	sig, err := schnorr.Sign(k.priv, hash[:], schnorr.CustomNonce(aux))
 	if err != nil {
 		return nil, fmt.Errorf("schnorr sign: %w", err)
@@ -167,6 +187,10 @@ func (k *Key) signHash(hash [32]byte, aux [32]byte) ([]byte, error) {
 
 // signHashRandom is signHash with fresh aux_rand from the system random source.
 func (k *Key) signHashRandom(hash [32]byte) ([]byte, error) {
+	if !k.valid() {
+		return nil, errNoKey
+	}
+
 	var aux [32]byte
 
 	if _, err := rand.Read(aux[:]); err != nil {

@@ -7,6 +7,7 @@ import (
 	"testing"
 
 	"github.com/btcsuite/btcd/chainhash/v2"
+	"github.com/btcsuite/btcd/txscript/v2"
 	"github.com/btcsuite/btcd/wire/v2"
 	"github.com/stretchr/testify/require"
 )
@@ -64,4 +65,27 @@ func spendTx(pkScript []byte, amount int64) (*wire.MsgTx, []*wire.TxOut) {
 
 func hexOf(b []byte) string {
 	return hex.EncodeToString(b)
+}
+
+// tapLeafHash is the BIP341 TapLeaf hash of a script with the given leaf version.
+func tapLeafHash(leafVersion byte, script []byte) [32]byte {
+	return txscript.NewTapLeaf(txscript.TapscriptLeafVersion(leafVersion), script).TapHash()
+}
+
+// keyPathSigHash is the BIP341 key-path digest for any hash type, computed by btcd; the
+// wallet itself only builds script-path SIGHASH_DEFAULT digests.
+func keyPathSigHash(tx *wire.MsgTx, prevouts []*wire.TxOut, idx int, hashType txscript.SigHashType) ([32]byte, error) {
+	fetched := make(map[wire.OutPoint]*wire.TxOut, len(prevouts))
+	for i, in := range tx.TxIn {
+		fetched[in.PreviousOutPoint] = prevouts[i]
+	}
+
+	fetcher := txscript.NewMultiPrevOutFetcher(fetched)
+
+	var out [32]byte
+
+	digest, err := txscript.CalcTaprootSignatureHash(txscript.NewTxSigHashes(tx, fetcher), hashType, tx, idx, fetcher)
+	copy(out[:], digest)
+
+	return out, err
 }

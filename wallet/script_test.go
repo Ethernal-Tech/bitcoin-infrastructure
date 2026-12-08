@@ -86,9 +86,8 @@ func TestMultiATaprootScriptShape(t *testing.T) {
 	require.Equal(t, "tr(50929b74c1a04954b78b4b6035e97a5e078a5a0f28ec96d547bfee9ace803ac0,multi_a(3,"+
 		strings.Join([]string{keys[0].String(), keys[1].String(), keys[2].String()}, ",")+"))", script.Descriptor())
 
-	leafHash := TapLeafHash(LeafVersionTapscript, script.Leaf())
+	leafHash := tapLeafHash(0xc0, script.Leaf())
 	require.Equal(t, leafHash, script.LeafHash())
-	require.Equal(t, byte(0xc0), LeafVersionTapscript)
 
 	// the pkScript is OP_1 <32-byte key>
 	require.Len(t, script.PkScript(), 34)

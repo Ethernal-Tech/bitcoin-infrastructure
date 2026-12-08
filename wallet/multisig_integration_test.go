@@ -43,7 +43,7 @@ func scriptOf(t *testing.T, keys []*wallet.Key) *wallet.MultiATaprootScript {
 		pubs[i] = k.PublicKey()
 	}
 
-	script, err := wallet.NewMultiATaprootScript(pubs, wallet.Threshold(len(keys)))
+	script, err := wallet.NewBridgeMultiATaprootScript(pubs)
 	require.NoError(t, err)
 
 	return script

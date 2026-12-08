@@ -1,13 +1,18 @@
 package wallet
 
 import (
+	"context"
+	"errors"
 	"fmt"
+	"os"
 	"strings"
 	"testing"
 
 	"github.com/Ethernal-Tech/cardano-infrastructure/secrets"
 	"github.com/Ethernal-Tech/cardano-infrastructure/secrets/local"
 	"github.com/stretchr/testify/require"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 )
 
 func TestNewKeyValidation(t *testing.T) {
@@ -45,7 +50,10 @@ func TestKeyDoesNotLeakPrivateKey(t *testing.T) {
 	key, err := NewKeyFromHex(secret)
 	require.NoError(t, err)
 
-	w := &Wallet{MultiSig: key, Fee: key}
+	other, err := GenerateKey()
+	require.NoError(t, err)
+
+	w := &Wallet{MultiSig: key, Fee: other}
 
 	for _, out := range []string{
 		fmt.Sprintf("%v", key), fmt.Sprintf("%+v", key), fmt.Sprintf("%#v", key),
@@ -57,7 +65,7 @@ func TestKeyDoesNotLeakPrivateKey(t *testing.T) {
 	}
 
 	require.Contains(t, key.String(), key.PublicKey().String())
-	require.Equal(t, secret, fmt.Sprintf("%x", key.ExportPrivateKey()))
+	require.Equal(t, secret, fmt.Sprintf("%x", key.exportPrivateKey()))
 }
 
 func TestGenerateKeyIsRandom(t *testing.T) {
@@ -115,7 +123,7 @@ func TestWalletSecretsRoundTrip(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, w.MultiSig.PublicKey(), loaded.MultiSig.PublicKey())
 	require.Equal(t, w.Fee.PublicKey(), loaded.Fee.PublicKey())
-	require.Equal(t, w.MultiSig.ExportPrivateKey(), loaded.MultiSig.ExportPrivateKey())
+	require.Equal(t, w.MultiSig.exportPrivateKey(), loaded.MultiSig.exportPrivateKey())
 
 	// existing wallet is kept unless regeneration is forced
 	again, err := GenerateAndStoreWallet(mngr, "bitcoin", false)
@@ -162,18 +170,185 @@ func TestNewWallet(t *testing.T) {
 
 	a, b := testKey(t, 0), testKey(t, 1)
 
-	w, err := NewWallet(a.ExportPrivateKey(), b.ExportPrivateKey())
+	w, err := NewWallet(a.exportPrivateKey(), b.exportPrivateKey())
 	require.NoError(t, err)
 	require.Equal(t, a.PublicKey(), w.MultiSig.PublicKey())
 	require.Equal(t, b.PublicKey(), w.Fee.PublicKey())
 
-	_, err = NewWallet(make([]byte, 32), b.ExportPrivateKey())
+	_, err = NewWallet(make([]byte, 32), b.exportPrivateKey())
 	require.Error(t, err)
 
-	_, err = NewWallet(a.ExportPrivateKey(), nil)
+	_, err = NewWallet(a.exportPrivateKey(), nil)
 	require.Error(t, err)
 
 	gen, err := GenerateWallet()
 	require.NoError(t, err)
 	require.NotNil(t, gen.Fee)
+}
+
+// fakeSecrets is an in-memory SecretsManager that counts writes and can fail reads or drop
+// writes.
+type fakeSecrets struct {
+	data       map[string][]byte
+	getErr     error
+	removeErr  error
+	dropWrites bool
+	sets       int
+	removes    int
+}
+
+func newMemSecrets() *fakeSecrets {
+	return &fakeSecrets{data: map[string][]byte{}}
+}
+
+func (f *fakeSecrets) Setup() error { return nil }
+
+func (f *fakeSecrets) GetSecret(name string) ([]byte, error) {
+	if f.getErr != nil {
+		return nil, f.getErr
+	}
+
+	v, ok := f.data[name]
+	if !ok {
+		return nil, secrets.ErrSecretNotFound
+	}
+
+	return append([]byte(nil), v...), nil
+}
+
+func (f *fakeSecrets) SetSecret(name string, value []byte) error {
+	f.sets++
+
+	if !f.dropWrites {
+		f.data[name] = append([]byte(nil), value...)
+	}
+
+	return nil
+}
+
+func (f *fakeSecrets) HasSecret(name string) bool {
+	_, err := f.GetSecret(name)
+
+	return err == nil
+}
+
+func (f *fakeSecrets) RemoveSecret(name string) error {
+	f.removes++
+
+	if f.removeErr != nil {
+		return f.removeErr
+	}
+
+	delete(f.data, name)
+
+	return nil
+}
+
+func TestGenerateAndStoreWalletNeverWritesAfterFailedRead(t *testing.T) {
+	t.Parallel()
+
+	for _, readErr := range []error{
+		errors.New("vault is sealed"),
+		fmt.Errorf("unable read secret from Vault, %w", errors.New("403 permission denied")),
+		status.Error(codes.Unavailable, "timeout"),
+		context.DeadlineExceeded,
+	} {
+		for _, force := range []bool{false, true} {
+			mngr := newMemSecrets()
+			mngr.getErr = readErr
+
+			w, err := GenerateAndStoreWallet(mngr, "bitcoin", force)
+			require.ErrorIs(t, err, readErr)
+			require.Nil(t, w)
+			require.Zero(t, mngr.sets, "no write after a failed read")
+			require.Zero(t, mngr.removes)
+		}
+	}
+}
+
+func TestGenerateAndStoreWalletTreatsNotFoundAsAbsent(t *testing.T) {
+	t.Parallel()
+
+	for _, missing := range []error{
+		secrets.ErrSecretNotFound,
+		fmt.Errorf("unable to read secret from disk, %w", os.ErrNotExist),
+		fmt.Errorf("could not fetch secret from GCP secret manager: %w", status.Error(codes.NotFound, "no such secret")),
+	} {
+		mngr := newMemSecrets()
+		mngr.getErr = missing
+
+		// the fake reports the secret missing on every read, so the write cannot be read back
+		_, err := GenerateAndStoreWallet(mngr, "bitcoin", false)
+		require.Error(t, err)
+		require.Equal(t, 1, mngr.sets, "a missing secret is written once")
+	}
+}
+
+func TestStoreWalletDetectsDroppedWrite(t *testing.T) {
+	t.Parallel()
+
+	mngr := newMemSecrets()
+	mngr.dropWrites = true
+
+	_, err := GenerateAndStoreWallet(mngr, "bitcoin", false)
+	require.ErrorContains(t, err, "verify stored wallet")
+}
+
+func TestForceRegenerateKeepsOldKeyWhenRemoveFails(t *testing.T) {
+	t.Parallel()
+
+	mngr := newMemSecrets()
+
+	old, err := GenerateAndStoreWallet(mngr, "bitcoin", false)
+	require.NoError(t, err)
+
+	mngr.removeErr = errors.New("remove denied")
+
+	_, err = GenerateAndStoreWallet(mngr, "bitcoin", true)
+	require.Error(t, err)
+
+	kept, err := LoadWallet(mngr, "bitcoin")
+	require.NoError(t, err)
+	require.Equal(t, old.MultiSig.PublicKey(), kept.MultiSig.PublicKey())
+}
+
+func TestSecretNameValidation(t *testing.T) {
+	t.Parallel()
+
+	for _, bad := range []string{
+		"", "/", "a/b", "../x", "..", "a..b", "x_key", "_key", "UPPER", "a b", "a.b", "-é",
+		strings.Repeat("a", 33),
+	} {
+		_, err := SecretName(bad)
+		require.Error(t, err, "%q", bad)
+	}
+
+	for _, good := range []string{"a", "bitcoin", "prime-1", strings.Repeat("9", 32)} {
+		name, err := SecretName(good)
+		require.NoError(t, err)
+		require.Equal(t, "other_bitcoin_"+good+"_key", name)
+	}
+}
+
+func TestWalletKeysMustDiffer(t *testing.T) {
+	t.Parallel()
+
+	key := testKey(t, 0)
+	priv := key.exportPrivateKey()
+
+	_, err := NewWallet(priv, priv)
+	require.ErrorContains(t, err, "must differ")
+
+	same := &Wallet{MultiSig: key, Fee: key}
+	require.ErrorContains(t, StoreWallet(newMemSecrets(), "bitcoin", same), "must differ")
+
+	// a stored wallet that holds one key twice does not load
+	mngr := newMemSecrets()
+	name, err := SecretName("bitcoin")
+	require.NoError(t, err)
+
+	mngr.data[name] = []byte(fmt.Sprintf(`{"multisig":"%x","fee":"%x"}`, priv, priv))
+
+	_, err = LoadWallet(mngr, "bitcoin")
+	require.ErrorContains(t, err, "must differ")
 }

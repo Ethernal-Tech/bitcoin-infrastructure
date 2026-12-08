@@ -21,9 +21,6 @@ const (
 	// NUMSPointHex is the BIP341 "nothing up my sleeve" x-only point H, whose discrete log
 	// nobody knows. It is the internal key of the bridge scripts, so they have no key path.
 	NUMSPointHex = "50929b74c1a04954b78b4b6035e97a5e078a5a0f28ec96d547bfee9ace803ac0"
-
-	// LeafVersionTapscript is the leaf version of BIP342 tapscript (0xc0).
-	LeafVersionTapscript = byte(txscript.BaseLeafVersion)
 )
 
 var numsPoint = sync.OnceValues(func() (*btcec.PublicKey, error) {
@@ -58,7 +55,15 @@ type MultiATaprootScript struct {
 	leaf       []byte
 	tapLeaf    txscript.TapLeaf
 	controlBlk []byte
+	pkScript   []byte
 	outputKey  XOnlyPubKey
+}
+
+// NewBridgeMultiATaprootScript builds the bridge script over the validators' keys with the
+// quorum Threshold(len(keys)); use it for the bridging and the fee address, so no caller
+// computes k on its own.
+func NewBridgeMultiATaprootScript(keys []XOnlyPubKey) (*MultiATaprootScript, error) {
+	return NewMultiATaprootScript(keys, Threshold(len(keys)))
 }
 
 // NewMultiATaprootScript builds the script for k-of-n over the x-only keys, in any order.
@@ -135,6 +140,7 @@ func NewMultiATaprootScript(keys []XOnlyPubKey, k int) (*MultiATaprootScript, er
 	}
 
 	copy(s.outputKey[:], schnorr.SerializePubKey(output))
+	s.pkScript = P2TRPkScript(s.outputKey)
 
 	return s, nil
 }
@@ -165,7 +171,7 @@ func (s *MultiATaprootScript) OutputKey() XOnlyPubKey { return s.outputKey }
 
 // PkScript returns the scriptPubKey: OP_1 <32-byte output key>.
 func (s *MultiATaprootScript) PkScript() []byte {
-	return P2TRPkScript(s.outputKey)
+	return slices.Clone(s.pkScript)
 }
 
 // Descriptor returns the Bitcoin Core output descriptor tr(NUMS,multi_a(k,keys...)) without a
@@ -186,7 +192,9 @@ func (s *MultiATaprootScript) KeyIndex(key XOnlyPubKey) int {
 }
 
 // Witness assembles the witness stack of a script-path spend from exactly k signatures, keyed
-// by the index of the signer in Keys. Signatures must be 64 bytes (SIGHASH_DEFAULT). The stack
+// by the position of the signer in Keys (the sorted key list, not the validator order; see
+// KeyIndex). Signatures must be 64 bytes (SIGHASH_DEFAULT), but they are NOT verified: callers
+// must check them (SigHasher.Verify) before assembling. The stack
 // holds one item per key in reverse key order (empty for keys that did not sign), then the
 // leaf script and the control block, as multi_a pops the first key's signature last.
 func (s *MultiATaprootScript) Witness(sigs map[int][]byte) ([][]byte, error) {
@@ -216,9 +224,4 @@ func (s *MultiATaprootScript) Witness(sigs map[int][]byte) ([][]byte, error) {
 	}
 
 	return append(stack, s.Leaf(), s.ControlBlock()), nil
-}
-
-// TapLeafHash returns the BIP341 TapLeaf tagged hash of a script with the given leaf version.
-func TapLeafHash(leafVersion byte, script []byte) [32]byte {
-	return txscript.NewTapLeaf(txscript.TapscriptLeafVersion(leafVersion), script).TapHash()
 }

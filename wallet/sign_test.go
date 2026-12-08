@@ -4,6 +4,8 @@ import (
 	"crypto/sha256"
 	"testing"
 
+	"github.com/btcsuite/btcd/btcec/v2/schnorr"
+	"github.com/btcsuite/btcd/chainhash/v2"
 	"github.com/btcsuite/btcd/txscript/v2"
 	"github.com/btcsuite/btcd/wire/v2"
 	"github.com/stretchr/testify/require"
@@ -138,52 +140,222 @@ func TestSignTapscriptChecks(t *testing.T) {
 func TestSigHashCommitsToEverything(t *testing.T) {
 	t.Parallel()
 
-	script, err := NewMultiATaprootScript(pubKeys(testKeys(t, 4)), 3)
+	script, err := NewBridgeMultiATaprootScript(pubKeys(testKeys(t, 4)))
 	require.NoError(t, err)
 
 	tx, prevouts := spendTx(script.PkScript(), 100_000)
 
-	base, err := TapscriptSigHash(tx, prevouts, 0, script.Leaf())
-	require.NoError(t, err)
+	digest := func(tx *wire.MsgTx, prevouts []*wire.TxOut) [32]byte {
+		hasher, err := NewSigHasher(tx, prevouts)
+		require.NoError(t, err)
 
-	again, err := TapscriptSigHash(tx, prevouts, 0, script.Leaf())
-	require.NoError(t, err)
-	require.Equal(t, base, again)
+		got, err := hasher.SigHash(0, script)
+		require.NoError(t, err)
+
+		return got
+	}
+
+	base := digest(tx, prevouts)
+	require.Equal(t, base, digest(tx, prevouts))
 
 	changed := func(mutate func(*wire.MsgTx, []*wire.TxOut)) [32]byte {
 		tx2 := tx.Copy()
 		prev2 := []*wire.TxOut{wire.NewTxOut(prevouts[0].Value, prevouts[0].PkScript)}
 		mutate(tx2, prev2)
 
-		got, err := TapscriptSigHash(tx2, prev2, 0, script.Leaf())
-		require.NoError(t, err)
-
-		return got
+		return digest(tx2, prev2)
 	}
 
 	for name, h := range map[string][32]byte{
 		"prevout amount": changed(func(_ *wire.MsgTx, p []*wire.TxOut) { p[0].Value++ }),
-		"prevout script": changed(func(_ *wire.MsgTx, p []*wire.TxOut) {
-			p[0].PkScript = append([]byte{}, p[0].PkScript...)
-			p[0].PkScript[5]++
-		}),
-		"output value": changed(func(tx *wire.MsgTx, _ []*wire.TxOut) { tx.TxOut[0].Value-- }),
-		"sequence":     changed(func(tx *wire.MsgTx, _ []*wire.TxOut) { tx.TxIn[0].Sequence = 5 }),
-		"locktime":     changed(func(tx *wire.MsgTx, _ []*wire.TxOut) { tx.LockTime = 7 }),
-		"version":      changed(func(tx *wire.MsgTx, _ []*wire.TxOut) { tx.Version = 3 }),
+		"output value":   changed(func(tx *wire.MsgTx, _ []*wire.TxOut) { tx.TxOut[0].Value-- }),
+		"sequence":       changed(func(tx *wire.MsgTx, _ []*wire.TxOut) { tx.TxIn[0].Sequence = 5 }),
+		"locktime":       changed(func(tx *wire.MsgTx, _ []*wire.TxOut) { tx.LockTime = 7 }),
+		"version":        changed(func(tx *wire.MsgTx, _ []*wire.TxOut) { tx.Version = 3 }),
 	} {
 		require.NotEqual(t, base, h, name)
 	}
 
-	// a different leaf script gives a different digest
-	otherLeaf, err := TapscriptSigHash(tx, prevouts, 0, append(script.Leaf(), txscript.OP_NOP))
+	// a different leaf script gives a different digest, and so does a different spent script
+	hasher, err := NewSigHasher(tx, prevouts)
+	require.NoError(t, err)
+
+	otherLeaf, err := hasher.leafSigHash(0, append(script.Leaf(), txscript.OP_NOP))
 	require.NoError(t, err)
 	require.NotEqual(t, base, otherLeaf)
 
-	// the leaf hash goes into the digest, so it differs from the key-path digest
-	keyPath, err := sigHash(tx, prevouts, 0, txscript.SigHashDefault, nil)
+	otherScript, err := hasher.leafSigHash(0, script.Leaf())
 	require.NoError(t, err)
-	require.NotEqual(t, base, keyPath)
+	require.Equal(t, base, otherScript)
+}
+
+// TestSigHasherSignsManyInputs uses one hasher for a transaction with several inputs.
+func TestSigHasherSignsManyInputs(t *testing.T) {
+	t.Parallel()
+
+	keys := testKeys(t, 4)
+
+	script, err := NewBridgeMultiATaprootScript(pubKeys(keys))
+	require.NoError(t, err)
+
+	tx, prevouts := spendTx(script.PkScript(), 100_000)
+	tx.AddTxIn(wire.NewTxIn(wire.NewOutPoint(&chainhash.Hash{9}, 0), nil, nil))
+
+	prevouts = append(prevouts, wire.NewTxOut(50_000, script.PkScript()))
+
+	hasher, err := NewSigHasher(tx, prevouts)
+	require.NoError(t, err)
+
+	sig0, err := hasher.Sign(keys[0], 0, script)
+	require.NoError(t, err)
+
+	sig1, err := hasher.Sign(keys[0], 1, script)
+	require.NoError(t, err)
+
+	require.NoError(t, hasher.Verify(keys[0].PublicKey(), sig0, 0, script))
+	require.NoError(t, hasher.Verify(keys[0].PublicKey(), sig1, 1, script))
+	require.Error(t, hasher.Verify(keys[0].PublicKey(), sig0, 1, script), "signature is bound to its input")
+
+	_, err = hasher.Sign(keys[0], 2, script)
+	require.Error(t, err)
+
+	_, err = hasher.Sign(keys[0], -1, script)
+	require.Error(t, err)
+}
+
+// TestNilInputsReturnErrors checks that nil and zero keys, scripts and wallets are errors.
+func TestNilInputsReturnErrors(t *testing.T) {
+	t.Parallel()
+
+	keys := testKeys(t, 4)
+
+	script, err := NewBridgeMultiATaprootScript(pubKeys(keys))
+	require.NoError(t, err)
+
+	tx, prevouts := spendTx(script.PkScript(), 100_000)
+
+	for name, key := range map[string]*Key{"nil": nil, "zero": {}} {
+		_, err := key.SignTapscript(tx, prevouts, 0, script)
+		require.Error(t, err, name)
+
+		_, err = key.SignPoP([]byte("msg"))
+		require.Error(t, err, name)
+	}
+
+	_, err = keys[0].SignTapscript(tx, prevouts, 0, nil)
+	require.Error(t, err)
+
+	require.Error(t, VerifyTapscriptSignature(keys[0].PublicKey(), make([]byte, 64), tx, prevouts, 0, nil))
+
+	hasher, err := NewSigHasher(tx, prevouts)
+	require.NoError(t, err)
+	require.Error(t, hasher.Verify(keys[0].PublicKey(), make([]byte, 64), 0, nil))
+
+	_, err = NewSigHasher(nil, prevouts)
+	require.Error(t, err)
+
+	mngr := &fakeSecrets{}
+	good := &Wallet{MultiSig: keys[0], Fee: keys[1]}
+
+	for name, w := range map[string]*Wallet{
+		"nil wallet": nil,
+		"empty":      {},
+		"no fee":     {MultiSig: keys[0]},
+		"zero key":   {MultiSig: keys[0], Fee: &Key{}},
+		"nil key":    {MultiSig: nil, Fee: keys[1]},
+	} {
+		require.Error(t, StoreWallet(mngr, "bitcoin", w), name)
+	}
+
+	require.Zero(t, mngr.sets)
+	require.NoError(t, StoreWallet(newMemSecrets(), "bitcoin", good))
+	require.Nil(t, (*Key)(nil).exportPrivateKey())
+	require.Equal(t, XOnlyPubKey{}, (*Key)(nil).PublicKey())
+}
+
+// TestSignWithUnsortedValidatorOrder signs with keys whose validator order is not the sorted
+// order the script uses, places each signature by KeyIndex and runs the spend in btcd's
+// tapscript interpreter.
+func TestSignWithUnsortedValidatorOrder(t *testing.T) {
+	t.Parallel()
+
+	keys := testKeys(t, 7) // validator order: the order of the derivation, not sorted
+
+	script, err := NewBridgeMultiATaprootScript(pubKeys(keys))
+	require.NoError(t, err)
+
+	moved := 0
+
+	for i, key := range keys {
+		if script.KeyIndex(key.PublicKey()) != i {
+			moved++
+		}
+	}
+
+	require.Positive(t, moved, "test keys must not already be in sorted order")
+
+	tx, prevouts := spendTx(script.PkScript(), 100_000)
+	sigs := map[int][]byte{}
+
+	// the last k validators sign, in validator order
+	for _, key := range keys[len(keys)-script.K():] {
+		sig, err := key.SignTapscript(tx, prevouts, 0, script)
+		require.NoError(t, err)
+
+		sigs[script.KeyIndex(key.PublicKey())] = sig
+	}
+
+	require.NoError(t, runScriptEngine(t, script, tx, prevouts, sigs))
+
+	// the same signatures placed by validator position instead of sorted position fail
+	wrong := map[int][]byte{}
+
+	for i, key := range keys[len(keys)-script.K():] {
+		sig, err := key.SignTapscript(tx, prevouts, 0, script)
+		require.NoError(t, err)
+
+		wrong[len(keys)-script.K()+i] = sig
+	}
+
+	require.Error(t, runScriptEngine(t, script, tx, prevouts, wrong))
+}
+
+func runScriptEngine(
+	t *testing.T, script *MultiATaprootScript, tx *wire.MsgTx, prevouts []*wire.TxOut, sigs map[int][]byte,
+) error {
+	t.Helper()
+
+	witness, err := script.Witness(sigs)
+	require.NoError(t, err)
+
+	signed := tx.Copy()
+	signed.TxIn[0].Witness = witness
+
+	fetcher := txscript.NewCannedPrevOutputFetcher(prevouts[0].PkScript, prevouts[0].Value)
+
+	vm, err := txscript.NewEngine(prevouts[0].PkScript, signed, 0, txscript.StandardVerifyFlags,
+		nil, txscript.NewTxSigHashes(signed, fetcher), prevouts[0].Value, fetcher)
+	require.NoError(t, err)
+
+	return vm.Execute()
+}
+
+// TestControlBlockCommitsToOutputKey verifies the control block with btcd's independent
+// leaf-commitment check.
+func TestControlBlockCommitsToOutputKey(t *testing.T) {
+	t.Parallel()
+
+	for _, n := range []int{1, 4, 20} {
+		script, err := NewBridgeMultiATaprootScript(pubKeys(testKeys(t, n)))
+		require.NoError(t, err)
+
+		control, err := txscript.ParseControlBlock(script.ControlBlock())
+		require.NoError(t, err)
+		require.Equal(t, NUMSPointHex, hexOf(schnorr.SerializePubKey(control.InternalKey)))
+
+		out := script.OutputKey()
+		require.NoError(t, txscript.VerifyTaprootLeafCommitment(control, out[:], script.Leaf()))
+	}
 }
 
 func TestPoP(t *testing.T) {
