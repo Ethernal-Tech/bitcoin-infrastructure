@@ -94,9 +94,15 @@ func SecretName(chain string) (string, error) {
 // secretMissing reports whether a GetSecret error means that the secret does not exist, as
 // opposed to a read that failed. The sentinel secrets.ErrSecretNotFound covers Vault and the
 // local manager's unknown names; the local manager returns the wrapped os.ErrNotExist for a
-// missing file and GCP a gRPC NotFound status. AWS SSM returns the sentinel for every read
-// error, which this code cannot tell apart; its SetSecret does not overwrite, so a masked
-// error cannot replace a key there.
+// missing file and GCP a gRPC NotFound status.
+//
+// Limits of the backends (cardano-infrastructure secrets):
+//   - AWS SSM returns the sentinel for every read error, so a transport error or a denied
+//     read looks like a missing secret. Its SetSecret uses Overwrite: false, so such a
+//     masked error cannot replace an existing key there.
+//   - Vault returns the sentinel for a stored object without data, so a malformed object
+//     reads as missing, and its SetSecret overwrites an existing secret. Only a read error
+//     other than the sentinel is safe on Vault.
 func secretMissing(err error) bool {
 	if errors.Is(err, secrets.ErrSecretNotFound) || errors.Is(err, os.ErrNotExist) {
 		return true
@@ -111,27 +117,29 @@ func secretMissing(err error) bool {
 // When one is already stored it is loaded and returned, unless forceRegenerate is set.
 //
 // Only a secret that is reported as missing counts as absent; any other read error is
-// returned and nothing is written, so an unreachable or sealed store never leads to a
-// overwrite of the custody keys. After the write the wallet is read back and its public keys
-// compared, so a store that silently drops the write is an error.
+// returned and nothing is written, so an unreachable or sealed store never leads to an
+// overwrite of the custody keys (see secretMissing for the AWS and Vault limits). After the
+// write the wallet is read back and its public keys compared, so a store that silently drops
+// the write is an error.
 //
 // forceRegenerate replaces the keys. Rotate the old keys out of the validator set (and move
-// the funds of their addresses) before using it: the old private keys are gone afterwards.
-// The new wallet is generated before the old secret is removed.
+// the funds of their addresses) before using it. The new wallet is generated first and the
+// old secret is kept in memory until the new one is stored and verified; when the store or
+// the read-back fails, the old secret is written back and both errors are returned. If that
+// restore fails too, the error says so and the old keys exist only in the operator's backup.
 func GenerateAndStoreWallet(mngr secrets.SecretsManager, chain string, forceRegenerate bool) (*Wallet, error) {
 	name, err := SecretName(chain)
 	if err != nil {
 		return nil, err
 	}
 
-	data, err := mngr.GetSecret(name)
+	old, err := mngr.GetSecret(name)
 
 	exists := err == nil
 
-	switch {
-	case err == nil:
-		clear(data)
-	case !secretMissing(err):
+	defer clear(old)
+
+	if !exists && !secretMissing(err) {
 		return nil, fmt.Errorf("read wallet secret: %w", err)
 	}
 
@@ -144,17 +152,36 @@ func GenerateAndStoreWallet(mngr secrets.SecretsManager, chain string, forceRege
 		return nil, err
 	}
 
-	if exists {
-		if err := mngr.RemoveSecret(name); err != nil {
-			return nil, fmt.Errorf("remove existing wallet: %w", err)
+	if !exists {
+		if err := StoreWallet(mngr, chain, w); err != nil {
+			return nil, err
 		}
+
+		return w, nil
+	}
+
+	if err := mngr.RemoveSecret(name); err != nil {
+		return nil, fmt.Errorf("remove existing wallet: %w", err)
 	}
 
 	if err := StoreWallet(mngr, chain, w); err != nil {
-		return nil, err
+		return nil, restoreSecret(mngr, name, old, err)
 	}
 
 	return w, nil
+}
+
+// restoreSecret writes the previous secret back after a failed replacement and returns the
+// replacement error together with the outcome of the restore.
+func restoreSecret(mngr secrets.SecretsManager, name string, old []byte, storeErr error) error {
+	// the failed store may have left a partial secret; some managers refuse to overwrite
+	_ = mngr.RemoveSecret(name)
+
+	if err := mngr.SetSecret(name, old); err != nil {
+		return fmt.Errorf("%w; restoring the previous wallet failed too: %w", storeErr, err)
+	}
+
+	return fmt.Errorf("%w; the previous wallet was restored", storeErr)
 }
 
 // StoreWallet writes the wallet to the secrets manager and reads it back to check that it was

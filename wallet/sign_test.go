@@ -184,9 +184,26 @@ func TestSigHashCommitsToEverything(t *testing.T) {
 	require.NoError(t, err)
 	require.NotEqual(t, base, otherLeaf)
 
-	otherScript, err := hasher.leafSigHash(0, script.Leaf())
+	// a different spent scriptPubKey of another input changes the digest of the signed input
+	tx2, prev2 := spendTx(script.PkScript(), 100_000)
+	tx2.AddTxIn(wire.NewTxIn(wire.NewOutPoint(&chainhash.Hash{7}, 0), nil, nil))
+
+	prev2 = append(prev2, wire.NewTxOut(1, []byte{0x51}))
+
+	withOne, err := NewSigHasher(tx2, prev2)
 	require.NoError(t, err)
-	require.Equal(t, base, otherScript)
+
+	first, err := withOne.SigHash(0, script)
+	require.NoError(t, err)
+
+	prev2[1] = wire.NewTxOut(1, []byte{0x52})
+
+	withOther, err := NewSigHasher(tx2, prev2)
+	require.NoError(t, err)
+
+	second, err := withOther.SigHash(0, script)
+	require.NoError(t, err)
+	require.NotEqual(t, first, second)
 }
 
 // TestSigHasherSignsManyInputs uses one hasher for a transaction with several inputs.
@@ -398,4 +415,50 @@ func TestPoPHashIsBIP340TaggedHash(t *testing.T) {
 	got := PoPHash(msg)
 	require.Equal(t, h.Sum(nil), got[:])
 	require.NotEqual(t, PoPHash(msg), PoPHash([]byte("messagf")))
+}
+
+// TestSigHasherIgnoresLaterChanges mutates the caller's transaction and prevouts after the
+// hasher was built; the digests and signatures must still be those of the original.
+func TestSigHasherIgnoresLaterChanges(t *testing.T) {
+	t.Parallel()
+
+	keys := testKeys(t, 4)
+
+	script, err := NewBridgeMultiATaprootScript(pubKeys(keys))
+	require.NoError(t, err)
+
+	tx, prevouts := spendTx(script.PkScript(), 100_000)
+	wantTxHash := tx.TxHash()
+
+	reference, err := NewSigHasher(tx.Copy(), []*wire.TxOut{wire.NewTxOut(100_000, script.PkScript())})
+	require.NoError(t, err)
+
+	want, err := reference.SigHash(0, script)
+	require.NoError(t, err)
+
+	hasher, err := NewSigHasher(tx, prevouts)
+	require.NoError(t, err)
+
+	sig, err := hasher.Sign(keys[0], 0, script)
+	require.NoError(t, err)
+
+	tx.TxOut[0].Value--
+	tx.TxIn[0].Sequence = 3
+	tx.LockTime = 99
+	tx.Version = 5
+	prevouts[0].Value++
+	prevouts[0].PkScript[3] ^= 0xff
+
+	got, err := hasher.SigHash(0, script)
+	require.NoError(t, err)
+	require.Equal(t, want, got)
+	require.Equal(t, wantTxHash, hasher.TxHash())
+	require.NotEqual(t, wantTxHash, tx.TxHash())
+
+	// the signature made before the change verifies against the original transaction only
+	require.NoError(t, hasher.Verify(keys[0].PublicKey(), sig, 0, script))
+
+	original, originalPrevouts := spendTx(script.PkScript(), 100_000)
+	require.NoError(t, VerifyTapscriptSignature(keys[0].PublicKey(), sig, original, originalPrevouts, 0, script))
+	require.Error(t, VerifyTapscriptSignature(keys[0].PublicKey(), sig, tx, prevouts, 0, script))
 }

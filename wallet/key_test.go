@@ -189,12 +189,14 @@ func TestNewWallet(t *testing.T) {
 // fakeSecrets is an in-memory SecretsManager that counts writes and can fail reads or drop
 // writes.
 type fakeSecrets struct {
-	data       map[string][]byte
-	getErr     error
-	removeErr  error
-	dropWrites bool
-	sets       int
-	removes    int
+	data        map[string][]byte
+	getErr      error
+	removeErr   error
+	setFailures int
+	dropNext    int
+	dropWrites  bool
+	sets        int
+	removes     int
 }
 
 func newMemSecrets() *fakeSecrets {
@@ -218,6 +220,18 @@ func (f *fakeSecrets) GetSecret(name string) ([]byte, error) {
 
 func (f *fakeSecrets) SetSecret(name string, value []byte) error {
 	f.sets++
+
+	if f.setFailures > 0 {
+		f.setFailures--
+
+		return errors.New("store unavailable")
+	}
+
+	if f.dropNext > 0 {
+		f.dropNext--
+
+		return nil
+	}
 
 	if !f.dropWrites {
 		f.data[name] = append([]byte(nil), value...)
@@ -351,4 +365,61 @@ func TestWalletKeysMustDiffer(t *testing.T) {
 
 	_, err = LoadWallet(mngr, "bitcoin")
 	require.ErrorContains(t, err, "must differ")
+}
+
+func TestForceRegenerateRestoresOldWalletWhenStoreFails(t *testing.T) {
+	t.Parallel()
+
+	mngr := newMemSecrets()
+
+	old, err := GenerateAndStoreWallet(mngr, "bitcoin", false)
+	require.NoError(t, err)
+
+	// the write of the new wallet fails after the old secret was removed; the restore works
+	mngr.setFailures = 1
+
+	_, err = GenerateAndStoreWallet(mngr, "bitcoin", true)
+	require.ErrorContains(t, err, "store unavailable")
+	require.ErrorContains(t, err, "restored")
+
+	kept, err := LoadWallet(mngr, "bitcoin")
+	require.NoError(t, err)
+	require.Equal(t, old.MultiSig.PublicKey(), kept.MultiSig.PublicKey())
+	require.Equal(t, old.Fee.PublicKey(), kept.Fee.PublicKey())
+
+	// a read-back mismatch (dropped write) restores it as well
+	mngr.dropNext = 1
+
+	_, err = GenerateAndStoreWallet(mngr, "bitcoin", true)
+	require.ErrorContains(t, err, "restored")
+
+	kept, err = LoadWallet(mngr, "bitcoin")
+	require.NoError(t, err)
+	require.Equal(t, old.MultiSig.PublicKey(), kept.MultiSig.PublicKey())
+
+	// when the restore fails too, both errors are reported
+	mngr.setFailures = 2
+
+	_, err = GenerateAndStoreWallet(mngr, "bitcoin", true)
+	require.ErrorContains(t, err, "restoring the previous wallet failed")
+}
+
+func TestSecretMissingClassification(t *testing.T) {
+	t.Parallel()
+
+	for name, tc := range map[string]struct {
+		err     error
+		missing bool
+	}{
+		"sentinel":          {secrets.ErrSecretNotFound, true},
+		"wrapped sentinel":  {fmt.Errorf("x: %w", secrets.ErrSecretNotFound), true},
+		"wrapped not exist": {fmt.Errorf("unable to read secret from disk: %w", os.ErrNotExist), true},
+		"grpc not found":    {fmt.Errorf("gcp: %w", status.Error(codes.NotFound, "no secret")), true},
+		"grpc unavailable":  {fmt.Errorf("gcp: %w", status.Error(codes.Unavailable, "down")), false},
+		"grpc denied":       {status.Error(codes.PermissionDenied, "denied"), false},
+		"plain error":       {errors.New("boom"), false},
+		"permission":        {fmt.Errorf("read: %w", os.ErrPermission), false},
+	} {
+		require.Equal(t, tc.missing, secretMissing(tc.err), name)
+	}
 }
