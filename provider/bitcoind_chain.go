@@ -121,7 +121,7 @@ func (r rawHeader) parse(requested chainhash.Hash) (BlockHeader, chainhash.Hash,
 
 	bits, err := strconv.ParseUint(r.Bits, 16, 32)
 	if err != nil {
-		return BlockHeader{}, chainhash.Hash{}, fmt.Errorf("%w: bits %q", ErrInvalidResponse, r.Bits)
+		return BlockHeader{}, chainhash.Hash{}, fmt.Errorf("%w: malformed bits", ErrInvalidResponse)
 	}
 
 	if r.Time < 0 || r.Time > math.MaxUint32 {

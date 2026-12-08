@@ -1,6 +1,7 @@
 package provider
 
 import (
+	"encoding/json"
 	"errors"
 	"fmt"
 	"net/http"
@@ -52,6 +53,9 @@ var (
 	ErrScanInProgress = errors.New("scantxoutset already in progress")
 	// ErrNodeWarmingUp means bitcoind is still starting. It is retried.
 	ErrNodeWarmingUp = errors.New("node is warming up")
+	// ErrInvalidArgument means the caller passed arguments the call cannot use, such as the same
+	// transaction twice; no request was made.
+	ErrInvalidArgument = errors.New("invalid argument")
 	// ErrInvalidConfig means a backend configuration is unusable.
 	ErrInvalidConfig = errors.New("invalid provider config")
 )
@@ -94,6 +98,8 @@ type RPCError struct {
 
 	method string
 	kind   error
+	// needsTxIndex is set from the raw message by classify, before any scrubbing.
+	needsTxIndex bool
 }
 
 func (e *RPCError) Error() string {
@@ -107,6 +113,8 @@ func (e *RPCError) Unwrap() error {
 
 // classify sets the sentinel the error unwraps to.
 func (e *RPCError) classify() {
+	e.needsTxIndex = e.Code == rpcCodeInvalidAddressOrKey && strings.Contains(e.Message, "-txindex")
+
 	switch {
 	case e.Code == rpcCodeAlreadyInChain:
 		e.kind = ErrAlreadyInChain
@@ -126,8 +134,7 @@ func (e *RPCError) classify() {
 // transaction index, to ErrTxIndexRequired and returns every other error as it is.
 func txIndexRequired(err error) error {
 	var rpcErr *RPCError
-	if errors.As(err, &rpcErr) && rpcErr.Code == rpcCodeInvalidAddressOrKey &&
-		strings.Contains(rpcErr.Message, "-txindex") {
+	if errors.As(err, &rpcErr) && rpcErr.needsTxIndex {
 		return fmt.Errorf("%w: %w", ErrTxIndexRequired, err)
 	}
 
@@ -180,6 +187,18 @@ func (e *HTTPStatusError) Unwrap() error {
 }
 
 const maxErrorBody = 512
+
+// decodeError describes a failed JSON decode without the offending value: encoding/json quotes
+// the value of a field of the wrong type ("cannot unmarshal string \"...\""), and a proxy may
+// answer with a page that holds the request URL.
+func decodeError(err error) error {
+	var typeErr *json.UnmarshalTypeError
+	if errors.As(err, &typeErr) {
+		return fmt.Errorf("json: field %q has the wrong type, want %s", typeErr.Field, typeErr.Type)
+	}
+
+	return stripRequestURL(err)
+}
 
 // newHTTPStatusError builds the error for a response. The rejection is classified from the raw
 // body first. With redact set (the endpoint URL holds a secret, see urlHasSecret) the body text

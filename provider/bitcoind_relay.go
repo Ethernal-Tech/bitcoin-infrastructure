@@ -203,6 +203,23 @@ func (c *BitcoindClient) TestMempoolAccept(ctx context.Context, txs ...*wire.Msg
 		return nil, err
 	}
 
+	byTxid := make(map[chainhash.Hash]int, len(txs))
+	byWtxid := make(map[chainhash.Hash]int, len(txs))
+
+	for i, tx := range txs {
+		txid, wtxid := tx.TxHash(), tx.WitnessHash()
+		if _, dup := byTxid[txid]; dup {
+			return nil, fmt.Errorf("%w: testmempoolaccept: duplicate transaction %s", ErrInvalidArgument, txid)
+		}
+
+		if _, dup := byWtxid[wtxid]; dup {
+			return nil, fmt.Errorf("%w: testmempoolaccept: duplicate transaction witness hash %s",
+				ErrInvalidArgument, wtxid)
+		}
+
+		byTxid[txid], byWtxid[wtxid] = i, i
+	}
+
 	var raw []struct {
 		Txid         string  `json:"txid"`
 		Wtxid        string  `json:"wtxid"`
@@ -224,14 +241,6 @@ func (c *BitcoindClient) TestMempoolAccept(ctx context.Context, txs ...*wire.Msg
 
 	// Results are matched to the submitted transactions by identity, not by position: the
 	// node's answer is not trusted to be in the order of the request.
-	byTxid := make(map[chainhash.Hash]int, len(txs))
-	byWtxid := make(map[chainhash.Hash]int, len(txs))
-
-	for i, tx := range txs {
-		byTxid[tx.TxHash()] = i
-		byWtxid[tx.WitnessHash()] = i
-	}
-
 	results := make([]MempoolAcceptResult, len(txs))
 	seen := make([]bool, len(txs))
 
@@ -254,13 +263,25 @@ func (c *BitcoindClient) TestMempoolAccept(ctx context.Context, txs ...*wire.Msg
 			return nil, fmt.Errorf("testmempoolaccept: %w", err)
 		}
 
-		idx, ok := byTxid[res.Txid]
+		// Matched on the witness hash when the node gives one, on the txid otherwise; the txid
+		// must then agree.
+		var (
+			idx int
+			ok  bool
+		)
+
+		if r.Wtxid != "" {
+			idx, ok = byWtxid[res.Wtxid]
+		} else {
+			idx, ok = byTxid[res.Txid]
+		}
+
 		if !ok {
 			return nil, fmt.Errorf("%w: testmempoolaccept: result for a transaction that was not submitted",
 				ErrInvalidResponse)
 		}
 
-		if wi, known := byWtxid[res.Wtxid]; r.Wtxid != "" && (!known || wi != idx) {
+		if txs[idx].TxHash() != res.Txid {
 			return nil, fmt.Errorf("%w: testmempoolaccept: wtxid does not belong to txid %s",
 				ErrInvalidResponse, res.Txid)
 		}

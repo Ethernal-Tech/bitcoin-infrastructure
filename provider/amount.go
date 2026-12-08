@@ -14,23 +14,23 @@ import (
 // decimals or one above the supply of 21,000,000 BTC is an error.
 func btcToSats(amount json.Number) (int64, error) {
 	if len(amount) == 0 || len(amount) > maxAmountChars {
-		return 0, fmt.Errorf("%w: BTC amount %q", ErrInvalidResponse, string(amount))
+		return 0, fmt.Errorf("%w: malformed BTC amount", ErrInvalidResponse)
 	}
 
 	// big.Rat also reads fractions ("1/3") and hexadecimal; JSON numbers never use them.
 	if strings.ContainsAny(string(amount), "/xXpP_") {
-		return 0, fmt.Errorf("%w: BTC amount %q", ErrInvalidResponse, string(amount))
+		return 0, fmt.Errorf("%w: malformed BTC amount", ErrInvalidResponse)
 	}
 
 	r, ok := new(big.Rat).SetString(string(amount))
 	if !ok || r.Sign() < 0 {
-		return 0, fmt.Errorf("%w: BTC amount %q", ErrInvalidResponse, string(amount))
+		return 0, fmt.Errorf("%w: malformed BTC amount", ErrInvalidResponse)
 	}
 
 	r.Mul(r, big.NewRat(satsPerBTC, 1))
 
 	if !r.IsInt() || !r.Num().IsInt64() || r.Num().Int64() > maxSatoshi {
-		return 0, fmt.Errorf("%w: BTC amount %q", ErrInvalidResponse, string(amount))
+		return 0, fmt.Errorf("%w: malformed BTC amount", ErrInvalidResponse)
 	}
 
 	return r.Num().Int64(), nil

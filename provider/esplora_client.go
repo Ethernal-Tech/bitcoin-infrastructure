@@ -158,7 +158,7 @@ func (c *EsploraClient) doOnce(
 	}
 
 	if consumeErr != nil {
-		return fmt.Errorf("%s %s: %w", method, route, stripRequestURL(consumeErr))
+		return fmt.Errorf("%s %s: %w", method, route, decodeError(consumeErr))
 	}
 
 	return nil
@@ -168,8 +168,14 @@ func (c *EsploraClient) doOnce(
 // and a trailing slash of the base path does not double.
 func (c *EsploraClient) requestURL(escapedPath string) string {
 	u := *c.base
-	basePath := strings.TrimRight(u.Path, "/")
-	baseEscaped := strings.TrimRight(u.EscapedPath(), "/")
+	basePath, baseEscaped := u.Path, u.EscapedPath()
+
+	// The trailing slash is trimmed from both forms, but only when they still describe the same
+	// path afterwards: a base path that ends in an escaped slash ("%2F") keeps it.
+	trimmedPath, trimmedEscaped := strings.TrimRight(basePath, "/"), strings.TrimRight(baseEscaped, "/")
+	if unescaped, err := url.PathUnescape(trimmedEscaped); err == nil && unescaped == trimmedPath {
+		basePath, baseEscaped = trimmedPath, trimmedEscaped
+	}
 
 	plain, err := url.PathUnescape(escapedPath)
 	if err != nil {
@@ -217,7 +223,7 @@ func (c *EsploraClient) getJSON(ctx context.Context, route, path string, out any
 	err := c.do(ctx, http.MethodGet, route, path, nil, func(r io.Reader) error {
 		fresh := reflect.New(reflect.TypeOf(out).Elem())
 		if err := json.NewDecoder(r).Decode(fresh.Interface()); err != nil {
-			return fmt.Errorf("decode response: %w", err)
+			return fmt.Errorf("decode response: %w", decodeError(err))
 		}
 
 		reflect.ValueOf(out).Elem().Set(fresh.Elem())
@@ -293,7 +299,7 @@ func (c *EsploraClient) GetTip(ctx context.Context) (Tip, error) {
 
 		height, err := strconv.ParseInt(strings.TrimSpace(string(raw)), 10, 64)
 		if err != nil || height < 0 {
-			return Tip{}, fmt.Errorf("tip height: invalid response %q", strings.TrimSpace(string(raw)))
+			return Tip{}, fmt.Errorf("%w: tip height is not a number", ErrInvalidResponse)
 		}
 
 		again, err := c.tipHash(ctx)

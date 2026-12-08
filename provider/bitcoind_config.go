@@ -11,6 +11,7 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	"sort"
 	"strings"
 	"time"
 
@@ -59,6 +60,13 @@ func (c TLSConfig) build() (*tls.Config, error) {
 // an error, and String, GoString, MarshalJSON and LogValue show only scheme and host. The host
 // is not a secret: transport errors keep it (as host:port); the path, query, userinfo, user,
 // password and cookie contents are what stay hidden.
+//
+// When the URL holds a secret (userinfo, a path or a query), the body of an HTTP error response
+// is not kept at all (only the status and the recognised rejection), and the message of a
+// JSON-RPC error is kept with the fragments of the URL (userinfo, every path segment, the query
+// and its values, raw and escaped) replaced by "[redacted]", so a node's reason such as
+// "min relay fee not met" survives. A short path segment is scrubbed wherever it occurs in the
+// message.
 type BitcoindConfig struct {
 	// URL is the JSON-RPC endpoint, for example "http://127.0.0.1:8332" or "https://host/key".
 	URL string `json:"url"`
@@ -214,7 +222,7 @@ func checkTransportSecurity(u *url.URL, hasSecret, allowInsecure bool) error {
 		return nil
 	}
 
-	if hasSecret || u.User != nil || (u.Path != "" && u.Path != "/") || u.RawQuery != "" {
+	if hasSecret || urlHasSecret(u) {
 		return fmt.Errorf("%w: credentials or an API key over plain http to a remote host; "+
 			"use https or set allowInsecureHttp", ErrInvalidConfig)
 	}
@@ -238,6 +246,77 @@ func urlHasSecret(u *url.URL) bool {
 	return u.User != nil || (u.Path != "" && u.Path != "/") || u.RawQuery != ""
 }
 
+// newScrubber returns a replacer that removes the secret fragments of u (userinfo, every path
+// segment, the query string and its values) from a text, in raw, path-escaped and query-escaped
+// form, or nil when u has none.
+func newScrubber(u *url.URL) *strings.Replacer {
+	seen := map[string]bool{}
+
+	var fragments []string
+
+	add := func(raw string) {
+		if raw == "" {
+			return
+		}
+
+		plain, err := url.PathUnescape(raw)
+		if err != nil {
+			plain = raw
+		}
+
+		if q, err := url.QueryUnescape(raw); err == nil && q != plain {
+			plain = q // a '+' in a query stands for a space
+		}
+
+		for _, f := range []string{raw, plain, url.PathEscape(plain), url.QueryEscape(plain)} {
+			if f != "" && !seen[f] {
+				seen[f] = true
+				fragments = append(fragments, f)
+			}
+		}
+	}
+
+	if u.User != nil {
+		add(u.User.Username())
+
+		if password, ok := u.User.Password(); ok {
+			add(password)
+		}
+	}
+
+	for _, segment := range strings.Split(u.EscapedPath(), "/") {
+		add(segment)
+	}
+
+	add(u.RawQuery)
+
+	for _, pair := range strings.Split(u.RawQuery, "&") {
+		if _, value, found := strings.Cut(pair, "="); found {
+			add(value) // the value as it was written in the URL
+		}
+	}
+
+	for _, values := range u.Query() {
+		for _, value := range values {
+			add(value)
+		}
+	}
+
+	if len(fragments) == 0 {
+		return nil
+	}
+
+	// longest first, so a fragment that contains another is replaced whole
+	sort.Slice(fragments, func(i, j int) bool { return len(fragments[i]) > len(fragments[j]) })
+
+	pairs := make([]string, 0, 2*len(fragments))
+	for _, f := range fragments {
+		pairs = append(pairs, f, redactedMarker)
+	}
+
+	return strings.NewReplacer(pairs...)
+}
+
 // redactURL keeps scheme and host of rawURL, the only parts that are not secret, and marks a
 // URL that had more (userinfo, path or query) with a "/[redacted]" path, so a redacted URL is
 // never a working one (see rejectRedacted).
@@ -248,7 +327,7 @@ func redactURL(rawURL string) string {
 	}
 
 	out := u.Scheme + "://" + u.Host
-	if u.User != nil || (u.Path != "" && u.Path != "/") || u.RawQuery != "" {
+	if urlHasSecret(u) {
 		out += "/" + redactedMarker
 	}
 

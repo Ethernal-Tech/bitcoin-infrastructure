@@ -5,7 +5,6 @@ import (
 	"fmt"
 	"log/slog"
 	"net/http"
-	"strings"
 
 	"github.com/hashicorp/go-hclog"
 )
@@ -98,5 +97,5 @@ func (c EsploraConfig) validate() (string, error) {
 		return "", err
 	}
 
-	return strings.TrimRight(c.BaseURL, "/"), nil
+	return c.BaseURL, nil
 }

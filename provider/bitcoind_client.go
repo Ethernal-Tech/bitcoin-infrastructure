@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"net/url"
 	"reflect"
+	"strings"
 	"sync/atomic"
 	"time"
 
@@ -51,9 +52,11 @@ type BitcoindClient struct {
 	logger      hclog.Logger
 	httpClient  *http.Client
 	nextID      atomic.Uint64
-	// redactBodies is set when the URL holds a secret: error bodies and RPC error messages of
-	// the endpoint, which may echo the URL, are not kept.
+	// redactBodies is set when the URL holds a secret: HTTP error bodies of the endpoint, which
+	// may echo the URL, are not kept.
 	redactBodies bool
+	// scrubber removes the secret fragments of the URL from RPC error messages.
+	scrubber *strings.Replacer
 }
 
 // String shows the client without its configuration, which holds credentials.
@@ -105,6 +108,7 @@ func NewBitcoindClient(cfg BitcoindConfig) (*BitcoindClient, error) {
 
 	if u, err := url.Parse(cfg.URL); err == nil {
 		client.redactBodies = urlHasSecret(u)
+		client.scrubber = newScrubber(u)
 	}
 
 	if client.scanTimeout == 0 {
@@ -221,13 +225,13 @@ func (c *BitcoindClient) callOnce(ctx context.Context, method string, out any, p
 	case decodeErr != nil && resp.StatusCode != http.StatusOK:
 		return fmt.Errorf("%s: %w", method, newHTTPStatusError(resp.StatusCode, head.buf, c.redactBodies))
 	case decodeErr != nil:
-		return fmt.Errorf("%s: decode response: %w", method, stripRequestURL(decodeErr))
+		return fmt.Errorf("%s: decode response: %w", method, decodeError(decodeErr))
 	case decoded.Error != nil:
 		decoded.Error.method = method
 		decoded.Error.classify()
 
-		if c.redactBodies {
-			decoded.Error.Message = redactedMarker
+		if c.scrubber != nil {
+			decoded.Error.Message = c.scrubber.Replace(decoded.Error.Message)
 		}
 
 		return decoded.Error
