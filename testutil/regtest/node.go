@@ -24,6 +24,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -55,7 +56,8 @@ const (
 	stopTimeout   = 30 * time.Second
 	callTimeout   = 60 * time.Second
 
-	// Bitcoin Core errors expected when several tests open the funder wallet at once.
+	// Bitcoin Core errors expected when several tests open the funder wallet at once; others
+	// (a locked or half-written wallet file) are retried until the wallet shows up as loaded.
 	rpcErrorWalletError         = -4  // createwallet: the wallet already exists
 	rpcErrorWalletAlreadyLoaded = -35 // loadwallet: the wallet is already loaded
 )
@@ -103,16 +105,6 @@ func Attach(tb testing.TB, rpcURL, user, password string) *Node {
 
 	n.requireRegtest(tb)
 	n.createWallet(tb)
-
-	// The node outlives the test, so unload the test's wallet to keep the node lean.
-	tb.Cleanup(func() {
-		ctx, cancel := context.WithTimeout(context.Background(), callTimeout)
-		defer cancel()
-
-		if err := n.client.Call(ctx, "unloadwallet", nil, n.WalletName); err != nil {
-			tb.Logf("unload regtest wallet %s: %v", n.WalletName, err)
-		}
-	})
 
 	return n
 }
@@ -435,28 +427,63 @@ func (n *Node) createWallet(tb testing.TB) {
 	n.Call(tb, "createwallet", nil, n.WalletName)
 	n.wallet = n.client.WithWallet(n.WalletName)
 
+	if n.cmd == nil {
+		// An attached node outlives the test, so unload the test's wallet to keep the node lean.
+		// Registered right away, so it also runs when a later setup step fails.
+		tb.Cleanup(func() {
+			ctx, cancel := context.WithTimeout(context.Background(), callTimeout)
+			defer cancel()
+
+			if err := n.client.Call(ctx, "unloadwallet", nil, n.WalletName); err != nil {
+				tb.Logf("unload regtest wallet %s: %v", n.WalletName, err)
+			}
+		})
+	}
+
 	n.openFunder(tb)
 }
 
-// openFunder creates or loads the funder wallet. Tests in other packages may do the same at the
-// same moment, so "already exists" and "already loaded" are expected.
+// openFunder makes sure the funder wallet is loaded. Tests in other packages may open it at
+// the same moment, and while one of them is still creating it the others see "already exists",
+// a locked database or an unfinished file, so it retries until listwallets shows it loaded.
 func (n *Node) openFunder(tb testing.TB) {
 	tb.Helper()
 
 	ctx, cancel := n.callContext(tb)
 	defer cancel()
 
-	err := n.client.Call(ctx, "createwallet", nil, FunderWalletName)
-	if IsRPCError(err, rpcErrorWalletError) {
-		err = n.client.Call(ctx, "loadwallet", nil, FunderWalletName)
-	}
+	var lastErr error
 
-	if err != nil && !IsRPCError(err, rpcErrorWalletAlreadyLoaded) {
-		require.NoError(tb, err, "open the funder wallet")
+	for !n.funderLoaded(ctx) {
+		err := n.client.Call(ctx, "createwallet", nil, FunderWalletName)
+		if IsRPCError(err, rpcErrorWalletError) {
+			err = n.client.Call(ctx, "loadwallet", nil, FunderWalletName)
+		}
+
+		if err == nil || IsRPCError(err, rpcErrorWalletAlreadyLoaded) {
+			break
+		}
+
+		lastErr = err
+
+		select {
+		case <-ctx.Done():
+			require.NoError(tb, lastErr, "open the funder wallet")
+		case <-time.After(100 * time.Millisecond):
+		}
 	}
 
 	n.funder = n.client.WithWallet(FunderWalletName)
 	require.NoError(tb, n.funder.Call(ctx, "getnewaddress", &n.funderAddress, "", "bech32m"))
+}
+
+func (n *Node) funderLoaded(ctx context.Context) bool {
+	var wallets []string
+	if err := n.client.Call(ctx, "listwallets", &wallets); err != nil {
+		return false
+	}
+
+	return slices.Contains(wallets, FunderWalletName)
 }
 
 // debugLogTail returns the end of the node's debug.log, for startup failures.
