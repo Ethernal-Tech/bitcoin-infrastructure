@@ -13,7 +13,7 @@ Module: `github.com/Ethernal-Tech/bitcoin-infrastructure`, Go 1.27.3.
 | `common/` | Shared helpers: network parameters for mainnet, testnet4, signet and regtest (`ParseNetwork`, `Network.Params`); `ExecuteWithRetry` from `cardano-infrastructure`; rate limiting for third-party HTTP APIs (`NewRateLimitedHTTPClient`, per-method limits with 429 cool-down in `MutexRPCClient` / `WithRPCLimits`). |
 | `indexer/` | Follows the chain over bitcoind JSON-RPC: confirmation queue with reorg handling, UTXO set of the addresses of interest, per-block feerate statistics, outbox of confirmed transactions. |
 | `indexer/db/bbolt` | bbolt storage for the indexer. |
-| `wallet/` | Keys, addresses for every network, the bridge's multisig Taproot scripts, sighash, witness creation and assembly. |
+| `wallet/` | BIP340 keys and the two-key `Wallet` (payment and fee) kept in a `secrets` manager, k-of-n `multi_a` Taproot scripts with the NUMS internal key, bech32m addresses for every network, BIP341 script-path sighash and signing, proof of possession. Witness batches and assembly come later. |
 | `sendtx/` | User transactions (deposits with OP_RETURN metadata) and generic transfers. |
 | `provider/` | Chain data interface (UTXOs, tip, fee estimate, broadcast, tx status) with bitcoind RPC and Esplora REST backends. |
 | `txbuilder/` | Unsigned transaction construction: input selection, outputs, change and fee. |
@@ -22,7 +22,7 @@ Module: `github.com/Ethernal-Tech/bitcoin-infrastructure`, Go 1.27.3.
 | `testutil/regtest` | Integration test helper: start, attach to and stop a regtest bitcoind, mine blocks, fund addresses. |
 | `gorules/` | ruleguard rules run by the linter (no `0777` file modes, no `panic`, `time.Now()` must be UTC). |
 
-`indexer`, `wallet`, `sendtx`, `provider`, `txbuilder`, `runes` and `cmd` hold only their package
+`indexer`, `sendtx`, `provider`, `txbuilder`, `runes` and `cmd` hold only their package
 documentation so far; their code is added by later tasks.
 
 ## Make targets
