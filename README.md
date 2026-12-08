@@ -1,3 +1,83 @@
 # bitcoin-infrastructure
 
-Go library for Bitcoin support in Skyline: indexer, wallet, transaction building and sending, and chain data providers.
+Go library for Bitcoin support in Skyline. It does for Bitcoin what `cardano-infrastructure` and
+`solana-infrastructure` do for their chains: it follows the chain, holds keys and builds, signs and
+sends transactions for the bridge components (`apex-bridge`) and the bridge web services (`apex-web`).
+
+Module: `github.com/Ethernal-Tech/bitcoin-infrastructure`, Go 1.27.3.
+
+## Package layout
+
+| Package | Content |
+|---|---|
+| `common/` | Shared helpers: network parameters for mainnet, testnet4, signet and regtest (`ParseNetwork`, `Network.Params`); `ExecuteWithRetry` from `cardano-infrastructure`; rate limiting for third-party HTTP APIs (`NewRateLimitedHTTPClient`, per-method limits with 429 cool-down in `MutexRPCClient` / `WithRPCLimits`). |
+| `indexer/` | Follows the chain over bitcoind JSON-RPC: confirmation queue with reorg handling, UTXO set of the addresses of interest, per-block feerate statistics, outbox of confirmed transactions. |
+| `indexer/db/bbolt` | bbolt storage for the indexer. |
+| `wallet/` | Keys, addresses for every network, the bridge's multisig Taproot scripts, sighash, witness creation and assembly. |
+| `sendtx/` | User transactions (deposits with OP_RETURN metadata) and generic transfers. |
+| `provider/` | Chain data interface (UTXOs, tip, fee estimate, broadcast, tx status) with bitcoind RPC and Esplora REST backends. |
+| `txbuilder/` | Unsigned transaction construction: input selection, outputs, change and fee. |
+| `runes/` | Runes protocol data in OP_RETURN outputs. |
+| `cmd/` | Command-line tools. |
+| `testutil/regtest` | Integration test helper: start, attach to and stop a regtest bitcoind, mine blocks, fund addresses. |
+| `gorules/` | ruleguard rules run by the linter (no `0777` file modes, no `panic`, `time.Now()` must be UTC). |
+
+`indexer`, `wallet`, `sendtx`, `provider`, `txbuilder`, `runes` and `cmd` hold only their package
+documentation so far; their code is added by later tasks.
+
+## Make targets
+
+| Target | What it does |
+|---|---|
+| `make lint` | `golangci-lint` with `.golangci.yml` (v2.15.0 in CI); also lints files tagged `integration`. |
+| `make build` | `go build ./...` |
+| `make unit-test` | All tests without build tags, with `-race -shuffle=on` and a coverage profile. |
+| `make integration-test` | The tests tagged `integration` (names contain `Integration`), which need Bitcoin Core (see below). |
+| `make install-bitcoind` | Installs the pinned Bitcoin Core release into `.bin/` (see below). |
+
+## Integration tests (regtest)
+
+Integration tests carry the `//go:build integration` tag, have `Integration` in their names and
+use `testutil/regtest`:
+
+```go
+node := regtest.Start(t)              // attach to the CI node, or launch a private bitcoind
+node.Mine(t, 10)                      // coinbases go to the node's funder wallet
+txid := node.Fund(t, address, 50_000) // pay 50,000 sats and confirm it in one block
+```
+
+`regtest.Start` attaches to the node in `BITCOIN_REGTEST_RPC_URL` (with `BITCOIN_REGTEST_RPC_USER`
+and `BITCOIN_REGTEST_RPC_PASSWORD`) when it is set; otherwise it launches `bitcoind -regtest` from
+`BITCOIND_BINARY` or `PATH` in a temporary directory and stops it when the test ends. Each `Node`
+creates its own wallet (unloaded again when an attached test ends), so tests can share one node.
+Mined coinbases and `Send`/`Fund` payments go through one `regtest-funder` wallet per node, so the
+regtest subsidy halving every 150 blocks does not starve later tests. It refuses a node that is not
+on regtest. The nodes run with `-acceptnonstdtxn=0`, so what they accept is what a mainnet or
+testnet4 node would relay.
+
+Run them locally:
+
+```bash
+make install-bitcoind                                  # once; prints the bin directory
+BITCOIND_BINARY=$PWD/.bin/bitcoin-32.1/bin/bitcoind make integration-test
+```
+
+`scripts/install-bitcoind.sh` downloads Bitcoin Core 32.1 from bitcoincore.org and refuses to
+install it unless the tarball matches the SHA256 pinned in the script, `SHA256SUMS` lists that
+hash, and `SHA256SUMS.asc` carries at least three good signatures from the builder keys in
+`bitcoin-core/guix.sigs` at a pinned commit (`VERIFY_GPG=0` skips the signature check). To move
+to another release, update the pinned version and hash in the script (or set `BITCOIN_VERSION`
+and `BITCOIN_TARBALL_SHA256`), taking the hash only from a `SHA256SUMS` that passed the signature
+check.
+
+## CI
+
+`.github/workflows/ci.yml` runs on pushes and pull requests to `dev` and `main`:
+
+| Workflow | Job |
+|---|---|
+| `lint.yml` | `golangci-lint` v2.15.0 |
+| `unit-test.yml` | `make unit-test` |
+| `regtest-integration.yml` | Installs the pinned Bitcoin Core with `scripts/install-bitcoind.sh`, starts `bitcoind -regtest`, runs `make integration-test` against it, and uploads `debug.log` on failure. |
+
+Actions are pinned by commit SHA.

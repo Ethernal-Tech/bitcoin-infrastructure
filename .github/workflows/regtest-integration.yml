@@ -1,0 +1,63 @@
+---
+name: Regtest Integration Tests
+on: # yamllint disable-line rule:truthy
+  workflow_call:
+
+permissions:
+  contents: read
+
+jobs:
+  regtest_integration:
+    name: Run Regtest Integration Tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      # The node listens on loopback only and lives for this job, so fixed credentials are fine.
+      BITCOIN_REGTEST_RPC_USER: regtest
+      BITCOIN_REGTEST_RPC_PASSWORD: regtest
+      REGTEST_RPC_PORT: 18443
+    steps:
+      - name: Checkout Code
+        uses: actions/checkout@b4ffde65f46336ab88eb53be808477a3936bae11 # v4.1.1
+      - name: Setup Go
+        uses: actions/setup-go@0c52d547c9bc32b1aa3301fd7a9cb496313a4491 # v5.0.0
+        with:
+          go-version: 1.27.3
+      - name: Install Bitcoin Core (pinned SHA256, SHA256SUMS and builder signatures verified)
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: |
+          set -o pipefail
+          bin_dir="$(./scripts/install-bitcoind.sh "$RUNNER_TEMP/bitcoin" | tail -n 1)"
+          echo "$bin_dir" >> "$GITHUB_PATH"
+          echo "BITCOIND_BINARY=$bin_dir/bitcoind" >> "$GITHUB_ENV"
+      - name: Start bitcoind -regtest
+        run: |
+          datadir="$RUNNER_TEMP/regtest"
+          mkdir -p "$datadir"
+          echo "REGTEST_DATADIR=$datadir" >> "$GITHUB_ENV"
+          # Strict relay policy: regtest accepts non-standard transactions by default.
+          bitcoind -regtest -daemonwait -datadir="$datadir" \
+            -rpcbind=127.0.0.1 -rpcallowip=127.0.0.1 -rpcport="$REGTEST_RPC_PORT" \
+            -rpcuser="$BITCOIN_REGTEST_RPC_USER" -rpcpassword="$BITCOIN_REGTEST_RPC_PASSWORD" \
+            -listen=0 -fallbackfee=0.0002 -acceptnonstdtxn=0 -printtoconsole=0
+          bitcoin-cli -regtest -datadir="$datadir" -rpcport="$REGTEST_RPC_PORT" \
+            -rpcuser="$BITCOIN_REGTEST_RPC_USER" -rpcpassword="$BITCOIN_REGTEST_RPC_PASSWORD" \
+            -rpcwait -rpcwaittimeout=60 getblockchaininfo
+          echo "BITCOIN_REGTEST_RPC_URL=http://127.0.0.1:$REGTEST_RPC_PORT" >> "$GITHUB_ENV"
+      - name: Run integration tests
+        run: make integration-test
+      - name: Stop bitcoind
+        if: always()
+        run: |
+          bitcoin-cli -regtest -datadir="$REGTEST_DATADIR" -rpcport="$REGTEST_RPC_PORT" \
+            -rpcuser="$BITCOIN_REGTEST_RPC_USER" -rpcpassword="$BITCOIN_REGTEST_RPC_PASSWORD" \
+            stop || true
+      - name: Upload bitcoind debug.log
+        if: failure()
+        uses: actions/upload-artifact@5d5d22a31266ced268874388b861e4b58bb5c2f3 # v4.3.1
+        with:
+          name: regtest-debug-log
+          path: ${{ runner.temp }}/regtest/regtest/debug.log
+          if-no-files-found: ignore
+          retention-days: 7
