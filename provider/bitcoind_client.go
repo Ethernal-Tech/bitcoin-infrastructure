@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/url"
 	"reflect"
 	"sync/atomic"
 	"time"
@@ -50,6 +51,9 @@ type BitcoindClient struct {
 	logger      hclog.Logger
 	httpClient  *http.Client
 	nextID      atomic.Uint64
+	// redactBodies is set when the URL holds a secret: error bodies and RPC error messages of
+	// the endpoint, which may echo the URL, are not kept.
+	redactBodies bool
 }
 
 // String shows the client without its configuration, which holds credentials.
@@ -97,6 +101,10 @@ func NewBitcoindClient(cfg BitcoindConfig) (*BitcoindClient, error) {
 		maxResponse: cfg.MaxResponseBytes,
 		logger:      logger,
 		httpClient:  httpClient,
+	}
+
+	if u, err := url.Parse(cfg.URL); err == nil {
+		client.redactBodies = urlHasSecret(u)
 	}
 
 	if client.scanTimeout == 0 {
@@ -201,21 +209,30 @@ func (c *BitcoindClient) callOnce(ctx context.Context, method string, out any, p
 	// bitcoind answers RPC errors with HTTP 404 or 500 and a JSON body, so the body decides
 	// before the status does.
 	decodeErr := json.NewDecoder(io.TeeReader(limited, head)).Decode(&decoded)
+	if decodeErr != nil {
+		// The decoder stops at the first byte that is not JSON, possibly before it has read the
+		// whole of a short body; the excerpt of the error is completed here.
+		_, _ = io.Copy(io.Discard, io.TeeReader(io.LimitReader(limited, maxErrorBody), head))
+	}
 
 	switch {
 	case limited.N <= 0:
 		return fmt.Errorf("%s: response larger than %d bytes", method, c.maxResponse)
 	case decodeErr != nil && resp.StatusCode != http.StatusOK:
-		return fmt.Errorf("%s: %w", method, newHTTPStatusError(resp.StatusCode, head.buf))
+		return fmt.Errorf("%s: %w", method, newHTTPStatusError(resp.StatusCode, head.buf, c.redactBodies))
 	case decodeErr != nil:
 		return fmt.Errorf("%s: decode response: %w", method, stripRequestURL(decodeErr))
 	case decoded.Error != nil:
 		decoded.Error.method = method
 		decoded.Error.classify()
 
+		if c.redactBodies {
+			decoded.Error.Message = redactedMarker
+		}
+
 		return decoded.Error
 	case resp.StatusCode != http.StatusOK:
-		return fmt.Errorf("%s: %w", method, newHTTPStatusError(resp.StatusCode, head.buf))
+		return fmt.Errorf("%s: %w", method, newHTTPStatusError(resp.StatusCode, head.buf, c.redactBodies))
 	}
 
 	if out != nil {

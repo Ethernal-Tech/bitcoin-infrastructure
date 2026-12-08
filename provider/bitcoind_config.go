@@ -232,6 +232,12 @@ func isLoopbackHost(host string) bool {
 	return ip != nil && ip.IsLoopback()
 }
 
+// urlHasSecret reports whether u may carry a secret: userinfo, a path beyond the root (an API
+// key or a wallet name) or a query. It is the rule redactURL and checkTransportSecurity use.
+func urlHasSecret(u *url.URL) bool {
+	return u.User != nil || (u.Path != "" && u.Path != "/") || u.RawQuery != ""
+}
+
 // redactURL keeps scheme and host of rawURL, the only parts that are not secret, and marks a
 // URL that had more (userinfo, path or query) with a "/[redacted]" path, so a redacted URL is
 // never a working one (see rejectRedacted).

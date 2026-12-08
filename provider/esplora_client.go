@@ -43,6 +43,8 @@ var _ ITxProvider = (*EsploraClient)(nil)
 // errors (ErrInvalidResponse). An EsploraClient is safe for concurrent use.
 type EsploraClient struct {
 	baseURL     string
+	base        *url.URL
+	redact      bool
 	retry       RetryConfig
 	maxFeeRate  FeeRate
 	maxResponse int64
@@ -83,8 +85,14 @@ func NewEsploraClient(cfg EsploraConfig) (*EsploraClient, error) {
 		httpClient = common.NewHTTPClient(rps, nil, 0, logger)
 	}
 
+	base, err := url.Parse(baseURL)
+	if err != nil {
+		return nil, fmt.Errorf("%w: baseUrl", ErrInvalidConfig)
+	}
+
 	client := &EsploraClient{
-		baseURL: baseURL, retry: cfg.Retry.withDefaults(), logger: logger, httpClient: httpClient,
+		base: base, redact: urlHasSecret(base), baseURL: baseURL, retry: cfg.Retry.withDefaults(),
+		logger: logger, httpClient: httpClient,
 		maxFeeRate: cfg.MaxFeeRate, maxResponse: cfg.MaxResponseBytes,
 	}
 
@@ -120,7 +128,7 @@ func (c *EsploraClient) doOnce(
 		reader = bytes.NewReader(body)
 	}
 
-	req, err := http.NewRequestWithContext(ctx, method, c.baseURL+path, reader)
+	req, err := http.NewRequestWithContext(ctx, method, c.requestURL(path), reader)
 	if err != nil {
 		return fmt.Errorf("%s %s: %w", method, route, errors.New("invalid request"))
 	}
@@ -138,7 +146,7 @@ func (c *EsploraClient) doOnce(
 	if resp.StatusCode < http.StatusOK || resp.StatusCode >= http.StatusMultipleChoices {
 		excerpt, _ := io.ReadAll(io.LimitReader(resp.Body, maxErrorBody))
 
-		return fmt.Errorf("%s %s: %w", method, route, newHTTPStatusError(resp.StatusCode, excerpt))
+		return fmt.Errorf("%s %s: %w", method, route, newHTTPStatusError(resp.StatusCode, excerpt, c.redact))
 	}
 
 	// One byte over the cap tells that the response was cut.
@@ -154,6 +162,24 @@ func (c *EsploraClient) doOnce(
 	}
 
 	return nil
+}
+
+// requestURL joins an escaped route path onto the base URL: the base path and query are kept,
+// and a trailing slash of the base path does not double.
+func (c *EsploraClient) requestURL(escapedPath string) string {
+	u := *c.base
+	basePath := strings.TrimRight(u.Path, "/")
+	baseEscaped := strings.TrimRight(u.EscapedPath(), "/")
+
+	plain, err := url.PathUnescape(escapedPath)
+	if err != nil {
+		plain = escapedPath
+	}
+
+	u.Path = basePath + plain
+	u.RawPath = baseEscaped + escapedPath
+
+	return u.String()
 }
 
 // notFoundOnStatus maps a 404 to ErrNotFound.

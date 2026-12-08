@@ -218,12 +218,24 @@ func (c *BitcoindClient) TestMempoolAccept(ctx context.Context, txs ...*wire.Msg
 	}
 
 	if len(raw) != len(txs) {
-		return nil, fmt.Errorf("testmempoolaccept: %d results for %d transactions", len(raw), len(txs))
+		return nil, fmt.Errorf("%w: testmempoolaccept: %d results for %d transactions",
+			ErrInvalidResponse, len(raw), len(txs))
 	}
 
-	results := make([]MempoolAcceptResult, len(raw))
+	// Results are matched to the submitted transactions by identity, not by position: the
+	// node's answer is not trusted to be in the order of the request.
+	byTxid := make(map[chainhash.Hash]int, len(txs))
+	byWtxid := make(map[chainhash.Hash]int, len(txs))
 
-	for i, r := range raw {
+	for i, tx := range txs {
+		byTxid[tx.TxHash()] = i
+		byWtxid[tx.WitnessHash()] = i
+	}
+
+	results := make([]MempoolAcceptResult, len(txs))
+	seen := make([]bool, len(txs))
+
+	for _, r := range raw {
 		res := MempoolAcceptResult{
 			Allowed: r.Allowed, VSize: r.VSize, RejectReason: r.RejectReason, PackageError: r.PackageError,
 		}
@@ -242,7 +254,23 @@ func (c *BitcoindClient) TestMempoolAccept(ctx context.Context, txs ...*wire.Msg
 			return nil, fmt.Errorf("testmempoolaccept: %w", err)
 		}
 
-		results[i] = res
+		idx, ok := byTxid[res.Txid]
+		if !ok {
+			return nil, fmt.Errorf("%w: testmempoolaccept: result for a transaction that was not submitted",
+				ErrInvalidResponse)
+		}
+
+		if wi, known := byWtxid[res.Wtxid]; r.Wtxid != "" && (!known || wi != idx) {
+			return nil, fmt.Errorf("%w: testmempoolaccept: wtxid does not belong to txid %s",
+				ErrInvalidResponse, res.Txid)
+		}
+
+		if seen[idx] {
+			return nil, fmt.Errorf("%w: testmempoolaccept: two results for txid %s", ErrInvalidResponse, res.Txid)
+		}
+
+		seen[idx] = true
+		results[idx] = res
 	}
 
 	return results, nil

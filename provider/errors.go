@@ -163,6 +163,11 @@ type HTTPStatusError struct {
 
 func (e *HTTPStatusError) Error() string {
 	if e.Body == "" {
+		if e.Rejection != nil {
+			// Body withheld (endpoint URL holds a secret): only the sentinel is shown.
+			return fmt.Sprintf("http status %d: %s", e.StatusCode, e.Rejection)
+		}
+
 		return fmt.Sprintf("http status %d", e.StatusCode)
 	}
 
@@ -176,13 +181,22 @@ func (e *HTTPStatusError) Unwrap() error {
 
 const maxErrorBody = 512
 
-func newHTTPStatusError(status int, body []byte) *HTTPStatusError {
+// newHTTPStatusError builds the error for a response. The rejection is classified from the raw
+// body first. With redact set (the endpoint URL holds a secret, see urlHasSecret) the body text
+// is dropped: a proxy may echo the request path or query, and with it the key, in its error page.
+func newHTTPStatusError(status int, body []byte, redact bool) *HTTPStatusError {
 	text := strings.TrimSpace(string(body))
+	rejection := mapRejection(text)
+
+	if redact {
+		return &HTTPStatusError{StatusCode: status, Rejection: rejection}
+	}
+
 	if len(text) > maxErrorBody {
 		text = text[:maxErrorBody] + "..."
 	}
 
-	return &HTTPStatusError{StatusCode: status, Body: text, Rejection: mapRejection(text)}
+	return &HTTPStatusError{StatusCode: status, Body: text, Rejection: rejection}
 }
 
 // retryableStatus reports whether a server may answer differently on the next attempt.
