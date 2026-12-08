@@ -102,8 +102,8 @@ func TestIntegrationDeriveAddressesMatchBitcoinCore(t *testing.T) {
 // them through the script path with k signatures made by the wallet; Bitcoin Core must accept
 // the spend and mine it, and reject one signature fewer.
 func TestIntegrationSpendMultiATaprootScript(t *testing.T) {
-	t.Parallel()
-
+	// The cases run one after the other: they fund from one shared funder wallet, and
+	// concurrent funding from it can fail with "Insufficient funds".
 	shared := regtest.Start(t)
 
 	for _, tc := range []struct {
@@ -117,8 +117,6 @@ func TestIntegrationSpendMultiATaprootScript(t *testing.T) {
 		{20, multiSigKeys, "bridging n=20"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			t.Parallel()
-
 			node := regtest.Attach(t, shared.RPCURL, shared.RPCUser, shared.RPCPassword)
 			wallets := newWallets(t, tc.n)
 			keys := tc.keys(wallets)
