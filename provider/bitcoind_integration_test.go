@@ -62,23 +62,30 @@ func (c walletCoin) sats(t *testing.T) int64 {
 }
 
 // newCoin pays utxoValue to a new address of the test's wallet, confirms it and returns the
-// output.
+// output. On a shared node another package's tests may spend a fresh wallet output through
+// automatic coin selection before it is listed, so the funding is retried a few times.
 func newCoin(t *testing.T, node *regtest.Node) walletCoin {
 	t.Helper()
 
-	txid := node.Fund(t, node.NewAddress(t), utxoValue)
+	const attempts = 5
 
-	var coins []walletCoin
+	var txid string
 
-	node.WalletCall(t, "listunspent", &coins, 1)
+	for range attempts {
+		txid = node.Fund(t, node.NewAddress(t), utxoValue)
 
-	for _, coin := range coins {
-		if coin.Txid == txid && coin.sats(t) == utxoValue {
-			return coin
+		var coins []walletCoin
+
+		node.WalletCall(t, "listunspent", &coins, 1)
+
+		for _, coin := range coins {
+			if coin.Txid == txid && coin.sats(t) == utxoValue {
+				return coin
+			}
 		}
 	}
 
-	require.FailNow(t, "funding output not found in the wallet", txid)
+	require.FailNow(t, "funding output not found in the wallet after retries", txid)
 
 	return walletCoin{}
 }

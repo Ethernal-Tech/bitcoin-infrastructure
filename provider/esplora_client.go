@@ -10,6 +10,7 @@ import (
 	"math"
 	"net/http"
 	"net/url"
+	"reflect"
 	"sort"
 	"strconv"
 	"strings"
@@ -94,19 +95,26 @@ func NewEsploraClient(cfg EsploraConfig) (*EsploraClient, error) {
 	return client, nil
 }
 
-// do sends one request with retries and returns the body of a 2xx response. Any other status
-// is an *HTTPStatusError.
-// route is the label of the request for logs, such as "/address/:addr/utxo": the real path may
-// hold the address, a txid, and the API key of the base URL, and is never logged.
-func (c *EsploraClient) do(ctx context.Context, method, route, path string, body []byte) ([]byte, error) {
+// do sends one request with retries; consume reads the body of a 2xx response (at most the
+// configured size) and is called again on a retry. Any other status is an *HTTPStatusError with
+// the start of the body. route is the label of the request for logs and errors, such as
+// "/address/:addr/utxo": the real path may hold the address, a txid, and the API key of the base
+// URL, and is never logged.
+func (c *EsploraClient) do(
+	ctx context.Context, method, route, path string, body []byte, consume func(io.Reader) error,
+) error {
 	ctx = common.WithRouteLabel(ctx, method+" "+route)
 
-	return withRetry(ctx, c.retry, c.logger, func(ctx context.Context) ([]byte, error) {
-		return c.doOnce(ctx, method, route, path, body)
+	_, err := withRetry(ctx, c.retry, c.logger, func(ctx context.Context) (struct{}, error) {
+		return struct{}{}, c.doOnce(ctx, method, route, path, body, consume)
 	})
+
+	return err
 }
 
-func (c *EsploraClient) doOnce(ctx context.Context, method, route, path string, body []byte) ([]byte, error) {
+func (c *EsploraClient) doOnce(
+	ctx context.Context, method, route, path string, body []byte, consume func(io.Reader) error,
+) error {
 	var reader io.Reader
 	if body != nil {
 		reader = bytes.NewReader(body)
@@ -114,7 +122,7 @@ func (c *EsploraClient) doOnce(ctx context.Context, method, route, path string, 
 
 	req, err := http.NewRequestWithContext(ctx, method, c.baseURL+path, reader)
 	if err != nil {
-		return nil, fmt.Errorf("%s %s: %w", method, route, errors.New("invalid request"))
+		return fmt.Errorf("%s %s: %w", method, route, errors.New("invalid request"))
 	}
 
 	if body != nil {
@@ -123,52 +131,75 @@ func (c *EsploraClient) doOnce(ctx context.Context, method, route, path string, 
 
 	resp, err := c.httpClient.Do(req)
 	if err != nil {
-		return nil, fmt.Errorf("%s %s: %w", method, route, stripRequestURL(err))
+		return fmt.Errorf("%s %s: %w", method, route, stripRequestURL(err))
 	}
 	defer resp.Body.Close()
 
-	raw, err := io.ReadAll(io.LimitReader(resp.Body, c.maxResponse+1))
-	if err != nil {
-		return nil, fmt.Errorf("%s %s: read response: %w", method, route, stripRequestURL(err))
-	}
-
-	if int64(len(raw)) > c.maxResponse {
-		return nil, fmt.Errorf("%s %s: response larger than %d bytes", method, route, c.maxResponse)
-	}
-
 	if resp.StatusCode < http.StatusOK || resp.StatusCode >= http.StatusMultipleChoices {
-		return nil, fmt.Errorf("%s %s: %w", method, route, newHTTPStatusError(resp.StatusCode, raw))
+		excerpt, _ := io.ReadAll(io.LimitReader(resp.Body, maxErrorBody))
+
+		return fmt.Errorf("%s %s: %w", method, route, newHTTPStatusError(resp.StatusCode, excerpt))
 	}
 
-	return raw, nil
-}
+	// One byte over the cap tells that the response was cut.
+	limited := &io.LimitedReader{R: resp.Body, N: c.maxResponse + 1}
+	consumeErr := consume(limited)
 
-// get fetches path and maps a 404 to ErrNotFound.
-func (c *EsploraClient) get(ctx context.Context, route, path string) ([]byte, error) {
-	raw, err := c.do(ctx, http.MethodGet, route, path, nil)
-	if err != nil {
-		var statusErr *HTTPStatusError
-		if errors.As(err, &statusErr) && statusErr.StatusCode == http.StatusNotFound {
-			return nil, fmt.Errorf("%w: %w", ErrNotFound, err)
-		}
-
-		return nil, err
+	if limited.N <= 0 {
+		return fmt.Errorf("%s %s: response larger than %d bytes", method, route, c.maxResponse)
 	}
 
-	return raw, nil
-}
-
-func (c *EsploraClient) getJSON(ctx context.Context, route, path string, out any) error {
-	raw, err := c.get(ctx, route, path)
-	if err != nil {
-		return err
-	}
-
-	if err := json.Unmarshal(raw, out); err != nil {
-		return fmt.Errorf("GET %s: decode response: %w", route, err)
+	if consumeErr != nil {
+		return fmt.Errorf("%s %s: %w", method, route, stripRequestURL(consumeErr))
 	}
 
 	return nil
+}
+
+// notFoundOnStatus maps a 404 to ErrNotFound.
+func notFoundOnStatus(err error) error {
+	var statusErr *HTTPStatusError
+	if errors.As(err, &statusErr) && statusErr.StatusCode == http.StatusNotFound {
+		return fmt.Errorf("%w: %w", ErrNotFound, err)
+	}
+
+	return err
+}
+
+// get fetches path and returns its body; a 404 is ErrNotFound.
+func (c *EsploraClient) get(ctx context.Context, route, path string) ([]byte, error) {
+	var raw []byte
+
+	err := c.do(ctx, http.MethodGet, route, path, nil, func(r io.Reader) error {
+		var readErr error
+
+		raw, readErr = io.ReadAll(r)
+
+		return readErr
+	})
+	if err != nil {
+		return nil, notFoundOnStatus(err)
+	}
+
+	return raw, nil
+}
+
+// getJSON fetches path and decodes the JSON body into out (a pointer) while it streams in. Every
+// attempt decodes into a value of its own, copied to out only when it succeeded; a 404 is
+// ErrNotFound.
+func (c *EsploraClient) getJSON(ctx context.Context, route, path string, out any) error {
+	err := c.do(ctx, http.MethodGet, route, path, nil, func(r io.Reader) error {
+		fresh := reflect.New(reflect.TypeOf(out).Elem())
+		if err := json.NewDecoder(r).Decode(fresh.Interface()); err != nil {
+			return fmt.Errorf("decode response: %w", err)
+		}
+
+		reflect.ValueOf(out).Elem().Set(fresh.Elem())
+
+		return nil
+	})
+
+	return notFoundOnStatus(err)
 }
 
 type esploraStatus struct {
@@ -323,7 +354,15 @@ func (c *EsploraClient) Broadcast(ctx context.Context, tx *wire.MsgTx) (chainhas
 		return chainhash.Hash{}, err
 	}
 
-	raw, err := c.do(ctx, http.MethodPost, "/tx", "/tx", []byte(rawTx))
+	var raw []byte
+
+	err = c.do(ctx, http.MethodPost, "/tx", "/tx", []byte(rawTx), func(r io.Reader) error {
+		var readErr error
+
+		raw, readErr = io.ReadAll(r)
+
+		return readErr
+	})
 	if err != nil {
 		return broadcastResult(tx, err)
 	}
@@ -353,7 +392,11 @@ func (c *EsploraClient) GetTx(ctx context.Context, txid chainhash.Hash) (*wire.M
 		return nil, err
 	}
 
-	return tx, checkTxID(tx, txid)
+	if err := checkTxID(tx, txid); err != nil {
+		return nil, err
+	}
+
+	return tx, nil
 }
 
 // GetTxStatus returns the state of the transaction from /tx/:txid/status. A transaction the

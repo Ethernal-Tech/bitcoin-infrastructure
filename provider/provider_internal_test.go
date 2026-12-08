@@ -124,6 +124,25 @@ func TestMerkleRoot(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, pair(pair(a, b), pair(c, c)), three)
 
+	// Mainnet: the genesis block has one transaction, so its root is its txid; block 170 holds the
+	// first bitcoin payment, two transactions. The roots are the published ones.
+	genesis, err := chainhash.NewHashFromStr("4a5e1e4baab89f3a32518a88c31bc87f618f76673e2cc77ab2127b7afdeda33b")
+	require.NoError(t, err)
+
+	got, err := merkleRoot([]chainhash.Hash{*genesis})
+	require.NoError(t, err)
+	require.Equal(t, *genesis, got)
+
+	txA, err := chainhash.NewHashFromStr("b1fea52486ce0c62bb442b530a3f0132b826c74e473d1f2c220bfa78111c5082")
+	require.NoError(t, err)
+
+	txB, err := chainhash.NewHashFromStr("f4184fc596403b9d638783cf57adfe4c75c605f6356fbc91338530e9831e9e16")
+	require.NoError(t, err)
+
+	got, err = merkleRoot([]chainhash.Hash{*txA, *txB})
+	require.NoError(t, err)
+	require.Equal(t, "7dac2c5666815c17a3b36427de37bb9d2e2c5ccec3f8633eb91a4205cb4c10ff", got.String())
+
 	// [a b c c] has the root of [a b c]; it is refused (CVE-2012-2459).
 	_, err = merkleRoot([]chainhash.Hash{a, b, c, c})
 	require.ErrorIs(t, err, ErrInvalidResponse)

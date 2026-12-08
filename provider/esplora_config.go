@@ -29,7 +29,9 @@ const (
 // secret: transport errors keep it.
 type EsploraConfig struct {
 	// BaseURL is the API root, for example "https://mempool.space/api" or
-	// "https://blockstream.info/api" (testnet: ".../testnet4/api").
+	// "https://blockstream.info/api" (testnet: ".../testnet4/api"). Redirects are not followed
+	// (a redirect would send the request, and a key in it, to another host): use the final URL,
+	// not one that redirects.
 	BaseURL string `json:"baseUrl"`
 	// RPS caps the requests per second across all calls. DefaultEsploraRPS when zero.
 	RPS int `json:"rps"`
@@ -61,7 +63,8 @@ func (c EsploraConfig) GoString() string {
 	return c.String()
 }
 
-// MarshalJSON writes the config with the URL cut to scheme and host.
+// MarshalJSON writes the config with the URL cut to scheme and host. It is output for people
+// only: do not persist it, a config read back from it is refused by NewEsploraClient.
 func (c EsploraConfig) MarshalJSON() ([]byte, error) {
 	type plain EsploraConfig // drops the methods: no recursion
 
@@ -78,6 +81,10 @@ func (c EsploraConfig) LogValue() slog.Value {
 
 // validate checks the config and returns the base URL without a trailing slash.
 func (c EsploraConfig) validate() (string, error) {
+	if err := rejectRedacted(c.BaseURL); err != nil {
+		return "", err
+	}
+
 	u, err := parseHTTPURL(c.BaseURL)
 	if err != nil {
 		return "", fmt.Errorf("%w: baseUrl: %w", ErrInvalidConfig, err)

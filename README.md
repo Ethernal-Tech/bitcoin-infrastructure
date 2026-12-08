@@ -25,6 +25,18 @@ Module: `github.com/Ethernal-Tech/bitcoin-infrastructure`, Go 1.27.3.
 `indexer`, `sendtx`, `txbuilder`, `runes` and `cmd` hold only their package
 documentation so far; their code is added by later tasks.
 
+### Provider configuration notes
+
+- `BitcoindConfig` and `EsploraConfig` treat the URL as a secret (hosted providers put the API key
+  in it). They print and marshal only scheme and host; that output is for people, not for storing:
+  a config read back from it is refused.
+- Credentials, or a URL with a path, query or userinfo (where a key may sit), over plain `http` to a
+  host that is not loopback are refused, because anyone on the path could read them. For an
+  endpoint on a private network without TLS (an own node behind a VPN, say) set
+  `allowInsecureHttp` to opt in. Prefer `https`, with `tls.caFile` for a private CA.
+- Redirects are not followed; configure the final URL.
+- `GetTx` and `GetTxStatus` of `BitcoindClient` need the node to run with `-txindex=1`.
+
 ## Make targets
 
 | Target | What it does |

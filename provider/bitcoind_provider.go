@@ -5,6 +5,8 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net/http/httptrace"
+	"sync/atomic"
 
 	"github.com/btcsuite/btcd/chainhash/v2"
 	"github.com/btcsuite/btcd/wire/v2"
@@ -27,9 +29,13 @@ import (
 //     ErrScanInProgress).
 //
 // An attempt is bounded by BitcoindConfig.ScanTimeout (default 5 minutes), not by the shorter
-// timeout of other calls. When it runs out of time, or ctx ends, the scan is aborted on the node
-// (scantxoutset "abort", best effort) and the call fails without another attempt, so a slow scan
-// is not started over and over.
+// timeout of other calls. When an attempt whose start request was written to the node runs out
+// of time, or ctx ends, the scan is aborted on the node (scantxoutset "abort", best effort, in
+// the background so the call returns at once) and the call fails without another attempt, so a
+// slow scan is not started over and over. An attempt that never reached the node (held back by
+// the rate limiter, the dial or the TLS handshake) aborts nothing, and is retried like any
+// other call. Where several processes share one node, a scan that is running there may be
+// another process's: it is aborted only if this client's own start request was sent.
 //
 // It reports confirmed outputs only (Utxo.Confirmed is always true): the UTXO set does not hold
 // the mempool, so outputs of unconfirmed transactions are missing and outputs that an
@@ -48,11 +54,23 @@ func (c *BitcoindClient) GetUtxos(ctx context.Context, addr string) ([]Utxo, err
 	_, err := withRetry(ctx, scanCfg, c.logger, func(attemptCtx context.Context) (struct{}, error) {
 		raw = scanResult{}
 
-		err := c.callOnce(attemptCtx, "scantxoutset", &raw, []any{"start", []string{"addr(" + addr + ")"}})
-		if err != nil && attemptCtx.Err() != nil {
-			// The attempt ran out of time or the caller gave up while the node was still
-			// scanning: stop the scan and do not start another one.
-			c.abortScan()
+		// Note whether the start request reached the node: only then can a scan of ours be
+		// running there.
+		var sent atomic.Bool
+
+		traced := httptrace.WithClientTrace(attemptCtx, &httptrace.ClientTrace{
+			WroteRequest: func(info httptrace.WroteRequestInfo) {
+				if info.Err == nil {
+					sent.Store(true)
+				}
+			},
+		})
+
+		err := c.callOnce(traced, "scantxoutset", &raw, []any{"start", []string{"addr(" + addr + ")"}})
+		if err != nil && attemptCtx.Err() != nil && sent.Load() {
+			// The attempt ran out of time or the caller gave up while the node was scanning:
+			// stop the scan and do not start another one.
+			go c.abortScan() //nolint:gosec // the abort has to outlive the cancelled request context
 
 			return struct{}{}, &permanentError{err}
 		}
@@ -102,8 +120,9 @@ type scanResult struct {
 	} `json:"unspents"`
 }
 
-// abortScan asks the node to stop a running scantxoutset. It is best effort, with its own short
-// deadline because the context of the call it follows is already done.
+// abortScan asks the node to stop a running scantxoutset. It is best effort and runs in its own
+// goroutine with its own short deadline, because the context of the call it follows is already
+// done and the caller must not wait for it; the deadline ends the goroutine.
 func (c *BitcoindClient) abortScan() {
 	ctx, cancel := context.WithTimeout(context.Background(), abortScanTimeout)
 	defer cancel()
@@ -160,7 +179,11 @@ func (c *BitcoindClient) GetTx(ctx context.Context, txid chainhash.Hash) (*wire.
 		return nil, err
 	}
 
-	return tx, checkTxID(tx, txid)
+	if err := checkTxID(tx, txid); err != nil {
+		return nil, err
+	}
+
+	return tx, nil
 }
 
 // checkTxID fails with ErrInvalidResponse when tx is not the transaction with the given txid.

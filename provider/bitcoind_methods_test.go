@@ -73,7 +73,7 @@ func newTestBlock(t *testing.T, prevout any) testBlock {
 			"vin": []any{map[string]any{"coinbase": "0102", "sequence": 0}},
 		},
 		map[string]any{
-			"txid": spend.TxHash().String(), "hex": serialize(t, spend), "fee": json.RawMessage("0.00001234"),
+			"txid": spend.TxHash().String(), "hex": serialize(t, spend), "fee": json.RawMessage("0.00002345"),
 			"vin": []any{map[string]any{"txid": "aa", "vout": 9, "prevout": prevout}},
 		},
 	}
@@ -85,6 +85,13 @@ func goodPrevout(script []byte) map[string]any {
 	return map[string]any{
 		"height": 800_000, "value": json.RawMessage("0.00012345"),
 		"scriptPubKey": map[string]any{"hex": hex.EncodeToString(script)},
+	}
+}
+
+func goodPrevoutValue(btc string) map[string]any {
+	return map[string]any{
+		"height": 800_000, "value": json.RawMessage(btc),
+		"scriptPubKey": map[string]any{"hex": "5120010203"},
 	}
 }
 
@@ -124,7 +131,7 @@ func TestBitcoindGetBlockWithPrevouts(t *testing.T) {
 		require.False(t, tx.Coinbase)
 		require.Equal(t, blk.spend.TxHash(), tx.Txid)
 		require.Equal(t, blk.spend.TxHash(), tx.Tx.TxHash())
-		require.EqualValues(t, 1_234, tx.Fee)
+		require.EqualValues(t, 2_345, tx.Fee)
 		require.Len(t, tx.Prevouts, 1)
 		require.EqualValues(t, 12_345, tx.Prevouts[0].Value)
 		require.Equal(t, prevoutScript, tx.Prevouts[0].PkScript)
@@ -225,6 +232,20 @@ func TestBitcoindGetBlockRejectsTamperedAnswers(t *testing.T) {
 				header["tx"] = blk.json["tx"]
 
 				return header, hash
+			}, provider.ErrInvalidResponse,
+		},
+		"fee that is not prevouts minus outputs": {
+			func(_ *testing.T, blk testBlock) (map[string]any, chainhash.Hash) {
+				blk.json["tx"].([]any)[1].(map[string]any)["fee"] = json.RawMessage("0.00009999")
+
+				return blk.json, blk.hash
+			}, provider.ErrInvalidResponse,
+		},
+		"outputs above the prevouts": {
+			func(_ *testing.T, blk testBlock) (map[string]any, chainhash.Hash) {
+				blk.json["tx"].([]any)[1].(map[string]any)["vin"].([]any)[0].(map[string]any)["prevout"] = goodPrevoutValue("0.00000001")
+
+				return blk.json, blk.hash
 			}, provider.ErrInvalidResponse,
 		},
 		"txid that does not match the hex": {
@@ -679,8 +700,9 @@ func TestBitcoindGetTxAndStatus(t *testing.T) {
 
 		client := newTestBitcoind(t, newNode(t, "wrongtx").URL)
 
-		_, err := client.GetTx(context.Background(), txid)
+		got, err := client.GetTx(context.Background(), txid)
 		require.ErrorIs(t, err, provider.ErrInvalidResponse)
+		require.Nil(t, got)
 
 		_, err = client.GetTxStatus(context.Background(), txid)
 		require.ErrorIs(t, err, provider.ErrInvalidResponse)
@@ -698,4 +720,58 @@ func TestBitcoindGetTxAndStatus(t *testing.T) {
 
 func ptr[T any](v T) *T {
 	return &v
+}
+
+// Real mainnet headers: the header of a block hashes to its id, so a header answer is accepted
+// exactly when its fields are the real ones. The values are the published ones and each hash
+// below is recomputed from the fields by the code under test, which is the check.
+func TestBitcoindGetBlockHeaderMainnetVectors(t *testing.T) {
+	t.Parallel()
+
+	for name, v := range map[string]struct {
+		hash, prev, merkle, bits string
+		version                  int32
+		time                     int64
+		nonce                    uint32
+	}{
+		"genesis": {
+			"000000000019d6689c085ae165831e934ff763ae46a2a6c172b3f1b60a8ce26f", "",
+			"4a5e1e4baab89f3a32518a88c31bc87f618f76673e2cc77ab2127b7afdeda33b", "1d00ffff", 1, 1231006505, 2083236893,
+		},
+		"block 170": {
+			"00000000d1145790a8694403d4063f323d499e655c83426834d4ce2f8dd4a2ee",
+			"000000002a22cfee1f2c846adbd12b3e183d4f97683f85dad08a79780a84bd55",
+			"7dac2c5666815c17a3b36427de37bb9d2e2c5ccec3f8633eb91a4205cb4c10ff", "1d00ffff", 1, 1231731025, 1889418792,
+		},
+		"block 100000": {
+			"000000000003ba27aa200b1cecaad478d2b00432346c3f1f3986da1afd33e506",
+			"000000000002d01c1fccc21636b607dfd930d31d01c3a62104612a1719011250",
+			"f3e94742aca4b5ef85488dc37c06c3282295ffec960994b2c0d5ac2a25a95766", "1b04864c", 1, 1293623863, 274148111,
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+
+			header := map[string]any{
+				"hash": v.hash, "height": 1, "confirmations": 1, "time": v.time, "mediantime": v.time,
+				"version": v.version, "merkleroot": v.merkle, "nonce": v.nonce, "bits": v.bits, "nTx": 1,
+			}
+			if v.prev != "" {
+				header["previousblockhash"] = v.prev
+			}
+
+			node := newMockNode(t, func(rpcCall, int) rpcReply { return result(header) })
+			client := newTestBitcoind(t, node.URL)
+
+			got, err := client.GetBlockHeader(context.Background(), hashOf(t, v.hash))
+			require.NoError(t, err)
+			require.Equal(t, hashOf(t, v.hash), got.Hash)
+
+			// one field off and the header is another block's
+			header["nonce"] = v.nonce + 1
+
+			_, err = client.GetBlockHeader(context.Background(), hashOf(t, v.hash))
+			require.ErrorIs(t, err, provider.ErrInvalidResponse)
+		})
+	}
 }

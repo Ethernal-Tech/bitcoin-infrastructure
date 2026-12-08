@@ -571,3 +571,46 @@ func TestEsploraDefaultClientIsRateLimited(t *testing.T) {
 	require.GreaterOrEqual(t, time.Since(start), 250*time.Millisecond)
 	require.Len(t, esplora.requests(), 4)
 }
+
+func TestEsploraWaitsForTheRateLimiterAcrossAttempts(t *testing.T) {
+	t.Parallel()
+
+	esplora := newMockEsplora(t, func(esploraReq, int) (int, string) { return http.StatusOK, "[]" })
+
+	// 1 request/s: the second request must wait about 1s for the limiter, longer than the 600ms
+	// an attempt has, so its first attempt fails inside the client. The retry comes 700ms later,
+	// when 300ms are left to wait, which fits.
+	client, err := provider.NewEsploraClient(provider.EsploraConfig{
+		BaseURL: esplora.URL, RPS: 1,
+		Retry: provider.RetryConfig{Timeout: 600 * time.Millisecond, RetryCount: 3, RetryWait: 700 * time.Millisecond},
+	})
+	require.NoError(t, err)
+
+	_, err = client.GetUtxos(context.Background(), "bc1q")
+	require.NoError(t, err)
+
+	_, err = client.GetUtxos(context.Background(), "bc1q")
+	require.NoError(t, err)
+	require.Len(t, esplora.requests(), 2)
+}
+
+// The limiter's "cannot fit into the deadline" is its own, retryable condition and nothing was
+// sent: with a single attempt it comes back as common.ErrRateLimitWait.
+func TestEsploraRateLimiterWaitIsTyped(t *testing.T) {
+	t.Parallel()
+
+	esplora := newMockEsplora(t, func(esploraReq, int) (int, string) { return http.StatusOK, "[]" })
+
+	client, err := provider.NewEsploraClient(provider.EsploraConfig{
+		BaseURL: esplora.URL, RPS: 1,
+		Retry: provider.RetryConfig{Timeout: 100 * time.Millisecond, RetryCount: 1, RetryWait: time.Millisecond},
+	})
+	require.NoError(t, err)
+
+	_, err = client.GetUtxos(context.Background(), "bc1q")
+	require.NoError(t, err)
+
+	_, err = client.GetUtxos(context.Background(), "bc1q")
+	require.ErrorIs(t, err, common.ErrRateLimitWait)
+	require.Len(t, esplora.requests(), 1, "the second request was never sent")
+}

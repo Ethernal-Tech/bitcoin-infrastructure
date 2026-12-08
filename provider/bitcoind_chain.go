@@ -35,7 +35,11 @@ type BlockHeader struct {
 	TxCount    int64
 }
 
-// BlockTx is a transaction of a block with the outputs its inputs spend.
+// BlockTx is a transaction of a block with the outputs its inputs spend. GetBlock has checked
+// that the transaction hashes to Txid and is part of the block (Merkle root), and that Fee is
+// what Prevouts minus the outputs of Tx come to. It cannot check that Prevouts are the outputs
+// the inputs really spend (that takes the UTXO set or the funding transactions) or the witness
+// data (not committed to by the Merkle root, only by the coinbase's witness commitment).
 type BlockTx struct {
 	Tx *wire.MsgTx
 	// Txid is Tx.TxHash().
@@ -230,13 +234,17 @@ func (c *BitcoindClient) GetBlockHeader(ctx context.Context, hash chainhash.Hash
 // GetBlock returns the block with the given hash with the prevouts of every input
 // (getblock <hash> 3). An unknown hash is ErrNotFound.
 //
-// The answer is checked before it is returned, as the endpoint may be a third-party provider:
-// it must be the requested block (the header fields hash to the requested hash), have as many
-// transactions as nTx says, and have transactions whose Merkle root is the one in the header;
-// otherwise the error wraps ErrInvalidResponse. A block that is not on the best chain any more
-// is ErrNotOnBestChain. bitcoind leaves the prevouts out when it has no undo data for the block
-// (a pruned block); GetBlock then fails with ErrPrevoutsUnavailable instead of returning a block
-// the indexer cannot use.
+// The answer is checked before it is returned, as the endpoint may be a third-party provider.
+// Verified, with ErrInvalidResponse otherwise: the answer is for the requested block (the hash
+// in it is the requested one and the 80-byte header rebuilt from version, previous hash, Merkle
+// root, time, bits and nonce hashes to it), nTx equals the number of transactions, every
+// transaction hashes to its reported txid, those txids give the header's Merkle root, and each
+// fee equals prevouts minus outputs. Not verified: the proof of work of the header, the height,
+// confirmations and nextblockhash, the values and scripts of the prevouts (they are the node's
+// word; GetBlock only keeps them consistent with the fee), and the witness data. A block that is
+// not on the best chain any more is ErrNotOnBestChain. bitcoind leaves the prevouts out when it
+// has no undo data for the block (a pruned block); GetBlock then fails with
+// ErrPrevoutsUnavailable instead of returning a block the indexer cannot use.
 func (c *BitcoindClient) GetBlock(ctx context.Context, hash chainhash.Hash) (*Block, error) {
 	var raw rawBlock
 	if err := c.call(ctx, "getblock", &raw, hash.String(), blockVerbosityWithPrevouts); err != nil {
@@ -288,6 +296,10 @@ func (c *BitcoindClient) GetBlock(ctx context.Context, hash chainhash.Hash) (*Bl
 
 				btx.Prevouts[j] = out
 			}
+
+			if err := checkFee(&btx, rtx.Fee != ""); err != nil {
+				return nil, fmt.Errorf("getblock %s: tx %d: %w", hash, i, err)
+			}
 		}
 
 		block.Txs = append(block.Txs, btx)
@@ -304,6 +316,47 @@ func (c *BitcoindClient) GetBlock(ctx context.Context, hash chainhash.Hash) (*Bl
 	}
 
 	return block, nil
+}
+
+// checkFee verifies the fee of a non-coinbase transaction against its prevouts: it must be what
+// the prevouts hold minus what the outputs take, and is derived from them when the node sent
+// none.
+func checkFee(btx *BlockTx, feeReported bool) error {
+	var in, out int64
+
+	for _, prevout := range btx.Prevouts {
+		in += prevout.Value // each is at most the supply (btcToSats), so a sum cannot wrap before the check below
+
+		if in > maxSatoshi {
+			return fmt.Errorf("%w: prevouts hold more than the supply", ErrInvalidResponse)
+		}
+	}
+
+	for _, txOut := range btx.Tx.TxOut {
+		if txOut.Value < 0 || txOut.Value > maxSatoshi {
+			return fmt.Errorf("%w: output value %d", ErrInvalidResponse, txOut.Value)
+		}
+
+		if out += txOut.Value; out > maxSatoshi {
+			return fmt.Errorf("%w: outputs hold more than the supply", ErrInvalidResponse)
+		}
+	}
+
+	if in < out {
+		return fmt.Errorf("%w: outputs (%d) exceed the prevouts (%d)", ErrInvalidResponse, out, in)
+	}
+
+	if !feeReported {
+		btx.Fee = in - out
+
+		return nil
+	}
+
+	if btx.Fee != in-out {
+		return fmt.Errorf("%w: fee %d, but prevouts minus outputs is %d", ErrInvalidResponse, btx.Fee, in-out)
+	}
+
+	return nil
 }
 
 // parseBlockTx decodes the raw hex of a transaction and checks it against the reported txid.

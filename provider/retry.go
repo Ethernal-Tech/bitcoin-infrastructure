@@ -5,7 +5,6 @@ import (
 	"errors"
 	"fmt"
 	"net"
-	"strings"
 	"time"
 
 	"github.com/hashicorp/go-hclog"
@@ -100,7 +99,7 @@ func isRetryable(err error) bool {
 	switch {
 	case err == nil, errors.Is(err, context.Canceled), errors.As(err, &permanent):
 		return false
-	case strings.Contains(err.Error(), "would exceed context deadline"):
+	case errors.Is(err, common.ErrRateLimitWait):
 		// the client-side rate limiter could not fit the request into this attempt's time
 		return true
 	case errors.Is(err, common.ErrRetryTryAgain), errors.Is(err, context.DeadlineExceeded),

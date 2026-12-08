@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"reflect"
 	"sync/atomic"
 	"time"
 
@@ -185,7 +186,17 @@ func (c *BitcoindClient) callOnce(ctx context.Context, method string, out any, p
 	// tells that the response was cut.
 	limited := &io.LimitedReader{R: resp.Body, N: c.maxResponse + 1}
 	head := &headBuffer{}
-	decoded := rpcResponse{Result: out}
+	// Every attempt decodes into a value of its own and the result is copied to out only when
+	// the attempt succeeded, so a failed attempt (a 503 that still carried a JSON result)
+	// cannot leave fields behind for the next one.
+	decoded := rpcResponse{}
+
+	var fresh reflect.Value
+
+	if out != nil {
+		fresh = reflect.New(reflect.TypeOf(out).Elem())
+		decoded.Result = fresh.Interface()
+	}
 
 	// bitcoind answers RPC errors with HTTP 404 or 500 and a JSON body, so the body decides
 	// before the status does.
@@ -205,6 +216,10 @@ func (c *BitcoindClient) callOnce(ctx context.Context, method string, out any, p
 		return decoded.Error
 	case resp.StatusCode != http.StatusOK:
 		return fmt.Errorf("%s: %w", method, newHTTPStatusError(resp.StatusCode, head.buf))
+	}
+
+	if out != nil {
+		reflect.ValueOf(out).Elem().Set(fresh.Elem())
 	}
 
 	return nil

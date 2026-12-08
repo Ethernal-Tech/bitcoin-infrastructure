@@ -39,12 +39,17 @@ func btcToSats(amount json.Number) (int64, error) {
 // btcPerKvBToFeeRate converts a fee rate in BTC/kvB to a FeeRate in sat/vB and refuses one
 // above maxRate.
 func btcPerKvBToFeeRate(amount json.Number, maxRate FeeRate) (FeeRate, error) {
-	satPerKvB, err := btcToSats(amount)
+	satPerKvB, err := btcToSats(amount) // already an ErrInvalidResponse
 	if err != nil {
-		return 0, fmt.Errorf("%w: fee rate: %w", ErrInvalidResponse, err)
+		return 0, fmt.Errorf("fee rate: %w", err)
 	}
 
-	return checkFeeRate(feeRateFromSatPerKvB(satPerKvB), maxRate)
+	rate, err := checkFeeRate(feeRateFromSatPerKvB(satPerKvB), maxRate)
+	if err != nil {
+		return 0, fmt.Errorf("fee rate: %w", err)
+	}
+
+	return rate, nil
 }
 
 // checkFeeRate returns rate when it is finite, not negative and not above maxRate (0 means
@@ -55,7 +60,7 @@ func checkFeeRate(rate, maxRate FeeRate) (FeeRate, error) {
 	}
 
 	if math.IsNaN(float64(rate)) || math.IsInf(float64(rate), 0) || rate < 0 || rate > maxRate {
-		return 0, fmt.Errorf("%w: fee rate %v sat/vB is outside 0 to %v", ErrInvalidResponse, float64(rate), float64(maxRate))
+		return 0, fmt.Errorf("%w: %v sat/vB is outside 0 to %v", ErrInvalidResponse, float64(rate), float64(maxRate))
 	}
 
 	return rate, nil

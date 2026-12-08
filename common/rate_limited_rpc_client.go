@@ -4,6 +4,8 @@ import (
 	"context"
 	"crypto/tls"
 	"encoding/json"
+	"errors"
+	"fmt"
 	"io"
 	"net"
 	"net/http"
@@ -22,6 +24,10 @@ import (
 // RateLimitLoggingTransport is an http.RoundTripper that logs the rate-limit response headers
 // whenever the server responds with 429 Too Many Requests. RPC and REST clients usually reduce a
 // 429 to an error that has lost the headers, so they are captured here, at the transport level.
+//
+// The report names the request without its URL path or query, which can carry an API key: the
+// JSON-RPC method(s), else the route label set with WithRouteLabel, else only the HTTP method (a
+// GET without a label logs just "GET").
 type RateLimitLoggingTransport struct {
 	// Base is the underlying transport. http.DefaultTransport is used when nil.
 	Base http.RoundTripper
@@ -82,18 +88,6 @@ func requestLogName(req *http.Request) string {
 	}
 
 	return req.Method
-}
-
-// RequestMethodName names the call a request makes, for logs and per-method limits: the
-// JSON-RPC method(s) for a JSON-RPC POST, otherwise "<HTTP method> <URL path>" (REST).
-func RequestMethodName(req *http.Request) string {
-	if req.Method == http.MethodPost {
-		if method := jsonRPCMethodFromRequest(req); method != "" {
-			return method
-		}
-	}
-
-	return req.Method + " " + req.URL.Path
 }
 
 // jsonRPCMethodFromRequest extracts the JSON-RPC method name(s) from the request body without
@@ -159,9 +153,20 @@ func NewRateLimitedTransport(base http.RoundTripper, rps int) *RateLimitedTransp
 	}
 }
 
+// ErrRateLimitWait is wrapped by the error of a request that the rate limiter could not let
+// through before the request's context deadline: the wait would have been longer than the time
+// left. It is a client-side condition and nothing was sent; a retry with a fresh deadline can
+// succeed. A context that ends while waiting returns the context's error instead.
+var ErrRateLimitWait = errors.New("rate limiter wait exceeds the context deadline")
+
 func (t *RateLimitedTransport) RoundTrip(req *http.Request) (*http.Response, error) {
 	if err := t.limiter.Wait(req.Context()); err != nil {
-		return nil, err
+		if req.Context().Err() != nil {
+			return nil, err
+		}
+
+		// rate.Limiter.Wait gives a plain error when the wait cannot fit into the deadline.
+		return nil, fmt.Errorf("%w: %w", ErrRateLimitWait, err)
 	}
 
 	return t.base.RoundTrip(req)

@@ -102,8 +102,9 @@ func (c BitcoindConfig) String() string {
 }
 
 // MarshalJSON writes the config with the URL cut to scheme and host and the user and password
-// replaced by a marker, so a marshalled config (a log line, a debug dump) holds no secret.
-// Unmarshalling reads the fields as they are.
+// replaced by a marker, so a marshalled config (a log line, a debug dump) holds no secret. It is
+// output for people only: do not persist it, a config read back from it is refused by
+// NewBitcoindClient. Unmarshalling reads the fields as they are.
 func (c BitcoindConfig) MarshalJSON() ([]byte, error) {
 	type plain BitcoindConfig // drops the methods: no recursion
 
@@ -127,6 +128,10 @@ func (c BitcoindConfig) GoString() string {
 
 // validate checks the config; the error never quotes the URL or the credentials.
 func (c BitcoindConfig) validate() error {
+	if err := rejectRedacted(c.URL, c.User, c.Password); err != nil {
+		return err
+	}
+
 	u, err := parseHTTPURL(c.URL)
 	if err != nil {
 		return fmt.Errorf("%w: url: %w", ErrInvalidConfig, err)
@@ -227,17 +232,38 @@ func isLoopbackHost(host string) bool {
 	return ip != nil && ip.IsLoopback()
 }
 
-// redactURL keeps scheme and host of rawURL, the only parts that are not secret.
+// redactURL keeps scheme and host of rawURL, the only parts that are not secret, and marks a
+// URL that had more (userinfo, path or query) with a "/[redacted]" path, so a redacted URL is
+// never a working one (see rejectRedacted).
 func redactURL(rawURL string) string {
 	u, err := url.Parse(rawURL)
 	if err != nil || u.Host == "" {
-		return "[invalid]"
+		return redactedMarker
 	}
 
-	return u.Scheme + "://" + u.Host
+	out := u.Scheme + "://" + u.Host
+	if u.User != nil || (u.Path != "" && u.Path != "/") || u.RawQuery != "" {
+		out += "/" + redactedMarker
+	}
+
+	return out
 }
 
 const redactedMarker = "[redacted]"
+
+// rejectRedacted fails when a value is the output of the redaction: a config that was
+// marshalled, written to a file and read back would otherwise fail later with a confusing
+// authentication error.
+func rejectRedacted(values ...string) error {
+	for _, v := range values {
+		if strings.Contains(v, redactedMarker) {
+			return fmt.Errorf("%w: value is the redacted form of a config; MarshalJSON output is not "+
+				"for storing, write the real configuration", ErrInvalidConfig)
+		}
+	}
+
+	return nil
+}
 
 func redactSecret(s string) string {
 	if s == "" {
