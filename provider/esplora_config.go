@@ -78,7 +78,8 @@ func (c EsploraConfig) LogValue() slog.Value {
 	return slog.StringValue(c.String())
 }
 
-// validate checks the config and returns the base URL without a trailing slash.
+// validate checks the config and returns the base URL as configured; the client trims a trailing
+// slash of the path itself when it joins a route (see EsploraClient.requestURL).
 func (c EsploraConfig) validate() (string, error) {
 	if err := rejectRedacted(c.BaseURL); err != nil {
 		return "", err

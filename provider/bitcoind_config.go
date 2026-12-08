@@ -259,16 +259,16 @@ func newScrubber(u *url.URL) *strings.Replacer {
 			return
 		}
 
-		plain, err := url.PathUnescape(raw)
-		if err != nil {
-			plain = raw
+		// Both decodings: a '+' stands for a space in a query and for itself in a path.
+		forms := []string{raw}
+
+		for _, unescape := range []func(string) (string, error){url.PathUnescape, url.QueryUnescape} {
+			if plain, err := unescape(raw); err == nil {
+				forms = append(forms, plain, url.PathEscape(plain), url.QueryEscape(plain))
+			}
 		}
 
-		if q, err := url.QueryUnescape(raw); err == nil && q != plain {
-			plain = q // a '+' in a query stands for a space
-		}
-
-		for _, f := range []string{raw, plain, url.PathEscape(plain), url.QueryEscape(plain)} {
+		for _, f := range forms {
 			if f != "" && !seen[f] {
 				seen[f] = true
 				fragments = append(fragments, f)

@@ -308,3 +308,86 @@ func TestBitcoindErrorExcerptIsCompleteForSlowBody(t *testing.T) {
 	require.True(t, errors.As(err, &statusErr))
 	require.Equal(t, page, statusErr.Body)
 }
+
+// A path segment with a '+' and a percent escape is scrubbed in its path-decoded form too.
+func TestBitcoindRPCMessageScrubsPlusAndEscapedSegment(t *testing.T) {
+	t.Parallel()
+
+	node := newMockNode(t, func(rpcCall, int) rpcReply {
+		return rpcErr(-26, "rejected a+b/c, also a b/c, min relay fee not met")
+	})
+
+	_, err := newTestBitcoind(t, node.URL+"/a+b%2Fc").Broadcast(context.Background(), sampleTx(t, 2, 1))
+	require.Error(t, err)
+	require.NotContains(t, err.Error(), "a+b/c")
+	require.NotContains(t, err.Error(), "a b/c")
+	require.Contains(t, err.Error(), "min relay fee not met")
+}
+
+// Classification reads the raw message, even when a URL segment occurs in the node's reason.
+func TestBitcoindClassifiesBeforeScrubbing(t *testing.T) {
+	t.Parallel()
+
+	t.Run("txindex segment", func(t *testing.T) {
+		t.Parallel()
+
+		client := newTestBitcoind(t, noIndexNode(t).URL+"/txindex/KEY")
+
+		_, err := client.GetTx(context.Background(), chainhash.Hash{7})
+		require.ErrorIs(t, err, provider.ErrTxIndexRequired)
+		require.NotContains(t, err.Error(), "KEY")
+	})
+
+	t.Run("mempool segment", func(t *testing.T) {
+		t.Parallel()
+
+		node := newMockNode(t, func(rpcCall, int) rpcReply { return rpcErr(-26, "txn-already-in-mempool") })
+
+		_, err := newTestBitcoind(t, node.URL+"/mempool/KEY").Broadcast(context.Background(), sampleTx(t, 2, 1))
+		require.ErrorIs(t, err, provider.ErrAlreadyKnown)
+		require.NotContains(t, err.Error(), "KEY")
+	})
+}
+
+// The type error of a decode names neither a value nor a field (map keys are response data).
+func TestEsploraTypeErrorDoesNotQuoteKeys(t *testing.T) {
+	t.Parallel()
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.Copy(io.Discard, r.Body)
+		_, _ = io.WriteString(w, `{"SECRETKEY": "x"}`)
+	}))
+	t.Cleanup(srv.Close)
+
+	client, err := provider.NewEsploraClient(provider.EsploraConfig{BaseURL: srv.URL, RPS: 1000, Retry: fastRetry})
+	require.NoError(t, err)
+
+	_, err = client.EstimateFeeRate(context.Background(), 6)
+	require.ErrorIs(t, err, provider.ErrInvalidResponse)
+	require.NotContains(t, err.Error(), "SECRETKEY")
+}
+
+func TestBitcoindSubmitPackageTypeErrorDoesNotQuoteKeys(t *testing.T) {
+	t.Parallel()
+
+	node := newMockNode(t, func(rpcCall, int) rpcReply {
+		return result(map[string]any{"package_msg": "success", "tx-results": map[string]any{"SECRETKEY": "x"}})
+	})
+
+	_, err := newTestBitcoind(t, node.URL).SubmitPackage(context.Background(), []*wire.MsgTx{sampleTx(t, 2, 1)})
+	require.ErrorIs(t, err, provider.ErrInvalidResponse)
+	require.NotContains(t, err.Error(), "SECRETKEY")
+}
+
+func TestBitcoindMalformedBitsIsNotQuoted(t *testing.T) {
+	t.Parallel()
+
+	hash, header := testHeader(t, 5, chainhash.Hash{1}, chainhash.Hash{2}, 1)
+	header["bits"] = "SECRETVALUE"
+
+	node := newMockNode(t, func(rpcCall, int) rpcReply { return result(header) })
+
+	_, err := newTestBitcoind(t, node.URL).GetBlockHeader(context.Background(), hash)
+	require.ErrorIs(t, err, provider.ErrInvalidResponse)
+	require.NotContains(t, err.Error(), "SECRETVALUE")
+}

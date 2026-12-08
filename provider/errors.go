@@ -188,13 +188,14 @@ func (e *HTTPStatusError) Unwrap() error {
 
 const maxErrorBody = 512
 
-// decodeError describes a failed JSON decode without the offending value: encoding/json quotes
-// the value of a field of the wrong type ("cannot unmarshal string \"...\""), and a proxy may
-// answer with a page that holds the request URL.
+// decodeError describes a failed JSON decode without the offending value or field:
+// encoding/json quotes the value of a field of the wrong type ("cannot unmarshal string
+// \"...\""), its field path includes the keys of response maps, and a proxy may answer with a
+// page that holds the request URL. Only the Go type wanted is named.
 func decodeError(err error) error {
 	var typeErr *json.UnmarshalTypeError
 	if errors.As(err, &typeErr) {
-		return fmt.Errorf("json: field %q has the wrong type, want %s", typeErr.Field, typeErr.Type)
+		return fmt.Errorf("%w: a JSON value has the wrong type, want %s", ErrInvalidResponse, typeErr.Type)
 	}
 
 	return stripRequestURL(err)
