@@ -35,17 +35,44 @@ func TestIntegrationMineAndFund(t *testing.T) {
 	node.WalletCall(t, "gettransaction", &tx, txid)
 	require.GreaterOrEqual(t, tx.Confirmations, int64(1))
 
-	var scan struct {
-		Success     bool        `json:"success"`
-		TotalAmount json.Number `json:"total_amount"`
+	var unspent []struct {
+		Amount json.Number `json:"amount"`
 	}
 
-	node.Call(t, "scantxoutset", &scan, "start", []string{"addr(" + address + ")"})
-	require.True(t, scan.Success)
+	// listunspent, not scantxoutset: only one scantxoutset may run per node at a time.
+	node.WalletCall(t, "listunspent", &unspent, 1, 9_999_999, []string{address})
+	require.Len(t, unspent, 1)
 
-	got, err := regtest.ParseBTC(scan.TotalAmount.String())
+	got, err := regtest.ParseBTC(unspent[0].Amount.String())
 	require.NoError(t, err)
 	require.Equal(t, int64(amount), got)
+}
+
+// TestIntegrationManyNodesShareFunder funds 1 BTC for many Nodes on one bitcoind while the
+// chain moves through several subsidy halvings, which per-test mining could not pay for.
+func TestIntegrationManyNodesShareFunder(t *testing.T) {
+	t.Parallel()
+
+	first := regtest.Start(t)
+
+	for range 20 {
+		node := regtest.Attach(t, first.RPCURL, first.RPCUser, first.RPCPassword)
+		node.Mine(t, 40)
+
+		address := node.NewAddress(t)
+		node.Fund(t, address, 100_000_000)
+
+		var received json.Number
+
+		node.WalletCall(t, "getreceivedbyaddress", &received, address, 1)
+
+		got, err := regtest.ParseBTC(received.String())
+		require.NoError(t, err)
+		require.Equal(t, int64(100_000_000), got)
+	}
+
+	// 20 × 41 blocks put the chain past five regtest halvings (one every 150 blocks).
+	require.Greater(t, first.BlockCount(t), int64(5*150))
 }
 
 // TestIntegrationLocalNodeLifecycle always launches its own bitcoind, so the start and stop

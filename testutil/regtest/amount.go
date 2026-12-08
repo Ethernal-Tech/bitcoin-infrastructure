@@ -6,22 +6,30 @@ import (
 	"strings"
 )
 
-const satsPerBTC = 100_000_000
+const (
+	satsPerBTC = 100_000_000
+	// maxBTC is Bitcoin's supply cap. ParseBTC rejects larger amounts, which also keeps the
+	// conversion to sats far from int64 overflow.
+	maxBTC = 21_000_000
+)
 
 // FormatBTC formats sats as a BTC amount with eight decimals, the form bitcoind RPC takes
 // ("0.00012345"). It avoids floating point, which cannot represent most amounts exactly.
 func FormatBTC(sats int64) string {
 	sign := ""
+	magnitude := uint64(sats) //nolint:gosec // two's complement reinterpretation, fixed below
+
 	if sats < 0 {
 		sign = "-"
-		sats = -sats
+		// -sats overflows for math.MinInt64; negating in uint64 does not.
+		magnitude = -magnitude
 	}
 
-	return fmt.Sprintf("%s%d.%08d", sign, sats/satsPerBTC, sats%satsPerBTC)
+	return fmt.Sprintf("%s%d.%08d", sign, magnitude/satsPerBTC, magnitude%satsPerBTC)
 }
 
 // ParseBTC converts a BTC amount as bitcoind prints it ("1.5", "0.00012345", "50") to sats.
-// More than eight decimals is an error.
+// More than eight decimals or more than 21,000,000 BTC is an error.
 func ParseBTC(amount string) (int64, error) {
 	amount = strings.TrimSpace(amount)
 
@@ -37,6 +45,10 @@ func ParseBTC(amount string) (int64, error) {
 		return 0, fmt.Errorf("invalid BTC amount %q: %w", amount, err)
 	}
 
+	if btc > maxBTC {
+		return 0, fmt.Errorf("invalid BTC amount %q: above the 21,000,000 BTC supply", amount)
+	}
+
 	var fracSats int64
 
 	if frac != "" {
@@ -47,6 +59,10 @@ func ParseBTC(amount string) (int64, error) {
 	}
 
 	sats := btc*satsPerBTC + fracSats
+	if sats > maxBTC*satsPerBTC {
+		return 0, fmt.Errorf("invalid BTC amount %q: above the 21,000,000 BTC supply", amount)
+	}
+
 	if negative {
 		sats = -sats
 	}

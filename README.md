@@ -32,24 +32,28 @@ documentation so far; their code is added by later tasks.
 | `make lint` | `golangci-lint` with `.golangci.yml` (v2.15.0 in CI); also lints files tagged `integration`. |
 | `make build` | `go build ./...` |
 | `make unit-test` | All tests without build tags, with `-race -shuffle=on` and a coverage profile. |
-| `make integration-test` | All tests including those tagged `integration`, which need Bitcoin Core (see below). |
+| `make integration-test` | The tests tagged `integration` (names contain `Integration`), which need Bitcoin Core (see below). |
 | `make install-bitcoind` | Installs the pinned Bitcoin Core release into `.bin/` (see below). |
 
 ## Integration tests (regtest)
 
-Integration tests carry the `//go:build integration` tag and use `testutil/regtest`:
+Integration tests carry the `//go:build integration` tag, have `Integration` in their names and
+use `testutil/regtest`:
 
 ```go
 node := regtest.Start(t)              // attach to the CI node, or launch a private bitcoind
-node.Mine(t, 10)                      // blocks to the test's own wallet
+node.Mine(t, 10)                      // coinbases go to the node's funder wallet
 txid := node.Fund(t, address, 50_000) // pay 50,000 sats and confirm it in one block
 ```
 
 `regtest.Start` attaches to the node in `BITCOIN_REGTEST_RPC_URL` (with `BITCOIN_REGTEST_RPC_USER`
 and `BITCOIN_REGTEST_RPC_PASSWORD`) when it is set; otherwise it launches `bitcoind -regtest` from
 `BITCOIND_BINARY` or `PATH` in a temporary directory and stops it when the test ends. Each `Node`
-creates its own wallet, so tests can share one node. It refuses a node that is not on regtest. The
-nodes run with `-acceptnonstdtxn=0`, so what they accept is what a mainnet or testnet4 node would relay.
+creates its own wallet (unloaded again when an attached test ends), so tests can share one node.
+Mined coinbases and `Send`/`Fund` payments go through one `regtest-funder` wallet per node, so the
+regtest subsidy halving every 150 blocks does not starve later tests. It refuses a node that is not
+on regtest. The nodes run with `-acceptnonstdtxn=0`, so what they accept is what a mainnet or
+testnet4 node would relay.
 
 Run them locally:
 
@@ -61,8 +65,10 @@ BITCOIND_BINARY=$PWD/.bin/bitcoin-32.1/bin/bitcoind make integration-test
 `scripts/install-bitcoind.sh` downloads Bitcoin Core 32.1 from bitcoincore.org and refuses to
 install it unless the tarball matches the SHA256 pinned in the script, `SHA256SUMS` lists that
 hash, and `SHA256SUMS.asc` carries at least three good signatures from the builder keys in
-`bitcoin-core/guix.sigs` (`VERIFY_GPG=0` skips the signature check). To move to another release,
-set `BITCOIN_VERSION` and `BITCOIN_TARBALL_SHA256`, or update both pinned values in the script.
+`bitcoin-core/guix.sigs` at a pinned commit (`VERIFY_GPG=0` skips the signature check). To move
+to another release, update the pinned version and hash in the script (or set `BITCOIN_VERSION`
+and `BITCOIN_TARBALL_SHA256`), taking the hash only from a `SHA256SUMS` that passed the signature
+check.
 
 ## CI
 

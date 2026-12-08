@@ -69,7 +69,6 @@ func TestRateLimitLoggingTransportLogs429(t *testing.T) {
 	require.NoError(t, resp.Body.Close())
 
 	assert.Equal(t, http.StatusTooManyRequests, resp.StatusCode)
-	assert.True(t, resp.Close, "the 429 connection is not reused")
 	assert.Contains(t, logs.String(), "request rate limited (429)")
 	assert.Contains(t, logs.String(), "method=estimatesmartfee")
 	assert.Contains(t, logs.String(), "retryAfter=2")

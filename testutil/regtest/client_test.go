@@ -3,6 +3,7 @@ package regtest
 import (
 	"context"
 	"encoding/json"
+	"math"
 	"net/http"
 	"net/http/httptest"
 	"testing"
@@ -130,7 +131,14 @@ func TestFormatAndParseBTC(t *testing.T) {
 		assert.Equal(t, tc.sats, parsed, tc.text)
 	}
 
-	for _, bad := range []string{"", ".5", "1.123456789", "abc", "1.2.3", "+1", "1.-5", "1.+5", "1e8", "--1", "-+1"} {
+	assert.Equal(t, "-92233720368.54775808", FormatBTC(math.MinInt64))
+	assert.Equal(t, "92233720368.54775807", FormatBTC(math.MaxInt64))
+
+	supply, err := ParseBTC("21000000")
+	require.NoError(t, err)
+	assert.Equal(t, int64(2_100_000_000_000_000), supply)
+
+	for _, bad := range []string{"21000000.00000001", "21000001", "92233720369", "-92233720369", "99999999999999999999", "", ".5", "1.123456789", "abc", "1.2.3", "+1", "1.-5", "1.+5", "1e8", "--1", "-+1"} {
 		_, err := ParseBTC(bad)
 		require.Error(t, err, bad)
 	}

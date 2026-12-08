@@ -3,7 +3,14 @@
 //
 // Start attaches to the node in BITCOIN_REGTEST_RPC_URL when it is set (CI starts one shared
 // node) and otherwise launches a private bitcoind from BITCOIND_BINARY or PATH. Every Node uses
-// its own wallet, so tests sharing a node do not spend each other's coins.
+// its own wallet, so tests sharing a node do not mix up their coins.
+//
+// Every block mined through this package pays its coinbase to one funder wallet per node
+// (FunderWalletName), and Send and Fund pay from it. Regtest halves the block subsidy every 150
+// blocks, so per-test mining would leave later tests with almost nothing; the funder keeps the
+// early 50 BTC rewards and every later one.
+//
+// Integration test names contain "Integration": `make integration-test` runs only those.
 package regtest
 
 import (
@@ -36,6 +43,10 @@ const (
 	// EnvBitcoind is the bitcoind binary StartLocal runs. PATH is searched when it is unset.
 	EnvBitcoind = "BITCOIND_BINARY"
 
+	// FunderWalletName is the wallet on each node that receives mined coinbases and pays Send
+	// and Fund. Every Node on the same node shares it.
+	FunderWalletName = "regtest-funder"
+
 	// CoinbaseMaturity is how many confirmations a coinbase output needs before it can be spent.
 	CoinbaseMaturity = 100
 
@@ -43,6 +54,10 @@ const (
 	readyTimeout  = 60 * time.Second
 	stopTimeout   = 30 * time.Second
 	callTimeout   = 60 * time.Second
+
+	// Bitcoin Core errors expected when several tests open the funder wallet at once.
+	rpcErrorWalletError         = -4  // createwallet: the wallet already exists
+	rpcErrorWalletAlreadyLoaded = -35 // loadwallet: the wallet is already loaded
 )
 
 // Node is a regtest bitcoind used by one test, with a wallet of its own.
@@ -55,9 +70,10 @@ type Node struct {
 	// DataDir is the node's data directory; empty when the node was attached, not launched.
 	DataDir string
 
-	client       *Client
-	wallet       *Client
-	minerAddress string
+	client        *Client
+	wallet        *Client
+	funder        *Client
+	funderAddress string
 
 	cmd      *exec.Cmd
 	exited   chan struct{}
@@ -87,6 +103,16 @@ func Attach(tb testing.TB, rpcURL, user, password string) *Node {
 
 	n.requireRegtest(tb)
 	n.createWallet(tb)
+
+	// The node outlives the test, so unload the test's wallet to keep the node lean.
+	tb.Cleanup(func() {
+		ctx, cancel := context.WithTimeout(context.Background(), callTimeout)
+		defer cancel()
+
+		if err := n.client.Call(ctx, "unloadwallet", nil, n.WalletName); err != nil {
+			tb.Logf("unload regtest wallet %s: %v", n.WalletName, err)
+		}
+	})
 
 	return n
 }
@@ -263,7 +289,7 @@ func (n *Node) Wallet() *Client {
 func (n *Node) Call(tb testing.TB, method string, out any, params ...any) {
 	tb.Helper()
 
-	ctx, cancel := context.WithTimeout(tb.Context(), callTimeout)
+	ctx, cancel := n.callContext(tb)
 	defer cancel()
 
 	require.NoError(tb, n.client.Call(ctx, method, out, params...))
@@ -274,10 +300,23 @@ func (n *Node) Call(tb testing.TB, method string, out any, params ...any) {
 func (n *Node) WalletCall(tb testing.TB, method string, out any, params ...any) {
 	tb.Helper()
 
-	ctx, cancel := context.WithTimeout(tb.Context(), callTimeout)
+	ctx, cancel := n.callContext(tb)
 	defer cancel()
 
 	require.NoError(tb, n.wallet.Call(ctx, method, out, params...))
+}
+
+// callContext bounds a call by callTimeout and by the test's context. tb.Context is cancelled
+// before Cleanup functions run, so calls made from a Cleanup use a context without it.
+func (n *Node) callContext(tb testing.TB) (context.Context, context.CancelFunc) {
+	tb.Helper()
+
+	ctx := tb.Context()
+	if ctx.Err() != nil {
+		ctx = context.WithoutCancel(ctx)
+	}
+
+	return context.WithTimeout(ctx, callTimeout)
 }
 
 // BlockCount returns the height of the node's best block.
@@ -302,11 +341,11 @@ func (n *Node) NewAddress(tb testing.TB) string {
 	return address
 }
 
-// Mine mines blocks to this Node's wallet and returns their hashes.
+// Mine mines blocks paying the coinbase to the funder wallet and returns their hashes.
 func (n *Node) Mine(tb testing.TB, blocks int) []string {
 	tb.Helper()
 
-	return n.MineTo(tb, n.minerAddress, blocks)
+	return n.MineTo(tb, n.funderAddress, blocks)
 }
 
 // MineTo mines blocks paying the coinbase to address and returns their hashes.
@@ -321,8 +360,8 @@ func (n *Node) MineTo(tb testing.TB, address string, blocks int) []string {
 	return hashes
 }
 
-// Send pays sats to address from this Node's wallet without confirming it, mining mature
-// coins first when the wallet cannot cover the amount. It returns the txid.
+// Send pays sats to address from the funder wallet without confirming it, mining mature coins
+// first when the funder cannot cover the amount. It returns the txid.
 func (n *Node) Send(tb testing.TB, address string, sats int64) string {
 	tb.Helper()
 
@@ -331,7 +370,10 @@ func (n *Node) Send(tb testing.TB, address string, sats int64) string {
 
 	var txid string
 
-	n.WalletCall(tb, "sendtoaddress", &txid, address, json.Number(FormatBTC(sats)))
+	ctx, cancel := n.callContext(tb)
+	defer cancel()
+
+	require.NoError(tb, n.funder.Call(ctx, "sendtoaddress", &txid, address, json.Number(FormatBTC(sats))))
 
 	return txid
 }
@@ -347,9 +389,8 @@ func (n *Node) Fund(tb testing.TB, address string, sats int64) string {
 	return txid
 }
 
-// ensureSpendable mines to the wallet until its trusted balance covers sats plus a fee margin.
-// Coinbase outputs mature after 100 blocks, so the first round mines 101. Mining is lazy
-// because the regtest subsidy halves every 150 blocks and a shared node is mined by every test.
+// ensureSpendable mines to the funder until its trusted balance covers sats plus a fee margin.
+// Coinbase outputs mature after 100 blocks, so a round mines 101.
 func (n *Node) ensureSpendable(tb testing.TB, sats int64) {
 	tb.Helper()
 
@@ -358,7 +399,11 @@ func (n *Node) ensureSpendable(tb testing.TB, sats int64) {
 	for range 5 {
 		var balance json.Number
 
-		n.WalletCall(tb, "getbalance", &balance)
+		ctx, cancel := n.callContext(tb)
+		err := n.funder.Call(ctx, "getbalance", &balance)
+
+		cancel()
+		require.NoError(tb, err)
 
 		have, err := ParseBTC(balance.String())
 		require.NoError(tb, err)
@@ -370,9 +415,8 @@ func (n *Node) ensureSpendable(tb testing.TB, sats int64) {
 		n.Mine(tb, CoinbaseMaturity+1)
 	}
 
-	require.FailNow(tb, "regtest wallet cannot cover the amount", "%d sats", sats)
+	require.FailNow(tb, "regtest funder wallet cannot cover the amount", "%d sats", sats)
 }
-
 func (n *Node) requireRegtest(tb testing.TB) {
 	tb.Helper()
 
@@ -390,7 +434,29 @@ func (n *Node) createWallet(tb testing.TB) {
 	n.WalletName = "regtest-" + randomHex(8)
 	n.Call(tb, "createwallet", nil, n.WalletName)
 	n.wallet = n.client.WithWallet(n.WalletName)
-	n.minerAddress = n.NewAddress(tb)
+
+	n.openFunder(tb)
+}
+
+// openFunder creates or loads the funder wallet. Tests in other packages may do the same at the
+// same moment, so "already exists" and "already loaded" are expected.
+func (n *Node) openFunder(tb testing.TB) {
+	tb.Helper()
+
+	ctx, cancel := n.callContext(tb)
+	defer cancel()
+
+	err := n.client.Call(ctx, "createwallet", nil, FunderWalletName)
+	if IsRPCError(err, rpcErrorWalletError) {
+		err = n.client.Call(ctx, "loadwallet", nil, FunderWalletName)
+	}
+
+	if err != nil && !IsRPCError(err, rpcErrorWalletAlreadyLoaded) {
+		require.NoError(tb, err, "open the funder wallet")
+	}
+
+	n.funder = n.client.WithWallet(FunderWalletName)
+	require.NoError(tb, n.funder.Call(ctx, "getnewaddress", &n.funderAddress, "", "bech32m"))
 }
 
 // debugLogTail returns the end of the node's debug.log, for startup failures.

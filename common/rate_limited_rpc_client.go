@@ -9,7 +9,7 @@ import (
 	"time"
 
 	"github.com/hashicorp/go-hclog"
-	"go.uber.org/ratelimit"
+	"golang.org/x/time/rate"
 )
 
 // Adapted from solana-infrastructure/common/rate_limited_rpc_client.go. The Solana version wraps
@@ -52,11 +52,6 @@ func (t *RateLimitLoggingTransport) RoundTrip(req *http.Request) (*http.Response
 		"reset", h.Get("X-Ratelimit-Reset"),
 		"retryAfter", h.Get("Retry-After"),
 	)
-
-	// Close this socket instead of returning it to the pool, so a rate-limit storm does not
-	// accumulate connections.
-	resp.Header.Set("Connection", "close")
-	resp.Close = true
 
 	return resp, nil
 }
@@ -117,10 +112,10 @@ func jsonRPCMethodFromRequest(req *http.Request) string {
 }
 
 // RateLimitedTransport is an http.RoundTripper that holds every request until a global
-// requests-per-second limiter lets it through.
+// requests-per-second limiter lets it through, or the request's context ends.
 type RateLimitedTransport struct {
 	base    http.RoundTripper
-	limiter ratelimit.Limiter
+	limiter *rate.Limiter
 }
 
 // NewRateLimitedTransport wraps base (http.DefaultTransport when nil) with a global limit of rps
@@ -132,12 +127,14 @@ func NewRateLimitedTransport(base http.RoundTripper, rps int) *RateLimitedTransp
 
 	return &RateLimitedTransport{
 		base:    base,
-		limiter: ratelimit.New(rps),
+		limiter: rate.NewLimiter(rate.Limit(rps), 1),
 	}
 }
 
 func (t *RateLimitedTransport) RoundTrip(req *http.Request) (*http.Response, error) {
-	t.limiter.Take()
+	if err := t.limiter.Wait(req.Context()); err != nil {
+		return nil, err
+	}
 
 	return t.base.RoundTrip(req)
 }

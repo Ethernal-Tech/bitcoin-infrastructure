@@ -6,7 +6,6 @@ import (
 	"fmt"
 	"net/http"
 	"strconv"
-	"sync"
 	"time"
 
 	"golang.org/x/time/rate"
@@ -16,17 +15,24 @@ import (
 // solana-go RPC method; here the method set belongs to the backend (bitcoind JSON-RPC method
 // names or Esplora REST routes), so a backend routes each call through WithRPCLimits.
 
-// DefaultRPCMethodLimitWindow is the window the per-method request caps apply to when
-// RPCMethodLimitsConfig.Window is zero.
-const DefaultRPCMethodLimitWindow = 10 * time.Second
+const (
+	// DefaultRPCMethodLimitWindow is the window the per-method request caps apply to when
+	// RPCMethodLimitsConfig.Window is zero.
+	DefaultRPCMethodLimitWindow = 10 * time.Second
+	// DefaultMaxRetryAfter caps a server's Retry-After when RPCMethodLimitsConfig.MaxRetryAfter
+	// is zero, so a misbehaving server cannot park a method for hours.
+	DefaultMaxRetryAfter = time.Minute
 
-// defaultRetryAfter is the 429 back-off used when the server sends no usable Retry-After.
-const defaultRetryAfter = 10 * time.Second
+	// defaultRetryAfter is the 429 back-off used when the server sends no usable Retry-After.
+	defaultRetryAfter = 10 * time.Second
+)
 
 // RPCMethodLimitsConfig caps how many calls of each method a third-party API receives.
 type RPCMethodLimitsConfig struct {
 	// Window is the period the caps apply to. DefaultRPCMethodLimitWindow when zero.
 	Window time.Duration
+	// MaxRetryAfter is the longest 429 cool-down honoured. DefaultMaxRetryAfter when zero.
+	MaxRetryAfter time.Duration
 	// Methods maps a method name to the most calls allowed per Window. A method that is not
 	// listed cannot be called.
 	Methods map[string]int
@@ -36,14 +42,17 @@ type RPCMethodLimitsConfig struct {
 // serializes them, so a provider with strict limits sees one request at a time. After a 429 only
 // the method that got it waits out the Retry-After; other methods keep going.
 type MutexRPCClient struct {
-	mu          sync.Mutex
-	methodComps map[string]*methodComponents
+	// callSem serializes calls across all methods (a 1-slot semaphore that respects ctx).
+	callSem       chan struct{}
+	maxRetryAfter time.Duration
+	methodComps   map[string]*methodComponents
 }
 
 type methodComponents struct {
 	limiter *rate.Limiter
-	mu      sync.Mutex
-	// cooldownUntil gates calls to this method after a 429 response. Guarded by mu.
+	// sem lets one caller of this method in at a time (a 1-slot semaphore that respects ctx).
+	sem chan struct{}
+	// cooldownUntil gates calls to this method after a 429 response. Guarded by sem.
 	cooldownUntil time.Time
 }
 
@@ -52,6 +61,11 @@ func NewMutexRPCClient(config RPCMethodLimitsConfig) (*MutexRPCClient, error) {
 	window := config.Window
 	if window <= 0 {
 		window = DefaultRPCMethodLimitWindow
+	}
+
+	maxRetryAfter := config.MaxRetryAfter
+	if maxRetryAfter <= 0 {
+		maxRetryAfter = DefaultMaxRetryAfter
 	}
 
 	if len(config.Methods) == 0 {
@@ -65,10 +79,17 @@ func NewMutexRPCClient(config RPCMethodLimitsConfig) (*MutexRPCClient, error) {
 			return nil, fmt.Errorf("rpc method limits: %s: limit must be positive, got %d", method, count)
 		}
 
-		methodComps[method] = &methodComponents{limiter: newRPCMethodLimiter(window, count)}
+		methodComps[method] = &methodComponents{
+			limiter: newRPCMethodLimiter(window, count),
+			sem:     make(chan struct{}, 1),
+		}
 	}
 
-	return &MutexRPCClient{methodComps: methodComps}, nil
+	return &MutexRPCClient{
+		callSem:       make(chan struct{}, 1),
+		maxRetryAfter: maxRetryAfter,
+		methodComps:   methodComps,
+	}, nil
 }
 
 func newRPCMethodLimiter(window time.Duration, count int) *rate.Limiter {
@@ -123,9 +144,21 @@ func ParseRetryAfter(header string) time.Duration {
 	return defaultRetryAfter
 }
 
+// acquire takes the 1-slot semaphore sem, or returns ctx's error if ctx ends first.
+func acquire(ctx context.Context, sem chan struct{}) error {
+	select {
+	case sem <- struct{}{}:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
 // WithRPCLimits runs call as method under the method's rate limit, serialized with every other
-// call through c. When call returns a *RateLimitError, the method cools down for RetryAfter and
-// call runs again; it returns when call returns anything else or ctx is done.
+// call through c. When call returns a *RateLimitError, the method cools down for RetryAfter
+// (capped at MaxRetryAfter) and call runs again; it returns when call returns anything else or
+// ctx is done, including while it waits for its turn. call must not use c itself: that would
+// wait for the slot it holds.
 func WithRPCLimits[T any](
 	ctx context.Context,
 	c *MutexRPCClient,
@@ -140,9 +173,11 @@ func WithRPCLimits[T any](
 	}
 
 	// One caller per method at a time, so same-method callers queue behind a cool-down without
-	// blocking other methods or holding c.mu.
-	methodComp.mu.Lock()
-	defer methodComp.mu.Unlock()
+	// blocking other methods or holding the client-wide slot.
+	if err := acquire(ctx, methodComp.sem); err != nil {
+		return zero, err
+	}
+	defer func() { <-methodComp.sem }()
 
 	for {
 		if wait := time.Until(methodComp.cooldownUntil); wait > 0 {
@@ -157,15 +192,22 @@ func WithRPCLimits[T any](
 			return zero, err
 		}
 
-		c.mu.Lock()
-		result, err := call()
-		c.mu.Unlock()
+		if err := acquire(ctx, c.callSem); err != nil {
+			return zero, err
+		}
+
+		// The client-wide slot is released even if call panics.
+		result, err := func() (T, error) {
+			defer func() { <-c.callSem }()
+
+			return call()
+		}()
 
 		var rateLimitErr *RateLimitError
 		if !errors.As(err, &rateLimitErr) {
 			return result, err
 		}
 
-		methodComp.cooldownUntil = time.Now().UTC().Add(rateLimitErr.RetryAfter)
+		methodComp.cooldownUntil = time.Now().UTC().Add(min(rateLimitErr.RetryAfter, c.maxRetryAfter))
 	}
 }

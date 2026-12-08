@@ -42,7 +42,8 @@ func ParseNetwork(name string) (Network, error) {
 }
 
 // Params returns the btcd chain parameters of the network: address prefixes, the bech32 HRP,
-// genesis block, default ports and consensus constants. Signet means the default public signet.
+// genesis block, default ports and consensus constants. Signet means the default public signet;
+// a custom signet (its own challenge script) needs chaincfg.CustomSignetParams instead.
 func (n Network) Params() (*chaincfg.Params, error) {
 	switch n {
 	case NetworkMainnet:

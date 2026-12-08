@@ -113,7 +113,7 @@ func TestWithRPCLimitsCooldownIsPerMethod(t *testing.T) {
 
 				close(limited)
 
-				return 0, &RateLimitError{RetryAfter: time.Second}
+				return 0, &RateLimitError{RetryAfter: 5 * time.Second}
 			}
 
 			return 0, nil
@@ -122,11 +122,11 @@ func TestWithRPCLimitsCooldownIsPerMethod(t *testing.T) {
 
 	<-limited
 
-	// getblock is cooling down for a second; getblockhash must not wait for it.
+	// getblock is cooling down for 5s; getblockhash must not wait for it.
 	start := time.Now().UTC()
 	_, err = WithRPCLimits(context.Background(), c, "getblockhash", func() (int, error) { return 1, nil })
 	require.NoError(t, err)
-	require.Less(t, time.Since(start), 500*time.Millisecond)
+	require.Less(t, time.Since(start), 2*time.Second)
 
 	wg.Wait()
 }
@@ -206,4 +206,86 @@ func TestParseRetryAfter(t *testing.T) {
 	got := ParseRetryAfter(future)
 	assert.Greater(t, got, 50*time.Second)
 	assert.LessOrEqual(t, got, time.Minute)
+}
+
+func TestWithRPCLimitsQueuedCallerHonoursContext(t *testing.T) {
+	t.Parallel()
+
+	c, err := NewMutexRPCClient(RPCMethodLimitsConfig{Methods: map[string]int{"getblock": 100}})
+	require.NoError(t, err)
+
+	inCall := make(chan struct{})
+	release := make(chan struct{})
+
+	done := make(chan struct{})
+
+	go func() {
+		defer close(done)
+
+		_, _ = WithRPCLimits(context.Background(), c, "getblock", func() (int, error) {
+			close(inCall)
+			<-release
+
+			return 0, nil
+		})
+	}()
+
+	<-inCall
+
+	// The first caller holds getblock; a queued caller must give up when its ctx ends.
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Millisecond)
+	defer cancel()
+
+	_, err = WithRPCLimits(ctx, c, "getblock", func() (int, error) { return 1, nil })
+	require.ErrorIs(t, err, context.DeadlineExceeded)
+
+	close(release)
+	<-done
+}
+
+func TestWithRPCLimitsReleasesSlotsOnPanic(t *testing.T) {
+	t.Parallel()
+
+	c, err := NewMutexRPCClient(RPCMethodLimitsConfig{Methods: map[string]int{"getblock": 100}})
+	require.NoError(t, err)
+
+	require.Panics(t, func() {
+		_, _ = WithRPCLimits(context.Background(), c, "getblock", func() (int, error) {
+			panic("decoder bug") //nolint:gocritic // the panic is what is tested
+		})
+	})
+
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	defer cancel()
+
+	got, err := WithRPCLimits(ctx, c, "getblock", func() (int, error) { return 5, nil })
+	require.NoError(t, err, "a panicking call must not leave the client locked")
+	require.Equal(t, 5, got)
+}
+
+func TestWithRPCLimitsCapsRetryAfter(t *testing.T) {
+	t.Parallel()
+
+	c, err := NewMutexRPCClient(RPCMethodLimitsConfig{
+		MaxRetryAfter: 10 * time.Millisecond,
+		Methods:       map[string]int{"getblock": 100},
+	})
+	require.NoError(t, err)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	calls := 0
+	got, err := WithRPCLimits(ctx, c, "getblock", func() (int, error) {
+		calls++
+		if calls == 1 {
+			return 0, &RateLimitError{RetryAfter: time.Hour}
+		}
+
+		return 9, nil
+	})
+
+	require.NoError(t, err, "an hour-long Retry-After is capped at MaxRetryAfter")
+	require.Equal(t, 9, got)
+	require.Equal(t, 2, calls)
 }

@@ -20,12 +20,12 @@ build: check-go
 unit-test: check-go
 	go test -timeout 20m -race -shuffle=on -coverprofile coverage.out ./...
 
-# Runs every test, including the ones tagged `integration`, against Bitcoin Core in regtest.
+# Runs the tests tagged `integration` (their names contain "Integration") against Bitcoin Core in regtest.
 # The tests attach to the node in BITCOIN_REGTEST_RPC_URL when it is set; otherwise each test
 # starts its own bitcoind from BITCOIND_BINARY or PATH (see `make install-bitcoind`).
 .PHONY: integration-test
 integration-test: check-go
-	go test -tags integration -count=1 -timeout 20m -race ./...
+	go test -tags integration -count=1 -timeout 20m -race -run Integration ./...
 
 # Downloads the pinned Bitcoin Core release into $(BITCOIN_BIN_DIR) and verifies it.
 .PHONY: install-bitcoind
