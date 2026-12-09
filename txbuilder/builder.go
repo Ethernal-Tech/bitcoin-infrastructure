@@ -19,9 +19,6 @@ const MinFeeRate provider.FeeRate = 1
 // maxSatoshi is the Bitcoin supply cap in satoshis, the largest value any amount can have.
 const maxSatoshi = 21_000_000 * 100_000_000
 
-// milliPerSat converts between satoshis and milli-satoshis, the unit fee rates are applied in.
-const milliPerSat = 1000
-
 var (
 	// ErrInsufficientFunds means the candidate inputs cannot pay the outputs and the fee.
 	ErrInsufficientFunds = errors.New("insufficient funds")
@@ -92,10 +89,7 @@ func Build(p Params) (*Result, error) {
 		return nil, err
 	}
 
-	milli, err := rateMilli(max(p.FeeRate, MinFeeRate))
-	if err != nil {
-		return nil, err
-	}
+	rate := max(p.FeeRate, MinFeeRate)
 
 	var target int64
 
@@ -136,7 +130,7 @@ func Build(p Params) (*Result, error) {
 		}
 
 		sizeChange := sz.vsize(p.ChangeScript)
-		feeWith := feeFor(sizeChange, milli)
+		feeWith := feeFor(sizeChange, rate)
 
 		if sum-target-feeWith >= changeDust {
 			// Giving up a change this large to the fee would be a loss, so a plan whose change
@@ -148,34 +142,12 @@ func Build(p Params) (*Result, error) {
 			return plan(chosen, p, sum-target-feeWith, feeWith, sizeChange), nil
 		}
 
-		if sum-target >= feeFor(sizeNoChange, milli) {
+		if sum-target >= feeFor(sizeNoChange, rate) {
 			return plan(chosen, p, 0, sum-target, sizeNoChange), nil
 		}
 	}
 
 	return nil, fmt.Errorf("%w: have %d sat, need %d sat plus fee", ErrInsufficientFunds, sum, target)
-}
-
-// rateNoise is the relative distance from a whole number of milli-satoshis below which rateMilli
-// takes a rate as that number: 2.007 sat/vB is 2007.0000000000002 milli-sat/vB in float64.
-const rateNoise = 1e-12
-
-// rateMilli converts a fee rate to milli-satoshis per vbyte, the integer unit the fee is
-// computed in, rounding up so the fee never undershoots the rate (1.2344 sat/vB is 1235). A
-// product within rateNoise of a whole number is float noise, not a fraction, and is not rounded up.
-func rateMilli(rate provider.FeeRate) (int64, error) {
-	v := float64(rate) * milliPerSat
-	if r := math.Round(v); math.Abs(v-r) <= r*rateNoise {
-		v = r
-	} else {
-		v = math.Ceil(v)
-	}
-
-	if v > math.MaxInt64/(MaxStandardVSize+1) { // also true for +Inf, never reached after validate
-		return 0, fmt.Errorf("%w: %v sat/vB", ErrFeeRateTooHigh, float64(rate))
-	}
-
-	return int64(v), nil
 }
 
 func plan(chosen []Input, p Params, change, fee int64, size int) *Result {
@@ -190,10 +162,26 @@ func plan(chosen []Input, p Params, change, fee int64, size int) *Result {
 	return &Result{Inputs: chosen, Outputs: outs, ChangeIndex: idx, Fee: fee, VSize: size}
 }
 
-// feeFor returns ceil(vsize * rate) in satoshis for a rate in milli-satoshis per vbyte. The
-// rate was bounded by rateMilli and vsize by MaxStandardVSize, so the product cannot overflow.
-func feeFor(size int, milli int64) int64 {
-	return (int64(size)*milli + milliPerSat - 1) / milliPerSat
+// feeNoise is the relative distance from a whole number of satoshis below which feeFor takes a
+// fee as that number: 110 vB at 1.1 sat/vB is 121.00000000000001 sat in float64.
+const feeNoise = 1e-12
+
+// feeFor returns ceil(vsize * rate) in satoshis. The rate is not rounded to any unit first, so
+// the fee is never below the rate and, as feeFor never decreases when the rate grows, never
+// above the fee at Params.MaxFeeRate. A product within feeNoise of a whole number is float noise,
+// not a fraction, and is not rounded up. A fee above the supply is returned as maxSatoshi+1,
+// which no inputs can pay.
+func feeFor(size int, rate provider.FeeRate) int64 {
+	v := float64(size) * float64(rate)
+	if v > maxSatoshi { // also true for +Inf
+		return maxSatoshi + 1
+	}
+
+	if r := math.Round(v); math.Abs(v-r) <= r*feeNoise {
+		return int64(r)
+	}
+
+	return int64(math.Ceil(v))
 }
 
 func validate(p Params) error {

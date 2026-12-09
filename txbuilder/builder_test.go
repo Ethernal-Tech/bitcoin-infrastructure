@@ -476,9 +476,10 @@ func TestBuildFeeRateLimits(t *testing.T) {
 	require.NoError(t, err)
 	require.EqualValues(t, 141, res.Fee)
 
-	// A maximum that would overflow the fee arithmetic is refused as well.
+	// A rate under a maximum this high gives a fee above the supply: it cannot be paid, and
+	// nothing overflows.
 	_, err = build(1e17, 1e18)
-	require.ErrorIs(t, err, txbuilder.ErrFeeRateTooHigh)
+	require.ErrorIs(t, err, txbuilder.ErrInsufficientFunds)
 
 	_, err = build(1, -1)
 	require.Error(t, err)
@@ -487,26 +488,29 @@ func TestBuildFeeRateLimits(t *testing.T) {
 	require.Error(t, err)
 }
 
-func TestBuildFeeIsIntegerMath(t *testing.T) {
+// TestBuildFeeIsCeilOfSizeTimesRate: the fee is ceil(141 vB * rate), with the rate not rounded to
+// any unit first, so it is never below the rate nor above the fee at the maximum.
+func TestBuildFeeIsCeilOfSizeTimesRate(t *testing.T) {
 	t.Parallel()
 
 	user, dest := p2wpkh(1), p2wpkh(2)
-	// The fee is never below ceil(141 vB * rate), and float noise in the rate is not charged.
+
 	for _, tc := range []struct {
-		rate provider.FeeRate
-		fee  int64
+		rate, maxRate provider.FeeRate
+		fee           int64
 	}{
-		{1.234, 174},  // 173.994
-		{1.2344, 175}, // 174.0504: the rate is rounded up to 1.235, never down to 1.234 (173.994 -> 174)
-		{1.2341, 175}, // 174.0081
-		{2.007, 283},  // 282.987; 2.007 * 1000 is 2007.0000000000002, not rounded up to 2.008 (284)
-		{1.001, 142},  // 141.141; 1.001 * 1000 is 1000.9999999999999
+		{1.234, 0, 174},       // 173.994
+		{1.2344, 0, 175},      // 174.0504; rounding the rate to 1.234 gave 174
+		{1.2411, 1.2411, 175}, // 174.9951; rounding the rate up to 1.242 gave 176, above the maximum's 175
+		{2.007, 0, 283},       // 282.987; 2.007 * 1000 is 2007.0000000000002, rounding it up gave 284
+		{1.001, 0, 142},       // 141.141
 	} {
 		res, err := txbuilder.Build(txbuilder.Params{
 			Candidates:   []txbuilder.Input{utxo(1, 100_000, user)},
 			Outputs:      []txbuilder.Output{{PkScript: dest, Value: 40_000}},
 			ChangeScript: user,
 			FeeRate:      tc.rate,
+			MaxFeeRate:   tc.maxRate,
 		})
 		require.NoError(t, err)
 		require.Equal(t, 141, res.VSize)
