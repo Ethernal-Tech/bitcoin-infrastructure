@@ -6,9 +6,11 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
+	"unicode/utf8"
 
 	"github.com/btcsuite/btcd/chainhash/v2"
 	"github.com/hashicorp/go-hclog"
@@ -356,4 +358,47 @@ func TestTestMempoolAcceptMatchesResultsToTransactions(t *testing.T) {
 		_, err := run(t, firstE)
 		require.ErrorIs(t, err, provider.ErrInvalidResponse)
 	})
+}
+
+// A long error body of multi-byte characters is read up to the excerpt limit; the excerpt does
+// not end inside a character, for either client. Three paddings put the limit at every offset
+// within a 3-byte character.
+func TestErrorExcerptEndsOnACharacter(t *testing.T) {
+	t.Parallel()
+
+	clients := map[string]func(t *testing.T, url string) error{
+		"bitcoind": func(t *testing.T, url string) error {
+			t.Helper()
+
+			_, err := newTestBitcoind(t, url).GetBestBlockHash(context.Background())
+
+			return err
+		},
+		"esplora": func(t *testing.T, url string) error {
+			t.Helper()
+
+			client, err := provider.NewEsploraClient(provider.EsploraConfig{BaseURL: url, RPS: 1000, Retry: fastRetry})
+			require.NoError(t, err)
+
+			_, err = client.EstimateFeeRate(context.Background(), 6)
+
+			return err
+		},
+	}
+
+	for name, call := range clients {
+		for pad := range 3 {
+			t.Run(name+"/pad "+strconv.Itoa(pad), func(t *testing.T) {
+				t.Parallel()
+
+				srv := echoServer(t, http.StatusBadRequest, "proxy error"+strings.Repeat(" ", pad+1)+strings.Repeat("€", 400))
+
+				var statusErr *provider.HTTPStatusError
+
+				require.ErrorAs(t, call(t, srv.URL), &statusErr)
+				require.Contains(t, statusErr.Body, "proxy error")
+				require.True(t, utf8.ValidString(statusErr.Body), "excerpt ends inside a character")
+			})
+		}
+	}
 }

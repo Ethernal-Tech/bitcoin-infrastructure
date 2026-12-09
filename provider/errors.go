@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"net/url"
 	"strings"
+	"unicode/utf8"
 )
 
 // Sentinel errors both backends return, wrapped with the backend's message; test them with
@@ -165,7 +166,8 @@ type HTTPStatusError struct {
 	StatusCode int
 	Body       string
 	// Rejection is the sentinel for a broadcast rejection quoted in the body, or nil. Only the
-	// Esplora client sets it; for bitcoind only a JSON-RPC error with the request id does.
+	// Esplora client sets it; the bitcoind client always leaves it nil and reports node
+	// rejections as *RPCError, from a JSON-RPC error with the request id.
 	Rejection error
 }
 
@@ -207,7 +209,8 @@ func decodeError(err error) error {
 // carries credentials) the body text is dropped: a proxy may echo the request path, query or
 // credentials, and with them the key or password, in its error page.
 func newHTTPStatusError(status int, body []byte, redact bool) *HTTPStatusError {
-	text := strings.TrimSpace(string(body))
+	// The excerpt was read up to maxErrorBody bytes and may stop inside a character.
+	text := strings.TrimSpace(dropPartialRune(string(body)))
 	rejection := mapRejection(text)
 
 	if redact {
@@ -218,12 +221,18 @@ func newHTTPStatusError(status int, body []byte, redact bool) *HTTPStatusError {
 }
 
 // cutText cuts text to maxErrorBody bytes, on a rune boundary, and marks the cut with "...".
+// Only the rune split by the cut is dropped; the text before it is left as it is.
 func cutText(text string) string {
 	if len(text) <= maxErrorBody {
 		return text
 	}
 
-	return strings.ToValidUTF8(text[:maxErrorBody], "") + "..."
+	cut := maxErrorBody
+	for cut > 0 && !utf8.RuneStart(text[cut]) {
+		cut--
+	}
+
+	return text[:cut] + "..."
 }
 
 // retryableStatus reports whether a server may answer differently on the next attempt.
@@ -246,4 +255,20 @@ func stripRequestURL(err error) error {
 	}
 
 	return err
+}
+
+// dropPartialRune removes an incomplete UTF-8 sequence at the end of text, left by a read that
+// stopped inside a character. Other bytes are left as they are.
+func dropPartialRune(text string) string {
+	for i := 1; i <= utf8.UTFMax && i <= len(text); i++ {
+		if utf8.RuneStart(text[len(text)-i]) {
+			if !utf8.FullRuneInString(text[len(text)-i:]) {
+				return text[:len(text)-i]
+			}
+
+			return text
+		}
+	}
+
+	return text
 }
