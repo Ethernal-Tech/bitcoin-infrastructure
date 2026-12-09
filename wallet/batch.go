@@ -1,0 +1,569 @@
+package wallet
+
+import (
+	"bytes"
+	"encoding/binary"
+	"errors"
+	"fmt"
+
+	"github.com/btcsuite/btcd/chainhash/v2"
+	"github.com/btcsuite/btcd/wire/v2"
+)
+
+const (
+	// BatchRecordVersion is the first byte of every batch record.
+	BatchRecordVersion = 0x01
+	// BatchTxVersion is the transaction version (TRUC) of the batch and of its cancel.
+	BatchTxVersion = 3
+	// MaxBatchTxSize bounds the unsigned serialization of each transaction of a batch. A TRUC
+	// transaction has at most 10,000 vB, and the stripped bytes weigh 4 WU each.
+	MaxBatchTxSize = 10_000
+	// MaxWitnessSignatures caps the signatures of one BitcoinKeyWitness. The largest TRUC batch
+	// at the smallest supported quorum has 73 inputs.
+	MaxWitnessSignatures = 80
+
+	// maxSatoshi is the largest amount of satoshis that can exist.
+	maxSatoshi = 21_000_000 * 100_000_000
+	// maxLeafSize is the size of the largest multi_a leaf: MaxMultiSigKeys keys, OP_k and
+	// OP_NUMEQUAL.
+	maxLeafSize = (XOnlyPubKeySize+2)*MaxMultiSigKeys + 2
+	// p2trScriptSize is the size of a P2TR scriptPubKey: OP_1, a 32-byte push, the output key.
+	p2trScriptSize = 2 + XOnlyPubKeySize
+	// maxLeafK is the largest k a record leaf may use, because k is a single OP_1..OP_16.
+	maxLeafK = 16
+
+	minTxInputSize  = 32 + 4 + 1 + 4 // outpoint, empty scriptSig length, sequence
+	minTxOutputSize = 8 + 1          // value, scriptPubKey length
+)
+
+// ErrInvalidBatch is wrapped by every error of a malformed or inconsistent batch.
+var ErrInvalidBatch = errors.New("invalid batch")
+
+// InputGroup says which script an input of a batch spends.
+type InputGroup uint8
+
+const (
+	// GroupBridging inputs spend the bridging address and are signed by the payment keys.
+	GroupBridging InputGroup = 0
+	// GroupFee inputs spend the fee address and are signed by the fee keys.
+	GroupFee InputGroup = 1
+)
+
+// Batch is a Bitcoin payout the validators sign: the unsigned batch transaction b, the amount
+// and group of every input, the two scripts, and optionally cancel_b.
+//
+// cancel_b spends exactly the fee-group inputs of b, in b's order, so its amounts and script are
+// b's and are not repeated. A witness indexes the inputs of b first (0 .. len(b.TxIn)-1) and then
+// those of cancel_b (len(b.TxIn)+j for its input j).
+//
+// All fields are validated by Validate; EncodeBatch, CreateTxWitness and the assembly functions
+// call it, so a Batch built by hand is as strictly checked as a decoded one.
+type Batch struct {
+	// Tx is the unsigned batch transaction b: version 3, no scriptSigs, no witnesses.
+	Tx *wire.MsgTx
+	// Amounts holds the value in satoshis of the output spent by each input of Tx.
+	Amounts []int64
+	// Groups holds the script group of each input of Tx.
+	Groups []InputGroup
+	// Bridge and Fee are the scripts of the two groups. They share no key.
+	Bridge *MultiATaprootScript
+	Fee    *MultiATaprootScript
+	// Cancel is the unsigned cancel_b, or nil when the batch has none.
+	Cancel *wire.MsgTx
+}
+
+// TxHash returns the txid of b, which is the identity of the batch.
+func (b *Batch) TxHash() chainhash.Hash {
+	return b.Tx.TxHash()
+}
+
+// BatchTxHash decodes a batch record and returns the txid of its batch transaction.
+func BatchTxHash(record []byte) (chainhash.Hash, error) {
+	batch, err := DecodeBatch(record)
+	if err != nil {
+		return chainhash.Hash{}, err
+	}
+
+	return batch.TxHash(), nil
+}
+
+// Validate checks every rule of the record format: both transactions are version 3, unsigned,
+// have inputs and outputs and at most MaxBatchTxSize bytes; there is one amount (1 to 21e14
+// sats) and one known group per input of b; no outpoint is spent twice; both scripts are
+// well-formed (k at most OP_16) and share no key; cancel_b, when present, spends exactly b's
+// fee-group outpoints in b's order.
+func (b *Batch) Validate() error {
+	if b == nil || b.Tx == nil {
+		return fmt.Errorf("%w: no batch transaction", ErrInvalidBatch)
+	}
+
+	if err := validateBatchTx(b.Tx, "b"); err != nil {
+		return err
+	}
+
+	inputs := len(b.Tx.TxIn)
+	if len(b.Amounts) != inputs || len(b.Groups) != inputs {
+		return fmt.Errorf("%w: b has %d inputs, %d amounts and %d groups",
+			ErrInvalidBatch, inputs, len(b.Amounts), len(b.Groups))
+	}
+
+	for i, amount := range b.Amounts {
+		if amount < 1 || amount > maxSatoshi {
+			return fmt.Errorf("%w: amount %d of input %d is out of range", ErrInvalidBatch, amount, i)
+		}
+
+		if b.Groups[i] != GroupBridging && b.Groups[i] != GroupFee {
+			return fmt.Errorf("%w: input %d has unknown group tag %d", ErrInvalidBatch, i, b.Groups[i])
+		}
+	}
+
+	if err := validateBatchScripts(b.Bridge, b.Fee); err != nil {
+		return err
+	}
+
+	seen := make(map[wire.OutPoint]struct{}, inputs)
+
+	for i, in := range b.Tx.TxIn {
+		if _, dup := seen[in.PreviousOutPoint]; dup {
+			return fmt.Errorf("%w: b spends outpoint %s twice (input %d)", ErrInvalidBatch, in.PreviousOutPoint, i)
+		}
+
+		seen[in.PreviousOutPoint] = struct{}{}
+	}
+
+	if b.Cancel == nil {
+		return nil
+	}
+
+	return b.validateCancel()
+}
+
+func (b *Batch) validateCancel() error {
+	if err := validateBatchTx(b.Cancel, "cancel_b"); err != nil {
+		return err
+	}
+
+	feeInputs := b.feeInputIndexes()
+	if len(b.Cancel.TxIn) != len(feeInputs) {
+		return fmt.Errorf("%w: cancel_b has %d inputs, b has %d fee inputs",
+			ErrInvalidBatch, len(b.Cancel.TxIn), len(feeInputs))
+	}
+
+	for j, in := range b.Cancel.TxIn {
+		if in.PreviousOutPoint != b.Tx.TxIn[feeInputs[j]].PreviousOutPoint {
+			return fmt.Errorf("%w: cancel_b input %d is not b's fee input %d", ErrInvalidBatch, j, j)
+		}
+	}
+
+	return nil
+}
+
+// feeInputIndexes returns the input indexes of b that are in the fee group, ascending.
+func (b *Batch) feeInputIndexes() []int {
+	var out []int
+
+	for i, g := range b.Groups {
+		if g == GroupFee {
+			out = append(out, i)
+		}
+	}
+
+	return out
+}
+
+func validateBatchTx(tx *wire.MsgTx, name string) error {
+	if tx.Version != BatchTxVersion {
+		return fmt.Errorf("%w: %s has version %d, want %d", ErrInvalidBatch, name, tx.Version, BatchTxVersion)
+	}
+
+	if len(tx.TxIn) == 0 || len(tx.TxOut) == 0 {
+		return fmt.Errorf("%w: %s has %d inputs and %d outputs", ErrInvalidBatch, name, len(tx.TxIn), len(tx.TxOut))
+	}
+
+	for i, in := range tx.TxIn {
+		if len(in.SignatureScript) != 0 || len(in.Witness) != 0 {
+			return fmt.Errorf("%w: input %d of %s is not unsigned", ErrInvalidBatch, i, name)
+		}
+	}
+
+	for i, out := range tx.TxOut {
+		if out.Value < 0 || out.Value > maxSatoshi {
+			return fmt.Errorf("%w: output %d of %s has value %d out of range", ErrInvalidBatch, i, name, out.Value)
+		}
+	}
+
+	if size := tx.SerializeSizeStripped(); size > MaxBatchTxSize {
+		return fmt.Errorf("%w: %s has %d bytes, the maximum is %d", ErrInvalidBatch, name, size, MaxBatchTxSize)
+	}
+
+	return nil
+}
+
+func validateBatchScripts(bridge, fee *MultiATaprootScript) error {
+	for name, s := range map[string]*MultiATaprootScript{"bridging": bridge, "fee": fee} {
+		if s == nil || s.N() == 0 || s.K() > maxLeafK {
+			return fmt.Errorf("%w: missing or unsupported %s script", ErrInvalidBatch, name)
+		}
+	}
+
+	for _, key := range bridge.keys {
+		if fee.KeyIndex(key) >= 0 {
+			return fmt.Errorf("%w: key %s is in both the bridging and the fee script", ErrInvalidBatch, key)
+		}
+	}
+
+	return nil
+}
+
+// EncodeBatch serializes the batch record:
+//
+//	version (0x01)
+//	‖ b                    unsigned, no-witness serialization
+//	‖ amounts              8-byte little-endian per input of b
+//	‖ groups               1 byte per input of b: 0 bridging, 1 fee
+//	‖ bridging scriptPubKey ‖ bridging leaf    each CompactSize length ‖ bytes
+//	‖ fee scriptPubKey ‖ fee leaf
+//	[‖ cancel_b]           unsigned, no-witness serialization; last, nothing follows it
+//
+// The batch is validated first, so the output always decodes to an equal batch.
+func EncodeBatch(batch *Batch) ([]byte, error) {
+	if err := batch.Validate(); err != nil {
+		return nil, err
+	}
+
+	var buf bytes.Buffer
+
+	buf.WriteByte(BatchRecordVersion)
+
+	if err := batch.Tx.SerializeNoWitness(&buf); err != nil {
+		return nil, fmt.Errorf("serialize b: %w", err)
+	}
+
+	var amount [8]byte
+
+	for _, a := range batch.Amounts {
+		binary.LittleEndian.PutUint64(amount[:], uint64(a)) //nolint:gosec // Validate bounds it to 1..maxSatoshi
+		buf.Write(amount[:])
+	}
+
+	for _, g := range batch.Groups {
+		buf.WriteByte(byte(g))
+	}
+
+	for _, field := range [][]byte{batch.Bridge.pkScript, batch.Bridge.leaf, batch.Fee.pkScript, batch.Fee.leaf} {
+		if err := wire.WriteVarInt(&buf, 0, uint64(len(field))); err != nil {
+			return nil, fmt.Errorf("write length: %w", err)
+		}
+
+		buf.Write(field)
+	}
+
+	if batch.Cancel != nil {
+		if err := batch.Cancel.SerializeNoWitness(&buf); err != nil {
+			return nil, fmt.Errorf("serialize cancel_b: %w", err)
+		}
+	}
+
+	return buf.Bytes(), nil
+}
+
+// DecodeBatch parses and validates a batch record with every rule of the format: the exact
+// version byte, canonical CompactSize values, sizes bounded before anything is allocated, both
+// scriptPubKeys equal to the P2TR output of their leaf, and no byte after the record. It
+// returns an error wrapping ErrInvalidBatch for any malformed input and never panics.
+func DecodeBatch(data []byte) (*Batch, error) {
+	r := &recordReader{data: data}
+
+	version, err := r.byte()
+	if err != nil || version != BatchRecordVersion {
+		return nil, fmt.Errorf("%w: unsupported record version", ErrInvalidBatch)
+	}
+
+	tx, err := readBatchTx(r, "b")
+	if err != nil {
+		return nil, err
+	}
+
+	batch := &Batch{Tx: tx}
+
+	if err := readInputData(r, batch); err != nil {
+		return nil, err
+	}
+
+	if batch.Bridge, err = readScript(r, "bridging"); err != nil {
+		return nil, err
+	}
+
+	if batch.Fee, err = readScript(r, "fee"); err != nil {
+		return nil, err
+	}
+
+	if r.remaining() > 0 {
+		if batch.Cancel, err = readBatchTx(r, "cancel_b"); err != nil {
+			return nil, err
+		}
+
+		if r.remaining() > 0 {
+			return nil, fmt.Errorf("%w: %d trailing bytes", ErrInvalidBatch, r.remaining())
+		}
+	}
+
+	if err := batch.Validate(); err != nil {
+		return nil, err
+	}
+
+	return batch, nil
+}
+
+func readInputData(r *recordReader, batch *Batch) error {
+	inputs := len(batch.Tx.TxIn)
+
+	raw, err := r.take(8 * inputs)
+	if err != nil {
+		return fmt.Errorf("%w: amounts: %w", ErrInvalidBatch, err)
+	}
+
+	batch.Amounts = make([]int64, inputs)
+
+	for i := range batch.Amounts {
+		a := binary.LittleEndian.Uint64(raw[8*i:])
+		if a < 1 || a > maxSatoshi {
+			return fmt.Errorf("%w: amount %d of input %d is out of range", ErrInvalidBatch, a, i)
+		}
+
+		batch.Amounts[i] = int64(a)
+	}
+
+	tags, err := r.take(inputs)
+	if err != nil {
+		return fmt.Errorf("%w: groups: %w", ErrInvalidBatch, err)
+	}
+
+	batch.Groups = make([]InputGroup, inputs)
+
+	for i, tag := range tags {
+		if tag != byte(GroupBridging) && tag != byte(GroupFee) {
+			return fmt.Errorf("%w: input %d has unknown group tag %d", ErrInvalidBatch, i, tag)
+		}
+
+		batch.Groups[i] = InputGroup(tag)
+	}
+
+	return nil
+}
+
+// readScript reads a scriptPubKey and its leaf and checks that the first is the P2TR output of
+// the second (NUMS internal key, one leaf).
+func readScript(r *recordReader, name string) (*MultiATaprootScript, error) {
+	pkScript, err := r.varBytes(p2trScriptSize, p2trScriptSize)
+	if err != nil {
+		return nil, fmt.Errorf("%w: %s scriptPubKey: %w", ErrInvalidBatch, name, err)
+	}
+
+	leaf, err := r.varBytes(1, maxLeafSize)
+	if err != nil {
+		return nil, fmt.Errorf("%w: %s leaf: %w", ErrInvalidBatch, name, err)
+	}
+
+	script, err := NewMultiATaprootScriptFromLeaf(leaf)
+	if err != nil {
+		return nil, fmt.Errorf("%w: %s leaf: %w", ErrInvalidBatch, name, err)
+	}
+
+	if !bytes.Equal(pkScript, script.pkScript) {
+		return nil, fmt.Errorf("%w: %s scriptPubKey is not the P2TR output of its leaf", ErrInvalidBatch, name)
+	}
+
+	return script, nil
+}
+
+// readBatchTx reads an unsigned no-witness transaction of at most MaxBatchTxSize bytes. The
+// version is not checked here (Validate does it), but every length is bounded by the bytes that
+// are left, so a claimed count can never cause a large allocation.
+func readBatchTx(r *recordReader, name string) (*wire.MsgTx, error) {
+	window := &recordReader{data: r.data[r.pos:min(len(r.data), r.pos+MaxBatchTxSize)]}
+
+	tx, err := readTx(window)
+	if err != nil {
+		return nil, fmt.Errorf("%w: %s: %w", ErrInvalidBatch, name, err)
+	}
+
+	r.pos += window.pos
+
+	return tx, nil
+}
+
+func readTx(r *recordReader) (*wire.MsgTx, error) {
+	version, err := r.take(4)
+	if err != nil {
+		return nil, err
+	}
+
+	tx := wire.NewMsgTx(int32(binary.LittleEndian.Uint32(version))) //nolint:gosec // wraps like Bitcoin's int32 version
+
+	inputs, err := r.count(minTxInputSize)
+	if err != nil {
+		return nil, fmt.Errorf("inputs: %w", err)
+	}
+
+	for range inputs {
+		raw, err := r.take(32 + 4)
+		if err != nil {
+			return nil, err
+		}
+
+		var hash chainhash.Hash
+
+		copy(hash[:], raw[:32])
+
+		scriptSig, err := r.compactSize()
+		if err != nil || scriptSig != 0 {
+			return nil, errors.New("input scriptSig is not empty")
+		}
+
+		sequence, err := r.take(4)
+		if err != nil {
+			return nil, err
+		}
+
+		in := wire.NewTxIn(wire.NewOutPoint(&hash, binary.LittleEndian.Uint32(raw[32:])), nil, nil)
+		in.Sequence = binary.LittleEndian.Uint32(sequence)
+		tx.AddTxIn(in)
+	}
+
+	outputs, err := r.count(minTxOutputSize)
+	if err != nil {
+		return nil, fmt.Errorf("outputs: %w", err)
+	}
+
+	for range outputs {
+		value, err := r.take(8)
+		if err != nil {
+			return nil, err
+		}
+
+		amount := binary.LittleEndian.Uint64(value)
+		if amount > maxSatoshi {
+			return nil, fmt.Errorf("output value %d out of range", amount)
+		}
+
+		script, err := r.varBytes(0, MaxBatchTxSize)
+		if err != nil {
+			return nil, err
+		}
+
+		tx.AddTxOut(wire.NewTxOut(int64(amount), bytes.Clone(script)))
+	}
+
+	lockTime, err := r.take(4)
+	if err != nil {
+		return nil, err
+	}
+
+	tx.LockTime = binary.LittleEndian.Uint32(lockTime)
+
+	return tx, nil
+}
+
+// recordReader reads from a byte slice with explicit bounds. It never panics and never reads
+// past the end; every failure is an error.
+type recordReader struct {
+	data []byte
+	pos  int
+}
+
+var errShort = errors.New("unexpected end of data")
+
+func (r *recordReader) remaining() int {
+	return len(r.data) - r.pos
+}
+
+func (r *recordReader) take(n int) ([]byte, error) {
+	if n < 0 || n > r.remaining() {
+		return nil, errShort
+	}
+
+	out := r.data[r.pos : r.pos+n]
+	r.pos += n
+
+	return out, nil
+}
+
+func (r *recordReader) byte() (byte, error) {
+	b, err := r.take(1)
+	if err != nil {
+		return 0, err
+	}
+
+	return b[0], nil
+}
+
+// compactSize reads a Bitcoin CompactSize and rejects a non-canonical (longer than needed) form.
+func (r *recordReader) compactSize() (uint64, error) {
+	first, err := r.byte()
+	if err != nil {
+		return 0, err
+	}
+
+	var (
+		size  int
+		floor uint64
+	)
+
+	switch first {
+	case 0xfd:
+		size, floor = 2, 0xfd
+	case 0xfe:
+		size, floor = 4, 0x10000
+	case 0xff:
+		size, floor = 8, 0x100000000
+	default:
+		return uint64(first), nil
+	}
+
+	raw, err := r.take(size)
+	if err != nil {
+		return 0, err
+	}
+
+	var v uint64
+
+	for i := size - 1; i >= 0; i-- {
+		v = v<<8 | uint64(raw[i])
+	}
+
+	if v < floor {
+		return 0, errors.New("non-canonical CompactSize")
+	}
+
+	return v, nil
+}
+
+// count reads a CompactSize that counts items of at least itemSize bytes and requires at least
+// one item and that the bytes left could hold them, which bounds any allocation.
+func (r *recordReader) count(itemSize int) (int, error) {
+	n, err := r.compactSize()
+	if err != nil {
+		return 0, err
+	}
+
+	if n == 0 || n > uint64(r.remaining()/itemSize) { //nolint:gosec // both are non-negative ints
+		return 0, fmt.Errorf("count %d is zero or larger than the data can hold", n)
+	}
+
+	return int(n), nil //nolint:gosec // n <= remaining bytes
+}
+
+// varBytes reads a CompactSize length within [minLen, maxLen] and that many bytes.
+func (r *recordReader) varBytes(minLen, maxLen int) ([]byte, error) {
+	n, err := r.compactSize()
+	if err != nil {
+		return nil, err
+	}
+
+	if n < uint64(minLen) || n > uint64(maxLen) { //nolint:gosec // both are non-negative ints
+		return nil, fmt.Errorf("length %d outside %d..%d", n, minLen, maxLen)
+	}
+
+	return r.take(int(n)) //nolint:gosec // n <= maxLen
+}

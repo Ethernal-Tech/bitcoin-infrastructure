@@ -225,3 +225,56 @@ func (s *MultiATaprootScript) Witness(sigs map[int][]byte) ([][]byte, error) {
 
 	return append(stack, s.Leaf(), s.ControlBlock()), nil
 }
+
+// NewMultiATaprootScriptFromLeaf parses a multi_a leaf script back into its script. It accepts
+// exactly the leaf NewMultiATaprootScript builds:
+//
+//	0x20 <x0> OP_CHECKSIG (0x20 <xi> OP_CHECKSIGADD)* OP_k OP_NUMEQUAL
+//
+// with 1 to MaxMultiSigKeys valid, strictly ascending x-only keys and k in OP_1..OP_16 with
+// k <= n. Anything else, including a non-minimal encoding, is an error.
+func NewMultiATaprootScriptFromLeaf(leaf []byte) (*MultiATaprootScript, error) {
+	const keyItemSize = XOnlyPubKeySize + 2 // push opcode, key, CHECKSIG or CHECKSIGADD
+
+	if len(leaf) < keyItemSize+2 || (len(leaf)-2)%keyItemSize != 0 {
+		return nil, fmt.Errorf("multi_a leaf has an invalid length of %d bytes", len(leaf))
+	}
+
+	n := (len(leaf) - 2) / keyItemSize
+	if n > MaxMultiSigKeys {
+		return nil, fmt.Errorf("multi_a leaf has %d keys, the maximum is %d", n, MaxMultiSigKeys)
+	}
+
+	keys := make([]XOnlyPubKey, n)
+
+	for i := range keys {
+		item := leaf[i*keyItemSize : (i+1)*keyItemSize]
+
+		wantOp := byte(txscript.OP_CHECKSIGADD)
+		if i == 0 {
+			wantOp = txscript.OP_CHECKSIG
+		}
+
+		if item[0] != txscript.OP_DATA_32 || item[keyItemSize-1] != wantOp {
+			return nil, fmt.Errorf("multi_a leaf: malformed item %d", i)
+		}
+
+		copy(keys[i][:], item[1:1+XOnlyPubKeySize])
+	}
+
+	tail := leaf[n*keyItemSize:]
+	if tail[0] < txscript.OP_1 || tail[0] > txscript.OP_16 || tail[1] != txscript.OP_NUMEQUAL {
+		return nil, errors.New("multi_a leaf: not ended by OP_1..OP_16 OP_NUMEQUAL")
+	}
+
+	script, err := NewMultiATaprootScript(keys, int(tail[0]-txscript.OP_1)+1)
+	if err != nil {
+		return nil, fmt.Errorf("multi_a leaf: %w", err)
+	}
+
+	if !bytes.Equal(script.leaf, leaf) {
+		return nil, errors.New("multi_a leaf: keys are not in strictly ascending order")
+	}
+
+	return script, nil
+}
