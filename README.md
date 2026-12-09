@@ -47,7 +47,7 @@ idx, _ := indexer.NewBlockIndexer(indexer.BlockIndexerConfig{
 	AddressesOfInterest: []string{bridgingAddress, feeAddress},
 }, db, nil, logger)
 syncer := indexer.NewBlockSyncer(client, idx, indexer.BlockSyncerConfig{}, nil, logger)
-_ = syncer.Sync()          // fatal errors arrive on syncer.ErrorCh()
+_ = syncer.Sync()          // fatal errors arrive on syncer.ErrorCh(), alerts on syncer.AlertCh()
 txs, _ := db.GetUnprocessedConfirmedTxs(0)
 ```
 
@@ -55,13 +55,13 @@ txs, _ := db.GetUnprocessedConfirmedTxs(0)
 |---|---|---|
 | `network` | required | `mainnet`, `testnet4`, `signet` or `regtest`; decides how addresses are decoded. |
 | `startHeight` | 0 | First block to index on an empty database. Start at or before the first block that can pay an address of interest: earlier coins are not in the UTXO set. |
-| `startHash` | unset | Optional hash of the block at `startHeight`; a node with another block there stops the indexer (fatal). Guards against a node on the wrong chain; it is not proof-of-work verification. |
+| `startHash` | unset | Optional hash of the block at `startHeight` (name a block already buried deeper than `confirmationBlockCount`, so it cannot be reorged away); a node with another block there stops the indexer (fatal). Guards against a node on the wrong chain; it is not proof-of-work verification. |
 | `confirmationBlockCount` | 6 | Depth at which a block is confirmed (the tip has 1 confirmation). Accepted range 1..1000; on mainnet at least 6 unless `allowLowConfirmationsOnMainnet` is set. |
 | `addressesOfInterest` | required | Bridging and fee addresses. The database remembers them together with the network, `startHeight`, `startHash` and `confirmationBlockCount`, and refuses to open under other values (`ErrStoreMismatch`). |
 | `deepReorgPolicy` | `fatal` | `fatal` stops with `ErrBlockIndexerFatal` when the node replaces a confirmed block; `revert` removes the replaced blocks from the confirmed view and records their transactions (`GetRevertedTxs`). |
 | `pollInterval` (syncer) | 5s | Time between polls of `getbestblockhash`. `NewZMQHashBlockTrigger("tcp://host:28332", logger)` (node started with `-zmqpubhashblock`) only cuts the wait short; polling stays the source of truth. |
 | `minTriggerInterval` (syncer) | 1s | Least time between the starts of two passes that a trigger starts. |
-| `prevoutFailureThreshold` (syncer) | 5 | Failed passes in a row for want of prevouts before `ErrPersistentPrevoutsUnavailable` is sent once on `ErrorCh` (not fatal: the syncer keeps retrying). |
+| `prevoutFailureThreshold` (syncer) | 5 | Failed passes for want of prevouts at the same position (other errors in between do not reset the count) before `ErrPersistentPrevoutsUnavailable` is sent once on `syncer.AlertCh()` (not fatal: the syncer keeps retrying; `ErrorCh()` carries fatal errors only). |
 
 - A block is stored only with the prevout of every input (`getblock` verbosity 3). When the node cannot
   provide them (a pruned block without undo data) nothing is stored and the pass is retried.

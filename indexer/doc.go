@@ -31,8 +31,8 @@
 // A block is stored only with the prevout of every input (getblock verbosity 3, checked by the
 // provider against the transaction fee). When the node cannot give them (a pruned block without
 // undo data) the pass fails, nothing is stored and it is retried on the next poll. After
-// PrevoutFailureThreshold failed passes in a row ErrPersistentPrevoutsUnavailable is sent once on
-// ErrorCh (a non-fatal alert; the syncer keeps retrying).
+// PrevoutFailureThreshold failed passes at the same position ErrPersistentPrevoutsUnavailable is sent once on
+// AlertCh (a non-fatal alert; the syncer keeps retrying).
 //
 // # What is trusted
 //
