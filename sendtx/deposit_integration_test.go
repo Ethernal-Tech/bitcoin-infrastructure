@@ -7,6 +7,7 @@ import (
 	"context"
 	"encoding/hex"
 	"testing"
+	"time"
 
 	"github.com/btcsuite/btcd/psbt/v2"
 	"github.com/btcsuite/btcd/wire/v2"
@@ -37,9 +38,12 @@ func newRegtestEnv(t *testing.T) *regtestEnv {
 
 	node := regtest.Start(t)
 
+	// bitcoind runs one scantxoutset at a time. On the node CI shares between packages, the
+	// parallel subtests here and other packages' tests scan at the same moment, so GetUtxos
+	// needs a long "scan already in progress" retry budget (about 30 s).
 	prov, err := provider.NewBitcoindClient(provider.BitcoindConfig{
 		URL: node.RPCURL, User: node.RPCUser, Password: node.RPCPassword,
-		Retry: provider.RetryConfig{RetryCount: 2},
+		Retry: provider.RetryConfig{RetryCount: 120, RetryWait: 250 * time.Millisecond},
 	})
 	require.NoError(t, err)
 
@@ -128,15 +132,27 @@ func (e *regtestEnv) signAndBroadcast(t *testing.T, tx *sendtx.Tx) *wire.MsgTx {
 	require.NoError(t, err)
 	require.Equal(t, final.TxHash(), txid)
 
+	// On a node other tests share, another test can mine the transaction before this check, and
+	// a block mined here can lose to a concurrent block on the same parent. So the transaction
+	// must be known (mempool or already confirmed), and blocks are mined until it confirms.
 	status, err := e.prov.GetTxStatus(context.Background(), txid)
 	require.NoError(t, err)
-	require.Equal(t, provider.TxStateMempool, status.State)
+	require.Contains(t, []provider.TxState{provider.TxStateMempool, provider.TxStateConfirmed}, status.State)
 
-	e.node.Mine(t, 1)
+	const maxBlocks = 10
 
-	status, err = e.prov.GetTxStatus(context.Background(), txid)
-	require.NoError(t, err)
-	require.Equal(t, provider.TxStateConfirmed, status.State)
+	for range maxBlocks {
+		if status.State == provider.TxStateConfirmed {
+			break
+		}
+
+		e.node.Mine(t, 1)
+
+		status, err = e.prov.GetTxStatus(context.Background(), txid)
+		require.NoError(t, err)
+	}
+
+	require.Equal(t, provider.TxStateConfirmed, status.State, "not confirmed after %d blocks", maxBlocks)
 
 	mined, err := e.prov.GetTx(context.Background(), txid)
 	require.NoError(t, err)
