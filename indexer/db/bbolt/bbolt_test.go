@@ -980,3 +980,37 @@ func TestDatabase_RevertToAnAnchorWithAnotherHashEmptiesTheStore(t *testing.T) {
 	first.Block.PrevHash = h(99)
 	applyOK(t, db, first)
 }
+
+// Reverting to the first stored block keeps it (and only it); the anchor below it empties the
+// store, and a point two heights below the first block is refused.
+func TestDatabase_RevertToTheFirstStoredBlockKeepsIt(t *testing.T) {
+	t.Parallel()
+
+	db := openDB(t, filepath.Join(t.TempDir(), "db"))
+	fill(t, db, 3, 6)
+
+	require.Error(t, db.RevertTo(indexer.BlockPoint{Height: 1, Hash: h(2)}), "two below the first block")
+
+	require.NoError(t, db.RevertTo(indexer.BlockPoint{Height: 3, Hash: h(4)}))
+
+	point, err := db.GetLatestConfirmedPoint()
+	require.NoError(t, err)
+	require.Equal(t, &indexer.BlockPoint{Height: 3, Hash: h(4)}, point)
+
+	block, err := db.GetConfirmedBlockByHeight(3)
+	require.NoError(t, err, "the first stored block is kept")
+	require.Equal(t, h(4), block.Hash)
+
+	out, err := db.GetUnprocessedConfirmedTxs(0)
+	require.NoError(t, err)
+	require.Len(t, out, 1)
+	require.EqualValues(t, 3, out[0].Height)
+
+	// The anchor with the hash of the first block's parent: every stored block is above it, so the
+	// store is emptied (the new chain continues from the same anchor).
+	require.NoError(t, db.RevertTo(indexer.BlockPoint{Height: 2, Hash: h(3)}))
+
+	point, err = db.GetLatestConfirmedPoint()
+	require.NoError(t, err)
+	require.Nil(t, point)
+}

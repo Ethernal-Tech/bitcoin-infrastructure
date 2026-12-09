@@ -124,9 +124,15 @@ type Database interface {
 	// update.ClaimedInputs must be an output of the UTXO set or created in the block
 	// (ErrStartHeightTooHigh otherwise); on any error nothing is stored.
 	ApplyConfirmedBlock(update *ConfirmedBlockUpdate) ([]*Tx, error)
-	// RevertTo removes every confirmed block above point (point must be a stored block, or the
-	// parent of the first stored block, which empties the store) with its transactions and
-	// UTXO changes, and records the removed transactions.
+	// RevertTo removes every confirmed block above point with its transactions and UTXO changes,
+	// and records the removed transactions. Contract: point must be a stored block (its hash must
+	// match; reverting to the latest block is an error, as there is nothing above it), or the
+	// anchor of the store, the block below the first stored one. A revert to the anchor empties the
+	// store, whatever the hash: with the hash of the first block's parent the new chain continues
+	// from the same anchor, with another hash the anchor itself was replaced. It is not a no-op
+	// either way, as every stored block is above the anchor. Any other point is ErrNotFound and
+	// nothing changes. The caller decides whether replacing an anchor is acceptable (the
+	// BlockIndexer refuses it under a pinned start hash before it calls RevertTo).
 	RevertTo(point BlockPoint) error
 	// GetUnprocessedConfirmedTxs returns up to maxCnt confirmed transactions the consumer has not
 	// marked processed, oldest first (all of them when maxCnt is 0).

@@ -604,12 +604,9 @@ func checkRevertPoint(tx *bolt.Tx, point indexer.BlockPoint) (keepPoint bool, er
 		return false, err
 	}
 
-	// The parent of the first stored block is the anchor of the store. Another hash there means
-	// the anchor block itself was reorged: every stored block is replaced, so the store is emptied.
-	if _, err := blockAt(tx, point.Height+1); err != nil {
-		return false, fmt.Errorf("%w: %s is not in the store", indexer.ErrNotFound, point)
-	}
-
+	// The block below the first stored one is the anchor of the store: reverting to it, with its
+	// hash or with another one (the anchor itself was reorged), removes every stored block, so the
+	// store is emptied. It is the only height below the store that is accepted.
 	first, _ := tx.Bucket(confirmedBlocksBucket).Cursor().First()
 	if first == nil || keyHeight(first) != point.Height+1 {
 		return false, fmt.Errorf("%w: %s is not in the store", indexer.ErrNotFound, point)
