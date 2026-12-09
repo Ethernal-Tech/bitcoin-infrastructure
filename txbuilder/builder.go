@@ -205,9 +205,13 @@ func validate(p Params) error {
 
 	// Compare the rate Build uses, after the MinFeeRate floor, so that the maximum holds for the
 	// transaction itself: a maximum below the floor admits nothing.
-	if rate := max(p.FeeRate, MinFeeRate); rate > maxRate {
-		return fmt.Errorf("%w: %v sat/vB (at least %v), maximum %v", ErrFeeRateTooHigh,
-			float64(rate), float64(MinFeeRate), float64(maxRate))
+	if p.FeeRate < MinFeeRate && MinFeeRate > maxRate {
+		return fmt.Errorf("%w: %v sat/vB is raised to the minimum %v, above the maximum %v",
+			ErrFeeRateTooHigh, float64(p.FeeRate), float64(MinFeeRate), float64(maxRate))
+	}
+
+	if p.FeeRate > maxRate {
+		return fmt.Errorf("%w: %v sat/vB, maximum %v", ErrFeeRateTooHigh, float64(p.FeeRate), float64(maxRate))
 	}
 
 	if len(p.Outputs) > MaxStandardVSize/OutputVSize(nil) {

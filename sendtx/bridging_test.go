@@ -579,6 +579,48 @@ func TestCreateBridgingTxHostileFeeEstimate(t *testing.T) {
 	require.ErrorIs(t, err, txbuilder.ErrFeeRateTooHigh)
 }
 
+// The maximum bounds the rate the transaction uses, after the txbuilder.MinFeeRate floor.
+func TestCreateTxMaxFeeRateAppliesAfterTheFloor(t *testing.T) {
+	t.Parallel()
+
+	ctx := context.Background()
+
+	// A given rate below the floor, with a maximum below the floor: refused on every path.
+	f := newBridgingFixture(t, "p2wpkh")
+	f.dto.FeeRate, f.dto.MaxFeeRate = 0.2, 0.5
+
+	_, err := sendtx.CreateBridgingTx(ctx, f.prov, f.dto)
+	require.ErrorIs(t, err, txbuilder.ErrFeeRateTooHigh)
+	require.ErrorContains(t, err, "raised to the minimum")
+
+	_, err = sendtx.CreateFundTx(ctx, f.prov, f.dto)
+	require.ErrorIs(t, err, txbuilder.ErrFeeRateTooHigh)
+
+	toAddr, _ := testAddr(t, "p2wpkh", "payee")
+	_, err = sendtx.CreateSendTx(ctx, f.prov, sendtx.SendTxDto{
+		Network:    common.NetworkRegtest,
+		SenderAddr: f.dto.SenderAddr,
+		Receivers:  []sendtx.SendReceiver{{Addr: toAddr, Amount: 10_000}},
+		FeeRate:    0.2,
+		MaxFeeRate: 0.5,
+	})
+	require.ErrorIs(t, err, txbuilder.ErrFeeRateTooHigh)
+
+	// An estimate below the floor, with the default maximum: the floor is used and reported.
+	f = newBridgingFixture(t, "p2wpkh")
+	f.prov.feeRate = 0.2
+
+	res, err := sendtx.CreateBridgingTx(ctx, f.prov, f.dto)
+	require.NoError(t, err)
+	require.Equal(t, txbuilder.MinFeeRate, res.FeeRate)
+	require.GreaterOrEqual(t, res.Fee, int64(res.VSize))
+
+	// The same estimate with a maximum below the floor is refused.
+	f.dto.MaxFeeRate = 0.5
+	_, err = sendtx.CreateBridgingTx(ctx, f.prov, f.dto)
+	require.ErrorIs(t, err, txbuilder.ErrFeeRateTooHigh)
+}
+
 func TestCreateSendTxRejectsSkyMagicInData(t *testing.T) {
 	t.Parallel()
 
