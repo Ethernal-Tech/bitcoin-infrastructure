@@ -52,7 +52,7 @@ func TestValidateRejectsGroupsThatCannotBeSignedInOneWitness(t *testing.T) {
 
 	// 41 fee inputs and their 41 cancel_b inputs: 82 entries in the fee witness
 	f := buildBatchFixture(t, 4, 1, 41, true)
-	require.ErrorIs(t, f.batch.Validate(), ErrInvalidBatch)
+	require.ErrorContains(t, f.batch.Validate(), "witness would need")
 
 	_, err := EncodeBatch(f.batch)
 	require.ErrorIs(t, err, ErrInvalidBatch)
@@ -64,13 +64,13 @@ func TestValidateRejectsGroupsThatCannotBeSignedInOneWitness(t *testing.T) {
 	g := buildBatchFixture(t, 4, 81, 1, true)
 	require.ErrorIs(t, g.batch.Validate(), ErrInvalidBatch)
 
-	// the limits themselves are fine: 80 bridging, 40 fee + 40 cancel
-	ok := newBatchFixture(t, 4, 80, 40, true)
+	// the limit itself is fine: 40 fee inputs + 40 cancel inputs = 80 entries
+	ok := newBatchFixture(t, 4, 1, 40, true)
 	require.NoError(t, ok.batch.Validate())
 
 	payment, fee, err := CreateTxWitness(ok.batch, ok.wallets[0])
 	require.NoError(t, err)
-	require.Len(t, payment.Signatures, MaxWitnessSignatures)
+	require.Len(t, payment.Signatures, 1)
 	require.Len(t, fee.Signatures, MaxWitnessSignatures)
 
 	record, err := EncodeBatch(ok.batch)

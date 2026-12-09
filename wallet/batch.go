@@ -129,6 +129,10 @@ func (b *Batch) Validate() error {
 		return err
 	}
 
+	if err := checkFunds(b.Tx, b.Amounts, "b"); err != nil {
+		return err
+	}
+
 	seen := make(map[wire.OutPoint]struct{}, inputs)
 
 	for i, in := range b.Tx.TxIn {
@@ -150,9 +154,53 @@ func (b *Batch) Validate() error {
 	return b.validateSignable()
 }
 
-// validateSignable requires that a key can sign its whole group in one witness: the entries of
-// a witness are capped at MaxWitnessSignatures. The fee group counts b's fee inputs and every
-// input of cancel_b.
+// maxBatchVSize is the TRUC limit on the virtual size of a transaction, witnesses included.
+const maxBatchVSize = 10_000
+
+// witnessSize is the serialized witness of one input as the assembly builds it: the item count,
+// k signatures (65 bytes with their length), n-k empty items (1 byte), the leaf and the control
+// block, each with its length.
+func (s *MultiATaprootScript) witnessSize() int {
+	size := wire.VarIntSerializeSize(uint64(s.N() + 2)) //nolint:gosec // N is 1..20
+	size += s.K()*(1+SignatureSize) + (s.N() - s.K())
+	size += wire.VarIntSerializeSize(uint64(len(s.leaf))) + len(s.leaf)
+	size += wire.VarIntSerializeSize(uint64(len(s.controlBlk))) + len(s.controlBlk)
+
+	return size
+}
+
+// assembledVSize is the exact virtual size of tx after the assembly has filled in the witness
+// of every input with the script scriptOf(i) returns: weight = 4 x stripped size + witness bytes
+// + 2 (segwit marker and flag), vsize = weight / 4 rounded up.
+func assembledVSize(tx *wire.MsgTx, scriptOf func(i int) *MultiATaprootScript) int {
+	weight := 4*tx.SerializeSizeStripped() + 2
+
+	for i := range tx.TxIn {
+		weight += scriptOf(i).witnessSize()
+	}
+
+	return (weight + 3) / 4
+}
+
+// SignedVSize returns the exact virtual size of b and of cancel_b (0 without one) once the
+// assembly has signed them. It validates the batch first.
+func (b *Batch) SignedVSize() (vsize, cancelVSize int, err error) {
+	if err := b.Validate(); err != nil {
+		return 0, 0, err
+	}
+
+	vsize = assembledVSize(b.Tx, func(i int) *MultiATaprootScript { return b.scriptOf(b.Groups[i]) })
+
+	if b.Cancel != nil {
+		cancelVSize = assembledVSize(b.Cancel, func(int) *MultiATaprootScript { return b.Fee })
+	}
+
+	return vsize, cancelVSize, nil
+}
+
+// validateSignable requires that a key can sign its whole group in one witness (the entries of
+// a witness are capped at MaxWitnessSignatures; the fee group counts b's fee inputs and every
+// input of cancel_b) and that b and cancel_b fit the TRUC size limit once signed.
 func (b *Batch) validateSignable() error {
 	bridging, fee := 0, 0
 
@@ -173,6 +221,20 @@ func (b *Batch) validateSignable() error {
 			ErrInvalidBatch, bridging, fee, MaxWitnessSignatures)
 	}
 
+	size := assembledVSize(b.Tx, func(i int) *MultiATaprootScript { return b.scriptOf(b.Groups[i]) })
+	if size > maxBatchVSize {
+		return fmt.Errorf("%w: b would have %d vB once signed, the TRUC maximum is %d",
+			ErrInvalidBatch, size, maxBatchVSize)
+	}
+
+	if b.Cancel != nil {
+		size = assembledVSize(b.Cancel, func(int) *MultiATaprootScript { return b.Fee })
+		if size > maxBatchVSize {
+			return fmt.Errorf("%w: cancel_b would have %d vB once signed, the TRUC maximum is %d",
+				ErrInvalidBatch, size, maxBatchVSize)
+		}
+	}
+
 	return nil
 }
 
@@ -184,6 +246,15 @@ func (b *Batch) validateCancel() error {
 	feeInputs := b.feeInputIndexes()
 	if len(feeInputs) == 0 {
 		return fmt.Errorf("%w: cancel_b requires at least one fee input in b", ErrInvalidBatch)
+	}
+
+	feeAmounts := make([]int64, len(feeInputs))
+	for j, i := range feeInputs {
+		feeAmounts[j] = b.Amounts[i]
+	}
+
+	if err := checkFunds(b.Cancel, feeAmounts, "cancel_b"); err != nil {
+		return err
 	}
 
 	if len(b.Cancel.TxIn) != len(feeInputs) {
@@ -230,6 +301,31 @@ func (b *Batch) feeInputIndexes() []int {
 	return out
 }
 
+// checkFunds requires that the outputs of tx do not pay more than the spent amounts, and that
+// neither total exceeds the supply. Every amount and output is already within 0..maxSatoshi, so
+// stopping at the first total above maxSatoshi keeps the sums from overflowing.
+func checkFunds(tx *wire.MsgTx, amounts []int64, name string) error {
+	var in, out int64
+
+	for _, a := range amounts {
+		if in += a; in > maxSatoshi {
+			return fmt.Errorf("%w: the inputs of %s exceed the supply", ErrInvalidBatch, name)
+		}
+	}
+
+	for _, o := range tx.TxOut {
+		if out += o.Value; out > maxSatoshi {
+			return fmt.Errorf("%w: the outputs of %s exceed the supply", ErrInvalidBatch, name)
+		}
+	}
+
+	if out > in {
+		return fmt.Errorf("%w: %s pays %d sats but spends only %d", ErrInvalidBatch, name, out, in)
+	}
+
+	return nil
+}
+
 func validateBatchTx(tx *wire.MsgTx, name string) error {
 	if tx.Version != BatchTxVersion {
 		return fmt.Errorf("%w: %s has version %d, want %d", ErrInvalidBatch, name, tx.Version, BatchTxVersion)
@@ -240,12 +336,20 @@ func validateBatchTx(tx *wire.MsgTx, name string) error {
 	}
 
 	for i, in := range tx.TxIn {
+		if in == nil {
+			return fmt.Errorf("%w: input %d of %s is nil", ErrInvalidBatch, i, name)
+		}
+
 		if len(in.SignatureScript) != 0 || len(in.Witness) != 0 {
 			return fmt.Errorf("%w: input %d of %s is not unsigned", ErrInvalidBatch, i, name)
 		}
 	}
 
 	for i, out := range tx.TxOut {
+		if out == nil {
+			return fmt.Errorf("%w: output %d of %s is nil", ErrInvalidBatch, i, name)
+		}
+
 		if out.Value < 0 || out.Value > maxSatoshi {
 			return fmt.Errorf("%w: output %d of %s has value %d out of range", ErrInvalidBatch, i, name, out.Value)
 		}

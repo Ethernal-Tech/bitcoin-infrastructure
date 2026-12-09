@@ -262,30 +262,6 @@ func TestDecodeBatchRejectsOversizeClaims(t *testing.T) {
 	require.ErrorIs(t, err, ErrInvalidBatch)
 }
 
-func TestDecodeBatchAcceptsTxOfExactlyMaxSize(t *testing.T) {
-	t.Parallel()
-
-	f := newBatchFixture(t, 4, 2, 1, false)
-
-	// a script of 9,900 bytes or more has a 3-byte CompactSize length, 1 byte more than the
-	// 2-byte script it replaces; the lengths below leave the transaction at exactly the maximum
-	base := f.batch.Tx.SerializeSizeStripped() - len(f.batch.Tx.TxOut[1].PkScript) - 1
-	f.batch.Tx.TxOut[1].PkScript = make([]byte, MaxBatchTxSize-base-3)
-	require.Equal(t, MaxBatchTxSize, f.batch.Tx.SerializeSizeStripped())
-
-	record, err := EncodeBatch(f.batch)
-	require.NoError(t, err)
-
-	got, err := DecodeBatch(record)
-	require.NoError(t, err)
-	require.Equal(t, f.batch.Tx.TxHash(), got.Tx.TxHash())
-
-	f.batch.Tx.TxOut[1].PkScript = append(f.batch.Tx.TxOut[1].PkScript, 0)
-
-	_, err = EncodeBatch(f.batch)
-	require.ErrorIs(t, err, ErrInvalidBatch)
-}
-
 func TestRecordReaderCompactSize(t *testing.T) {
 	t.Parallel()
 

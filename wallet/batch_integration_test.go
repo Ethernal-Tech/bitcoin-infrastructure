@@ -61,6 +61,7 @@ func fundScript(
 
 type mempoolResult struct {
 	Allowed      bool   `json:"allowed"`
+	VSize        int    `json:"vsize"`
 	RejectReason string `json:"reject-reason"`
 }
 
@@ -224,8 +225,14 @@ func TestIntegrationAssembledBatchConfirmsOnRegtest(t *testing.T) {
 	res := testAccept(t, node, signedCancel)
 	require.True(t, res.Allowed, "cancel_b: %s", res.RejectReason)
 
+	// the size the batch predicts is the one Core measures
+	predicted, predictedCancel, err := decoded.SignedVSize()
+	require.NoError(t, err)
+	require.Equal(t, predictedCancel, res.VSize, "cancel_b vsize")
+
 	res = testAccept(t, node, signed)
 	require.True(t, res.Allowed, "b: %s", res.RejectReason)
+	require.Equal(t, predicted, res.VSize, "b vsize")
 
 	var sent string
 
