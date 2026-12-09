@@ -47,8 +47,8 @@ type BridgingTxDto struct {
 	// FeeRate is the Bitcoin fee rate in sat/vB. When zero the provider's estimate for
 	// ConfTarget blocks is used.
 	FeeRate provider.FeeRate
-	// MaxFeeRate is the highest FeeRate (given or estimated) accepted, in sat/vB;
-	// provider.DefaultMaxFeeRate when zero.
+	// MaxFeeRate is the highest fee rate the transaction may use (given or estimated, after the
+	// txbuilder.MinFeeRate floor), in sat/vB; provider.DefaultMaxFeeRate when zero.
 	MaxFeeRate provider.FeeRate
 	// ConfTarget is the target of the fee estimate in blocks; DefaultConfTarget when zero.
 	ConfTarget int

@@ -461,6 +461,21 @@ func TestBuildFeeRateLimits(t *testing.T) {
 	_, err = build(20_000, 30_000)
 	require.NoError(t, err)
 
+	// The maximum applies to the rate actually used, after the MinFeeRate floor: a rate below
+	// the floor is raised to it, so a maximum below the floor admits no transaction at all.
+	for _, tc := range []struct{ rate, maxRate provider.FeeRate }{
+		{0.2, 0.5}, {0, 0.5}, {0.9, 0.99}, {0.5, 0.5},
+	} {
+		res, err = build(tc.rate, tc.maxRate)
+		require.ErrorIs(t, err, txbuilder.ErrFeeRateTooHigh, "rate %v, maximum %v", tc.rate, tc.maxRate)
+		require.Nil(t, res)
+	}
+
+	// A maximum at the floor admits a rate below it, which is raised to the floor.
+	res, err = build(0.2, txbuilder.MinFeeRate)
+	require.NoError(t, err)
+	require.EqualValues(t, 141, res.Fee)
+
 	// A maximum that would overflow the fee arithmetic is refused as well.
 	_, err = build(1e17, 1e18)
 	require.ErrorIs(t, err, txbuilder.ErrFeeRateTooHigh)

@@ -58,8 +58,9 @@ type Params struct {
 	ChangeScript []byte
 	// FeeRate is the rate in sat/vB; MinFeeRate is used when it is lower.
 	FeeRate provider.FeeRate
-	// MaxFeeRate is the highest FeeRate Build accepts, so that a wrong or hostile estimate
-	// cannot drain the inputs into the fee. provider.DefaultMaxFeeRate when zero.
+	// MaxFeeRate is the highest rate Build uses, so that a wrong or hostile estimate cannot
+	// drain the inputs into the fee. It bounds the rate after the MinFeeRate floor, so a
+	// maximum below MinFeeRate refuses every transaction. provider.DefaultMaxFeeRate when zero.
 	MaxFeeRate provider.FeeRate
 }
 
@@ -202,8 +203,11 @@ func validate(p Params) error {
 		maxRate = provider.DefaultMaxFeeRate
 	}
 
-	if p.FeeRate > maxRate {
-		return fmt.Errorf("%w: %v sat/vB, maximum %v", ErrFeeRateTooHigh, float64(p.FeeRate), float64(maxRate))
+	// Compare the rate Build uses, after the MinFeeRate floor, so that the maximum holds for the
+	// transaction itself: a maximum below the floor admits nothing.
+	if rate := max(p.FeeRate, MinFeeRate); rate > maxRate {
+		return fmt.Errorf("%w: %v sat/vB (at least %v), maximum %v", ErrFeeRateTooHigh,
+			float64(rate), float64(MinFeeRate), float64(maxRate))
 	}
 
 	if len(p.Outputs) > MaxStandardVSize/OutputVSize(nil) {
