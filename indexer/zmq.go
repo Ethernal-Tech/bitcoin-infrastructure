@@ -138,6 +138,17 @@ func reconnectDelay(current time.Duration, stableSession bool) (wait, next time.
 	return current, min(current*2, zmqMaxReconnect)
 }
 
+// logCause returns the error without the endpoint a *net.OpError carries (dial tcp host:port: ...),
+// which is configuration and may hold something private.
+func logCause(err error) error {
+	var opErr *net.OpError
+	if errors.As(err, &opErr) && opErr.Err != nil {
+		return opErr.Err
+	}
+
+	return err
+}
+
 func (t *ZMQHashBlockTrigger) run() {
 	defer t.wg.Done()
 
@@ -158,7 +169,7 @@ func (t *ZMQHashBlockTrigger) run() {
 
 		wait, delay = reconnectDelay(delay, connected && time.Since(started) >= zmqStableSession)
 
-		t.logger.Warn("ZMQ hashblock subscription lost, reconnecting", "delay", wait, "error", err)
+		t.logger.Warn("ZMQ hashblock subscription lost, reconnecting", "delay", wait, "error", logCause(err))
 
 		resetTimer(timer, wait)
 

@@ -1,6 +1,7 @@
 package indexer_test
 
 import (
+	"context"
 	"testing"
 	"time"
 
@@ -93,14 +94,9 @@ func TestBlockIndexer_SpendsDoNotDependOnReportedPrevoutScripts(t *testing.T) {
 	lying := coin{outpoint: depCoin.outpoint, out: wire.NewTxOut(50_000, foreign)}
 	spend, _ := payTx(t, []coin{lying}, wire.NewTxOut(40_000, foreign))
 
-	// ... and our script for the prevout of a spend of something that is not ours.
-	other := freshCoin(9_000)
-	other.out = wire.NewTxOut(9_000, script)
-	notOurs, _ := payTx(t, []coin{other}, wire.NewTxOut(5_000, foreign))
-
 	chain.mine(t)
 	chain.mine(t, dep)
-	chain.mine(t, spend, notOurs)
+	chain.mine(t, spend)
 
 	for range 3 {
 		chain.mine(t)
@@ -112,10 +108,70 @@ func TestBlockIndexer_SpendsDoNotDependOnReportedPrevoutScripts(t *testing.T) {
 	require.Empty(t, utxoOutpoints(t, h.db, 3), "the deposit is spent, whatever the reported script")
 	require.Equal(t, []indexer.Outpoint{{TxID: depCoin.outpoint.Hash, Vout: depCoin.outpoint.Index}},
 		utxoOutpoints(t, h.db, 2))
-	require.Equal(t, []indexer.Hash{dep.Txid, spend.Txid}, outboxTxids(t, h.db), "the second spend is not ours")
+	require.Equal(t, []indexer.Hash{dep.Txid, spend.Txid}, outboxTxids(t, h.db))
+}
 
-	_, err := h.db.GetTx(notOurs.Txid)
-	require.ErrorIs(t, err, indexer.ErrNotFound)
+// A coin at an address of interest that the indexer never saw created (it predates the start
+// height) must stop the indexer: the UTXO set would have a hole.
+func TestBlockIndexer_CoinOfInterestBeforeTheStartHeightIsFatal(t *testing.T) {
+	t.Parallel()
+
+	addr, script := testAddress(t, 1)
+	chain := newFakeChain(t)
+
+	dep, depCoin := deposit(t, script, 50_000)
+	spend, _ := payTx(t, []coin{depCoin}, wire.NewTxOut(40_000, script))
+
+	chain.mine(t)
+	chain.mine(t)
+	chain.mine(t, dep) // 3: before the start height
+	chain.mine(t)
+	chain.mine(t)
+	chain.mine(t, spend) // 6
+
+	for range 3 {
+		chain.mine(t)
+	}
+
+	cfg := testConfig(addr)
+	cfg.StartHeight = 5
+
+	h := start(t, chain, cfg, dbPath(t))
+
+	select {
+	case err := <-h.syncer.ErrorCh():
+		require.ErrorIs(t, err, indexer.ErrBlockIndexerFatal)
+		require.ErrorIs(t, err, indexer.ErrStartHeightTooHigh)
+	case <-time.After(10 * time.Second):
+		require.FailNow(t, "a coin of interest before the start height was not detected")
+	}
+
+	// Block 5 was stored, the block that spends the old coin was not.
+	point, err := h.db.GetLatestConfirmedPoint()
+	require.NoError(t, err)
+	require.EqualValues(t, 5, point.Height)
+}
+
+// A prevout script that claims to be ours for a coin of a transaction of the same block is fine.
+func TestBlockIndexer_CoinCreatedInTheSameBlockIsNotAHole(t *testing.T) {
+	t.Parallel()
+
+	addr, script := testAddress(t, 1)
+	chain := newFakeChain(t)
+
+	dep, depCoin := deposit(t, script, 50_000)
+	spend, _ := payTx(t, []coin{depCoin}, wire.NewTxOut(40_000, script))
+
+	chain.mine(t)
+	chain.mine(t, dep, spend)
+
+	for range 3 {
+		chain.mine(t)
+	}
+
+	h := start(t, chain, testConfig(addr), dbPath(t))
+	waitConfirmed(t, h.db, 3)
+	requireNoFatal(t, h)
 }
 
 func TestBlockIndexer_ConfirmationDepthBounds(t *testing.T) {
@@ -283,10 +339,32 @@ func TestBlockIndexer_HandlerRunsOutsideTheLock(t *testing.T) {
 	}
 }
 
-func TestBlockSyncer_PersistentMissingPrevoutsIsEscalatedOnce(t *testing.T) {
-	t.Parallel()
+func expectAlert(t *testing.T, h *harness) {
+	t.Helper()
 
-	addr, _ := testAddress(t, 1)
+	select {
+	case err := <-h.syncer.AlertCh():
+		require.ErrorIs(t, err, indexer.ErrPersistentPrevoutsUnavailable)
+		require.ErrorIs(t, err, provider.ErrPrevoutsUnavailable)
+		require.NotErrorIs(t, err, indexer.ErrBlockIndexerFatal, "an alert, not a stop")
+	case <-time.After(10 * time.Second):
+		require.FailNow(t, "no escalation")
+	}
+}
+
+func requireNoAlert(t *testing.T, h *harness) {
+	t.Helper()
+
+	select {
+	case err := <-h.syncer.AlertCh():
+		require.FailNow(t, "unexpected alert", "%v", err)
+	default:
+	}
+}
+
+func prevoutFailureChain(t *testing.T, flaky bool) *fakeChain {
+	t.Helper()
+
 	chain := newFakeChain(t)
 
 	for range 4 {
@@ -294,30 +372,54 @@ func TestBlockSyncer_PersistentMissingPrevoutsIsEscalatedOnce(t *testing.T) {
 	}
 
 	chain.setMissingPrevouts(true)
+	chain.setFlaky(flaky)
+
+	return chain
+}
+
+func TestBlockSyncer_PersistentMissingPrevoutsIsAlertedOnAlertChOnly(t *testing.T) {
+	t.Parallel()
+
+	addr, _ := testAddress(t, 1)
+	chain := prevoutFailureChain(t, false)
 
 	h := startCustom(t, chain, testConfig(addr),
 		indexer.BlockSyncerConfig{PollInterval: 2 * time.Millisecond, PrevoutFailureThreshold: 3}, dbPath(t), nil, nil)
 
-	select {
-	case err := <-h.syncer.ErrorCh():
-		require.ErrorIs(t, err, indexer.ErrPersistentPrevoutsUnavailable)
-		require.ErrorIs(t, err, provider.ErrPrevoutsUnavailable)
-		require.NotErrorIs(t, err, indexer.ErrBlockIndexerFatal, "an alert, not a stop")
-	case <-time.After(10 * time.Second):
-		require.FailNow(t, "no escalation")
-	}
+	expectAlert(t, h)
 
-	// Once per streak, and the syncer goes on: it recovers when the node can serve the prevouts.
-	time.Sleep(50 * time.Millisecond)
+	// Once per streak; the syncer goes on and ErrorCh stays silent (it is for fatal errors).
+	fetches := chain.blockFetches()
+
+	require.Eventually(t, func() bool { return chain.blockFetches() > fetches+10 }, 10*time.Second, time.Millisecond)
+	requireNoAlert(t, h)
 
 	select {
 	case err := <-h.syncer.ErrorCh():
-		require.FailNow(t, "escalated again", "%v", err)
+		require.FailNow(t, "the alert reached ErrorCh", "%v", err)
 	default:
 	}
 
+	// It recovers when the node can serve the prevouts, and a new streak alerts again.
 	chain.setMissingPrevouts(false)
 	waitConfirmed(t, h.db, 2) // tip 4
+
+	chain.setMissingPrevouts(true)
+	chain.mine(t)
+
+	expectAlert(t, h)
+}
+
+func TestBlockSyncer_TransientErrorsDoNotHideAPersistentPrevoutProblem(t *testing.T) {
+	t.Parallel()
+
+	addr, _ := testAddress(t, 1)
+	chain := prevoutFailureChain(t, true) // every second pass fails for an unrelated reason
+
+	h := startCustom(t, chain, testConfig(addr),
+		indexer.BlockSyncerConfig{PollInterval: 2 * time.Millisecond, PrevoutFailureThreshold: 3}, dbPath(t), nil, nil)
+
+	expectAlert(t, h)
 }
 
 func TestBlockSyncer_TriggersAreRateLimited(t *testing.T) {
@@ -327,23 +429,55 @@ func TestBlockSyncer_TriggersAreRateLimited(t *testing.T) {
 	chain := newFakeChain(t)
 	trigger := &manualTrigger{ch: make(chan struct{}, 1)}
 
-	_ = startCustom(t, chain, testConfig(addr),
-		indexer.BlockSyncerConfig{PollInterval: time.Hour, MinTriggerInterval: 400 * time.Millisecond}, dbPath(t), nil, trigger)
+	// The wait between trigger-started passes is replaced by one the test controls, so nothing
+	// here depends on timing.
+	waits := make(chan time.Duration, 4)
+	release := make(chan struct{})
 
-	require.Eventually(t, func() bool { return chain.bestHashCalls() == 1 }, 5*time.Second, time.Millisecond)
+	db := openDB(t, dbPath(t))
 
-	// A burst of triggers right after the first pass: only one more pass, and not before the interval.
-	for range 3 {
+	t.Cleanup(func() { _ = db.Close() })
+
+	idx, err := indexer.NewBlockIndexer(testConfig(addr), db, nil, nil)
+	require.NoError(t, err)
+
+	const minInterval = time.Hour
+
+	syncer := indexer.NewBlockSyncer(chain, idx,
+		indexer.BlockSyncerConfig{PollInterval: time.Hour, MinTriggerInterval: minInterval}, trigger, nil)
+	indexer.SetThrottle(syncer, func(ctx context.Context, d time.Duration) bool {
+		waits <- d
+
 		select {
-		case trigger.ch <- struct{}{}:
-		default:
+		case <-release:
+			return true
+		case <-ctx.Done():
+			return false
 		}
+	})
 
-		time.Sleep(5 * time.Millisecond)
+	require.NoError(t, syncer.Sync())
+	t.Cleanup(func() { _ = syncer.Close() })
+
+	require.Eventually(t, func() bool { return chain.bestHashCalls() == 1 }, 10*time.Second, time.Millisecond)
+
+	trigger.ch <- struct{}{}
+
+	// The syncer asks to wait for (nearly) the whole minimum interval...
+	select {
+	case d := <-waits:
+		require.Positive(t, d)
+		require.LessOrEqual(t, d, minInterval)
+		require.Greater(t, d, minInterval-time.Minute)
+	case <-time.After(10 * time.Second):
+		require.FailNow(t, "the trigger-started pass was not throttled")
 	}
 
-	time.Sleep(100 * time.Millisecond)
-	require.Equal(t, 1, chain.bestHashCalls(), "a trigger must not start a pass within the minimum interval")
+	// ... and while it waits no pass runs, however many triggers come: the syncer is blocked in
+	// the wait, so this cannot depend on timing.
+	require.Equal(t, 1, chain.bestHashCalls())
 
-	require.Eventually(t, func() bool { return chain.bestHashCalls() >= 2 }, 5*time.Second, 5*time.Millisecond)
+	// Once the wait is over the pass runs.
+	close(release)
+	require.Eventually(t, func() bool { return chain.bestHashCalls() == 2 }, 10*time.Second, time.Millisecond)
 }

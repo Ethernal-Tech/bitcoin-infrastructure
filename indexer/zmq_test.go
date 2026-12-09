@@ -5,9 +5,12 @@ import (
 	"encoding/binary"
 	"io"
 	"net"
+	"strings"
+	"sync"
 	"testing"
 	"time"
 
+	"github.com/hashicorp/go-hclog"
 	"github.com/stretchr/testify/require"
 
 	"github.com/Ethernal-Tech/bitcoin-infrastructure/indexer"
@@ -297,4 +300,47 @@ func TestZMQHashBlockTrigger_UnreachableEndpointIsNotFatal(t *testing.T) {
 
 	expectNoNotification(t, trigger)
 	require.NoError(t, trigger.Close())
+}
+
+type syncBuffer struct {
+	mu  sync.Mutex
+	buf bytes.Buffer
+}
+
+func (b *syncBuffer) Write(p []byte) (int, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+
+	return b.buf.Write(p)
+}
+
+func (b *syncBuffer) String() string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+
+	return b.buf.String()
+}
+
+func TestZMQHashBlockTrigger_DialErrorsAreLoggedWithoutTheEndpoint(t *testing.T) {
+	t.Parallel()
+
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+
+	address := listener.Addr().String()
+	require.NoError(t, listener.Close()) // nothing listens there any more
+
+	out := &syncBuffer{}
+	logger := hclog.New(&hclog.LoggerOptions{Output: out, Level: hclog.Warn})
+
+	trigger, err := indexer.NewZMQHashBlockTrigger("tcp://"+address, logger)
+	require.NoError(t, err)
+
+	t.Cleanup(func() { _ = trigger.Close() })
+
+	require.Eventually(t, func() bool { return strings.Contains(out.String(), "reconnecting") },
+		10*time.Second, 5*time.Millisecond)
+
+	require.NotContains(t, out.String(), address, "the log must not repeat the configured endpoint")
+	require.Contains(t, out.String(), "refused")
 }

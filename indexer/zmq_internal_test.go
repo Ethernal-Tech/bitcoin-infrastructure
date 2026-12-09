@@ -204,3 +204,29 @@ func TestReconnectDelay_StartsOverOnlyAfterAStableSession(t *testing.T) {
 
 	require.Greater(t, zmqStableSession, time.Second)
 }
+
+func TestReadMessages_AcceptsExactlyTheMaximumNumberOfFrames(t *testing.T) {
+	t.Parallel()
+
+	message := func(frames int) []byte {
+		out := frame(zmtpFlagMore, []byte(zmqTopicHashBlock))
+
+		for range frames - 2 {
+			out = append(out, frame(zmtpFlagMore, []byte("x"))...)
+		}
+
+		return append(out, frame(0, []byte("y"))...)
+	}
+
+	trigger := newTestTrigger()
+	require.Error(t, trigger.readMessages(bytes.NewReader(message(zmqMaxFrames)), nil)) // EOF after the message
+
+	select {
+	case <-trigger.ch:
+	default:
+		require.FailNow(t, "a message of exactly the maximum number of frames was refused")
+	}
+
+	err := newTestTrigger().readMessages(bytes.NewReader(message(zmqMaxFrames+1)), nil)
+	require.ErrorContains(t, err, "too many frames")
+}

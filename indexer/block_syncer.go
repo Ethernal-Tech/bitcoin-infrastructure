@@ -29,7 +29,7 @@ const (
 	DefaultPrevoutFailureThreshold = 5
 )
 
-// ErrPersistentPrevoutsUnavailable is sent on ErrorCh (together with provider.ErrPrevoutsUnavailable)
+// ErrPersistentPrevoutsUnavailable is sent on AlertCh (together with provider.ErrPrevoutsUnavailable)
 // once, when the node has failed to provide the prevouts of a block on many passes in a row; it
 // usually means a pruned node without undo data for that block. It is not fatal: the syncer keeps
 // retrying and stores nothing, so an operator needs to give it a node that has the data.
@@ -53,7 +53,9 @@ type BlockSyncerConfig struct {
 	// starts them. Default 1s.
 	MinTriggerInterval time.Duration `json:"minTriggerInterval"`
 	// PrevoutFailureThreshold is the number of consecutive failed passes for want of prevouts
-	// after which ErrPersistentPrevoutsUnavailable is sent on ErrorCh. Default 5.
+	// after which ErrPersistentPrevoutsUnavailable is sent on AlertCh. Default 5. The count is per
+	// position (the block the syncer is at) and is reset only when the position changes or a pass
+	// succeeds, so unrelated transient errors in between do not hide a persistent problem.
 	PrevoutFailureThreshold int `json:"prevoutFailureThreshold"`
 }
 
@@ -80,6 +82,10 @@ type BlockSyncer struct {
 	wg     sync.WaitGroup
 	once   sync.Once
 	errCh  chan error
+	alerts chan error
+
+	// throttle waits d (false when ctx is done first); tests replace it.
+	throttle func(ctx context.Context, d time.Duration) bool
 }
 
 var (
@@ -112,21 +118,30 @@ func NewBlockSyncer(
 	ctx, cancel := context.WithCancel(context.Background())
 
 	return &BlockSyncer{
-		source:  source,
-		handler: handler,
-		trigger: trigger,
-		config:  config,
-		logger:  logger,
-		ctx:     ctx,
-		cancel:  cancel,
-		errCh:   make(chan error, 1),
+		source:   source,
+		handler:  handler,
+		trigger:  trigger,
+		config:   config,
+		logger:   logger,
+		ctx:      ctx,
+		cancel:   cancel,
+		errCh:    make(chan error, 1),
+		alerts:   make(chan error, 1),
+		throttle: sleepContext,
 	}
 }
 
-// ErrorCh delivers the fatal error that stopped the syncer (errors.Is(err, ErrBlockIndexerFatal)),
-// and the non-fatal ErrPersistentPrevoutsUnavailable alert. Only the newest undelivered error is kept.
+// ErrorCh delivers only the fatal error that stopped the syncer (errors.Is(err,
+// ErrBlockIndexerFatal)).
 func (s *BlockSyncer) ErrorCh() <-chan error {
 	return s.errCh
+}
+
+// AlertCh delivers non-fatal alerts, today ErrPersistentPrevoutsUnavailable, once per streak. The
+// syncer goes on after sending one. The channel is buffered and sends never block: when nobody
+// reads, the oldest alert is dropped for the newest.
+func (s *BlockSyncer) AlertCh() <-chan error {
+	return s.alerts
 }
 
 // Sync resets the handler and starts following the chain in the background. It returns once
@@ -163,17 +178,30 @@ func (s *BlockSyncer) GetBlock(header BlockHeader) (*provider.Block, error) {
 	return s.source.GetBlock(s.ctx, header.Hash)
 }
 
-// emit puts err on ErrorCh, replacing an error nobody has read yet.
-func (s *BlockSyncer) emit(err error) {
+// sleepContext waits d and reports whether it was not cut short by ctx.
+func sleepContext(ctx context.Context, d time.Duration) bool {
+	timer := time.NewTimer(d)
+	defer timer.Stop()
+
+	select {
+	case <-ctx.Done():
+		return false
+	case <-timer.C:
+		return true
+	}
+}
+
+// alert puts err on AlertCh, dropping the oldest unread alert when the buffer is full.
+func (s *BlockSyncer) alert(err error) {
 	for {
 		select {
-		case s.errCh <- err:
+		case s.alerts <- err:
 			return
 		default:
 		}
 
 		select {
-		case _, ok := <-s.errCh:
+		case _, ok := <-s.alerts: // drop the oldest
 			_ = ok
 		default:
 		}
@@ -215,11 +243,11 @@ func (s *BlockSyncer) run() {
 
 		switch {
 		case err == nil:
-			retries, prevoutFails = 0, 0
+			retries, prevoutFails, failedAt = 0, 0, -2
 		case errors.Is(err, ErrBlockIndexerFatal):
 			s.logger.Error("Block syncer stopped", "error", err)
 
-			s.emit(err)
+			s.errCh <- err
 
 			return
 		case s.ctx.Err() != nil:
@@ -232,7 +260,7 @@ func (s *BlockSyncer) run() {
 			retries = 0
 
 			if errors.Is(err, provider.ErrPrevoutsUnavailable) {
-				if s.last.Height != failedAt {
+				if s.last.Height != failedAt { // a new position starts a new streak
 					prevoutFails = 0
 				}
 
@@ -242,10 +270,8 @@ func (s *BlockSyncer) run() {
 				if prevoutFails == s.config.PrevoutFailureThreshold {
 					s.logger.Error("The node keeps failing to provide block prevouts; nothing is stored",
 						"after", s.last.String(), "passes", prevoutFails, "error", err)
-					s.emit(fmt.Errorf("%w: %w", ErrPersistentPrevoutsUnavailable, err))
+					s.alert(fmt.Errorf("%w: %w", ErrPersistentPrevoutsUnavailable, err))
 				}
-			} else {
-				prevoutFails = 0
 			}
 
 			s.logger.Warn("Sync pass failed, retrying", "error", err)
@@ -259,14 +285,8 @@ func (s *BlockSyncer) run() {
 		case <-timer.C:
 		case <-notifications:
 			// Keep the passes a trigger starts at least MinTriggerInterval apart.
-			if wait := s.config.MinTriggerInterval - time.Since(passStart); wait > 0 {
-				resetTimer(timer, wait)
-
-				select {
-				case <-s.ctx.Done():
-					return
-				case <-timer.C:
-				}
+			if wait := s.config.MinTriggerInterval - time.Since(passStart); wait > 0 && !s.throttle(s.ctx, wait) {
+				return
 			}
 		}
 	}

@@ -69,6 +69,8 @@ type fakeChain struct {
 	hiddenAbove int64
 	getBlockCnt int
 	bestCnt     int
+	// flaky makes every second GetBestBlockHash fail, a transient node error.
+	flaky bool
 }
 
 var _ indexer.ChainSource = (*fakeChain)(nil)
@@ -171,6 +173,13 @@ func (c *fakeChain) setMissingPrevouts(missing bool) {
 	c.missingPrevouts = missing
 }
 
+func (c *fakeChain) setFlaky(flaky bool) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+
+	c.flaky = flaky
+}
+
 func (c *fakeChain) blockFetches() int {
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -197,6 +206,10 @@ func (c *fakeChain) GetBestBlockHash(context.Context) (chainhash.Hash, error) {
 	defer c.mu.Unlock()
 
 	c.bestCnt++
+
+	if c.flaky && c.bestCnt%2 == 0 {
+		return chainhash.Hash{}, errors.New("transient node error")
+	}
 
 	return c.best[c.visibleTip()], nil
 }
