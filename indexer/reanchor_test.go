@@ -340,3 +340,130 @@ func TestBlockIndexer_PinnedStartHashMakesAReAnchorFatal(t *testing.T) {
 
 	// Without a pin the same call re-anchors (see TestBlockIndexer_RepeatedAnchorReorgsBeforeAnyConfirmation).
 }
+
+func headerAt(t *testing.T, chain *fakeChain, height int64) indexer.BlockHeader {
+	t.Helper()
+
+	hash, err := chain.GetBlockHash(t.Context(), height)
+	require.NoError(t, err)
+
+	header, err := chain.GetBlockHeader(t.Context(), hash)
+	require.NoError(t, err)
+	require.NotNil(t, header.PrevHash)
+
+	return indexer.BlockHeader{Height: height, Hash: hash, PrevHash: *header.PrevHash, Time: header.Time}
+}
+
+func newDirectIndexer(t *testing.T, startHeight int64) (*indexer.BlockIndexer, indexer.Database, string) {
+	t.Helper()
+
+	addr, _ := testAddress(t, 1)
+	db := openDB(t, dbPath(t))
+
+	t.Cleanup(func() { _ = db.Close() })
+
+	cfg := testConfig(addr)
+	cfg.StartHeight = startHeight
+
+	idx, err := indexer.NewBlockIndexer(cfg, db, nil, nil)
+	require.NoError(t, err)
+
+	_, err = idx.Reset()
+	require.NoError(t, err)
+
+	return idx, db, addr
+}
+
+// The anchor is replaced twice before anything is confirmed (X, X', X”): the indexer keeps
+// running and confirms the final chain only.
+func TestBlockIndexer_RepeatedAnchorReorgsBeforeAnyConfirmation(t *testing.T) {
+	t.Parallel()
+
+	chain := newFakeChain(t)
+
+	for range 4 {
+		chain.mine(t)
+	}
+
+	idx, db, _ := newDirectIndexer(t, 3) // anchor 2, depth 3
+	retriever := retrieverOf(chain)
+
+	require.NoError(t, idx.RollForward(headerAt(t, chain, 3), retriever))
+	require.NoError(t, idx.RollForward(headerAt(t, chain, 4), retriever))
+
+	for round := range 2 { // X -> X', then X' -> X'': the second one is the re-anchor path
+		chain.reorg(t, int(chain.tipHeight())-1) // everything above height 1 is replaced, one block longer
+
+		require.NoError(t, idx.RollBackward(indexer.BlockPoint{Height: 2, Hash: headerAt(t, chain, 2).Hash}),
+			"round %d", round)
+
+		// Only two blocks of the new chain are delivered, so nothing is confirmed yet (depth 3).
+		for height := int64(3); height <= 4; height++ {
+			require.NoError(t, idx.RollForward(headerAt(t, chain, height), retriever), "round %d height %d", round, height)
+		}
+	}
+
+	// The rest of the final chain, and more blocks, confirm its first blocks.
+	for chain.tipHeight() < 9 {
+		chain.mine(t)
+	}
+
+	for height := int64(5); height <= chain.tipHeight(); height++ {
+		require.NoError(t, idx.RollForward(headerAt(t, chain, height), retriever))
+	}
+
+	point, err := db.GetLatestConfirmedPoint()
+	require.NoError(t, err)
+	require.NotNil(t, point)
+
+	for height := int64(3); height <= point.Height; height++ {
+		want, err := chain.GetBlockHash(t.Context(), height)
+		require.NoError(t, err)
+
+		got, err := db.GetBlockHash(height)
+		require.NoError(t, err)
+		require.Equal(t, want, got, "only blocks of the final chain, height %d", height)
+	}
+}
+
+// A roll back to the anchor point whose hash the indexer knows is a no-op that drops the queue;
+// to an anchor whose hash it does not know yet it fills the hash in, so the next block's parent
+// is checked.
+func TestBlockIndexer_RollBackwardToTheAnchorPoint(t *testing.T) {
+	t.Parallel()
+
+	chain := newFakeChain(t)
+
+	for range 6 {
+		chain.mine(t)
+	}
+
+	idx, db, _ := newDirectIndexer(t, 3)
+	retriever := retrieverOf(chain)
+	anchor := indexer.BlockPoint{Height: 2, Hash: headerAt(t, chain, 2).Hash}
+
+	// The hash is unknown after Reset: the roll back fills it in...
+	require.NoError(t, idx.RollBackward(anchor))
+
+	// ... which the parent check of the next block shows.
+	wrongParent := headerAt(t, chain, 3)
+	wrongParent.PrevHash = indexer.Hash{0xEE}
+	require.ErrorIs(t, idx.RollForward(wrongParent, retriever), indexer.ErrNotContiguous)
+
+	// With the hash known, a roll back to the same point is a no-op that drops the queue.
+	require.NoError(t, idx.RollForward(headerAt(t, chain, 3), retriever))
+	require.NoError(t, idx.RollForward(headerAt(t, chain, 4), retriever))
+	require.NoError(t, idx.RollBackward(anchor))
+
+	// The queue is gone: block 3 can be delivered again, and block 5 cannot be delivered first.
+	require.ErrorIs(t, idx.RollForward(headerAt(t, chain, 5), retriever), indexer.ErrNotContiguous)
+
+	for height := int64(3); height <= 6; height++ {
+		require.NoError(t, idx.RollForward(headerAt(t, chain, height), retriever))
+	}
+
+	// Block 3 is confirmed with the 3rd block above it.
+	point, err := db.GetLatestConfirmedPoint()
+	require.NoError(t, err)
+	require.EqualValues(t, 4, point.Height)
+}
