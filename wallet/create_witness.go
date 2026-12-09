@@ -1,9 +1,6 @@
 package wallet
 
-import (
-	"errors"
-	"fmt"
-)
+import "fmt"
 
 // CreateTxWitness signs a batch for one validator. It computes every BIP341 sighash itself from
 // the batch (SIGHASH_DEFAULT, script path, the leaf hash of the group's script) and signs each
@@ -11,7 +8,13 @@ import (
 //
 // It returns the payment witness, signed with the multisig key over the bridging inputs of b,
 // and the fee witness, signed with the fee key over the fee inputs of b and every input of
-// cancel_b. The two keys must be in the bridging and the fee script of the batch.
+// cancel_b. The two keys must be in the bridging and the fee script of the batch (otherwise the
+// error wraps ErrKeyNotInScript).
+//
+// The signature commits to everything in the batch, outputs included. Sign only a batch the
+// caller built itself from its own view of the chain, or a record whose bytes equal, byte for
+// byte, the record the caller built (EncodeBatch of its own batch). Signing a record received
+// from another party without that comparison signs whatever the sender chose to pay out.
 func CreateTxWitness(batch *Batch, signer *Wallet) (payment, fee *BitcoinKeyWitness, err error) {
 	if err := signer.validate(); err != nil {
 		return nil, nil, err
@@ -35,7 +38,7 @@ func CreateTxWitness(batch *Batch, signer *Wallet) (payment, fee *BitcoinKeyWitn
 
 func (h *batchHashers) sign(key *Key, group InputGroup) (*BitcoinKeyWitness, error) {
 	if h.batch.scriptOf(group).KeyIndex(key.PublicKey()) < 0 {
-		return nil, errors.New("the key is not in the " + groupName(group) + " script of the batch")
+		return nil, fmt.Errorf("%w: the %s script of the batch", ErrKeyNotInScript, groupName(group))
 	}
 
 	indexes := h.groupIndexes(group)

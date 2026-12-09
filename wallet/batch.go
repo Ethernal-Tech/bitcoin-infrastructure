@@ -73,7 +73,13 @@ type Batch struct {
 }
 
 // TxHash returns the txid of b, which is the identity of the batch.
+// A nil Batch, or one without Tx, has no identity: TxHash returns the zero hash for it rather
+// than panicking (Validate reports the problem).
 func (b *Batch) TxHash() chainhash.Hash {
+	if b == nil || b.Tx == nil {
+		return chainhash.Hash{}
+	}
+
 	return b.Tx.TxHash()
 }
 
@@ -132,10 +138,40 @@ func (b *Batch) Validate() error {
 	}
 
 	if b.Cancel == nil {
-		return nil
+		return b.validateSignable()
 	}
 
-	return b.validateCancel()
+	if err := b.validateCancel(); err != nil {
+		return err
+	}
+
+	return b.validateSignable()
+}
+
+// validateSignable requires that a key can sign its whole group in one witness: the entries of
+// a witness are capped at MaxWitnessSignatures. The fee group counts b's fee inputs and every
+// input of cancel_b.
+func (b *Batch) validateSignable() error {
+	bridging, fee := 0, 0
+
+	for _, g := range b.Groups {
+		if g == GroupFee {
+			fee++
+		} else {
+			bridging++
+		}
+	}
+
+	if b.Cancel != nil {
+		fee += len(b.Cancel.TxIn)
+	}
+
+	if bridging > MaxWitnessSignatures || fee > MaxWitnessSignatures {
+		return fmt.Errorf("%w: a witness would need %d bridging or %d fee signatures, the maximum is %d",
+			ErrInvalidBatch, bridging, fee, MaxWitnessSignatures)
+	}
+
+	return nil
 }
 
 func (b *Batch) validateCancel() error {
@@ -144,6 +180,10 @@ func (b *Batch) validateCancel() error {
 	}
 
 	feeInputs := b.feeInputIndexes()
+	if len(feeInputs) == 0 {
+		return fmt.Errorf("%w: cancel_b requires at least one fee input in b", ErrInvalidBatch)
+	}
+
 	if len(b.Cancel.TxIn) != len(feeInputs) {
 		return fmt.Errorf("%w: cancel_b has %d inputs, b has %d fee inputs",
 			ErrInvalidBatch, len(b.Cancel.TxIn), len(feeInputs))
@@ -200,9 +240,12 @@ func validateBatchTx(tx *wire.MsgTx, name string) error {
 }
 
 func validateBatchScripts(bridge, fee *MultiATaprootScript) error {
-	for name, s := range map[string]*MultiATaprootScript{"bridging": bridge, "fee": fee} {
-		if s == nil || s.N() == 0 || s.K() > maxLeafK {
-			return fmt.Errorf("%w: missing or unsupported %s script", ErrInvalidBatch, name)
+	for _, c := range []struct {
+		name   string
+		script *MultiATaprootScript
+	}{{"bridging", bridge}, {"fee", fee}} {
+		if c.script == nil || c.script.N() == 0 || c.script.K() > maxLeafK {
+			return fmt.Errorf("%w: missing or unsupported %s script", ErrInvalidBatch, c.name)
 		}
 	}
 
@@ -271,6 +314,11 @@ func EncodeBatch(batch *Batch) ([]byte, error) {
 // version byte, canonical CompactSize values, sizes bounded before anything is allocated, both
 // scriptPubKeys equal to the P2TR output of their leaf, and no byte after the record. It
 // returns an error wrapping ErrInvalidBatch for any malformed input and never panics.
+//
+// DecodeBatch ends with Validate, so decoder and encoder accept the same batches. Validate has
+// two rules beyond the byte-level format, both deliberate: no outpoint is spent twice (Bitcoin
+// rejects such a transaction anyway, and the sighash prevouts would be ambiguous), and no group
+// needs more than MaxWitnessSignatures entries in one witness (it could not be signed).
 func DecodeBatch(data []byte) (*Batch, error) {
 	r := &recordReader{data: data}
 

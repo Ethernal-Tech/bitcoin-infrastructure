@@ -12,6 +12,10 @@ import (
 // ErrInvalidWitness is wrapped by every error of a malformed or non-verifying BitcoinKeyWitness.
 var ErrInvalidWitness = errors.New("invalid witness")
 
+// ErrKeyNotInScript is wrapped by the error of signing or verifying with a key that is not in
+// the script of the group it is asked to sign.
+var ErrKeyNotInScript = errors.New("key is not in the script")
+
 const inputSignatureSize = 2 + SignatureSize
 
 // InputSignature is the signature of one input of a batch: the input's index in the combined
@@ -119,6 +123,15 @@ func DecodeBitcoinKeyWitness(data []byte) (*BitcoinKeyWitness, error) {
 //  5. every signature is a valid BIP340 signature, over the BIP341 script-path sighash of that
 //     input computed here from the batch.
 func (w *BitcoinKeyWitness) Verify(batch *Batch, registered XOnlyPubKey) error {
+	hashers, err := newBatchHashers(batch)
+	if err != nil {
+		return err
+	}
+
+	return hashers.verify(w, registered)
+}
+
+func (h *batchHashers) verify(w *BitcoinKeyWitness, registered XOnlyPubKey) error {
 	if w == nil {
 		return fmt.Errorf("%w: nil witness", ErrInvalidWitness)
 	}
@@ -127,23 +140,19 @@ func (w *BitcoinKeyWitness) Verify(batch *Batch, registered XOnlyPubKey) error {
 		return fmt.Errorf("%w: witness key is not the registered key", ErrInvalidWitness)
 	}
 
-	hashers, err := newBatchHashers(batch)
-	if err != nil {
-		return err
-	}
-
 	var group InputGroup
 
 	switch {
-	case batch.Bridge.KeyIndex(w.PubKey) >= 0:
+	case h.batch.Bridge.KeyIndex(w.PubKey) >= 0:
 		group = GroupBridging
-	case batch.Fee.KeyIndex(w.PubKey) >= 0:
+	case h.batch.Fee.KeyIndex(w.PubKey) >= 0:
 		group = GroupFee
 	default:
-		return fmt.Errorf("%w: key %s is in neither script", ErrInvalidWitness, w.PubKey)
+		return fmt.Errorf("%w: %w: %s is in neither the bridging nor the fee script",
+			ErrInvalidWitness, ErrKeyNotInScript, w.PubKey)
 	}
 
-	want := hashers.groupIndexes(group)
+	want := h.groupIndexes(group)
 
 	if len(w.Signatures) > MaxWitnessSignatures || len(w.Signatures) != len(want) {
 		return fmt.Errorf("%w: %d signatures, the %s group has %d inputs",
@@ -156,7 +165,7 @@ func (w *BitcoinKeyWitness) Verify(batch *Batch, registered XOnlyPubKey) error {
 				ErrInvalidWitness, i, s.InputIndex, want[i])
 		}
 
-		hasher, local, script := hashers.target(want[i])
+		hasher, local, script := h.target(want[i])
 
 		if err := hasher.Verify(w.PubKey, s.Signature[:], local, script); err != nil {
 			return fmt.Errorf("%w: signature %d (input %d): %w", ErrInvalidWitness, i, s.InputIndex, err)
@@ -166,20 +175,53 @@ func (w *BitcoinKeyWitness) Verify(batch *Batch, registered XOnlyPubKey) error {
 	return nil
 }
 
-// VerifyBatchWitness is the check of the Blade precompile on raw bytes: it decodes the batch
-// record and the witness and verifies the witness against the registered key.
-func VerifyBatchWitness(record, witness []byte, registered XOnlyPubKey) error {
+// BatchVerifier verifies many witnesses against one batch record. It decodes the record and
+// prepares the sighash computation once; use it instead of VerifyBatchWitness when checking
+// the witnesses of all validators. It is safe for concurrent use.
+type BatchVerifier struct {
+	hashers *batchHashers
+}
+
+// NewBatchVerifier decodes and validates the record.
+func NewBatchVerifier(record []byte) (*BatchVerifier, error) {
 	batch, err := DecodeBatch(record)
 	if err != nil {
-		return err
+		return nil, err
 	}
 
+	hashers, err := newBatchHashers(batch)
+	if err != nil {
+		return nil, err
+	}
+
+	return &BatchVerifier{hashers: hashers}, nil
+}
+
+// Batch returns the decoded batch.
+func (v *BatchVerifier) Batch() *Batch {
+	return v.hashers.batch
+}
+
+// Verify decodes the witness bytes and checks them as BitcoinKeyWitness.Verify does.
+func (v *BatchVerifier) Verify(witness []byte, registered XOnlyPubKey) error {
 	w, err := DecodeBitcoinKeyWitness(witness)
 	if err != nil {
 		return err
 	}
 
-	return w.Verify(batch, registered)
+	return v.hashers.verify(w, registered)
+}
+
+// VerifyBatchWitness is the check of the Blade precompile on raw bytes: it decodes the batch
+// record and the witness and verifies the witness against the registered key. For several
+// witnesses of one record, use NewBatchVerifier.
+func VerifyBatchWitness(record, witness []byte, registered XOnlyPubKey) error {
+	v, err := NewBatchVerifier(record)
+	if err != nil {
+		return err
+	}
+
+	return v.Verify(witness, registered)
 }
 
 func groupName(g InputGroup) string {
