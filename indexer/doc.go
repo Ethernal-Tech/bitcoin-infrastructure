@@ -44,7 +44,8 @@
 // witness data and the prevouts. The provider checks that a block hashes to its header, that the
 // transactions give the Merkle root and that fees match the prevouts; nothing here verifies proof
 // of work. BlockIndexerConfig.StartHash only pins the block at the start height, so a node on the
-// wrong chain is caught at the start. Proof of work and retarget verification is a follow-up.
+// wrong chain is caught at the start; with StartHash set, a reorg of the anchor (the block below
+// the start height) or of the start block itself is fatal, never reverted. Proof of work and retarget verification is a follow-up.
 //
 // ErrStartHeightTooHigh stops the indexer when an input spends a coin the node says is at an
 // address of interest but the indexer never saw created: either StartHeight is above that coin,
