@@ -82,10 +82,43 @@
 // open the file. The outbox is Database.GetUnprocessedConfirmedTxs and
 // MarkConfirmedTxsProcessed. See the bucket layout in indexer/db/bbolt.
 //
+// # Head view and the fee rate
+//
+// Next to the confirmed view the indexer keeps per-block fee statistics for the blocks above the
+// confirmed height (the unconfirmed queue, the "head view"), keyed by height and block hash. The
+// head view exists for the fee rate only: head blocks are never used for UTXOs, deposits, the
+// outbox or batch confirmation, and nothing but BlockFeeStats is stored for them. A head block is
+// fetched once when it joins the queue (getblock with verbosity 3) and once more when it is
+// confirmed. The statistics of a confirmed block are stored with the block, in the same database
+// transaction, and the head row of that block is dropped. RollBackward deletes the head statistics
+// above the common ancestor, and they are computed again for the blocks of the new branch; a start
+// of the indexer drops them all and the replay of the unconfirmed blocks recomputes them. A deep
+// reorg that reverts confirmed blocks also removes their statistics. With a confirmation depth of
+// 1 there is no head: the tip block is confirmed at once.
+//
+// ComputeBlockFeeStats gives the weight-weighted fee rate percentiles (10, 25, 50, 75, 90) exactly
+// as Bitcoin Core's getblockstats defines them, in sat/kvB integers: floor(fee * 4000 / weight) per
+// transaction (the coinbase is left out), so floor(percentile / 1000) is the sat/vB value
+// getblockstats reports. A block without transactions besides the coinbase has all zeros. A block
+// whose prevouts are missing gives no statistics (fail closed): the call is repeated and nothing is
+// stored. A database written before fee statistics existed opens as it is (the new buckets are
+// added); its old confirmed blocks have no statistics and GetFeeStats answers
+// ErrFeeStatsUnavailable for them.
+//
+// FeeRateSource is what the batcher calls. H_fee = roundDown(tip, HeightRoundingThreshold) -
+// TipOffset, where tip is the newest block with statistics (GetFeeTip); the base rate is the
+// 75th percentile of the block at H_fee clamped to [MinFeeRate, MaxFeeRate], all integers in
+// sat/kvB, so validators that see the same block at H_fee compute the same rate whatever height
+// they started at or whether they restarted. FeeRateSource.Reference also returns the hash of the
+// block at H_fee: the batcher must check that it is on its own best chain. IsNearRoundingBoundary
+// is the no-batch-period rule (the pattern of getNumberWithRoundingThresholdRoundDown): near a
+// boundary Reference fails with ErrNonActiveFeePeriod. A missing block, missing statistics or an
+// H_fee below the first indexed block is a typed error (ErrFeeStatsUnavailable,
+// ErrHeightNotIndexed), never a default rate. Validators that see different blocks at H_fee
+// (a reorg of that height) sign different transactions, and the missing quorum only costs time.
+//
 // # Extension points
 //
 // ConfirmedBlockHandler is called after each confirmed block with the block and its relevant
-// transactions. A head view that follows the tip (for fee statistics) is another
-// BlockSyncerHandler over the same ChainSource with a store of its own and a confirmation depth of
-// one; it shares nothing with the confirmed view and must never feed UTXOs or deposits.
+// transactions.
 package indexer

@@ -78,9 +78,9 @@ type HeadTrigger interface {
 // database object (*bbolt.BBoltDatabase), of the indexer.
 //
 // Every method sees a consistent snapshot. Heights are those of the Bitcoin chain. Only
-// confirmed blocks are stored: a block is in the store once it has ConfirmationBlockCount
-// confirmations, and a deep reorg (which only happens with DeepReorgRevert) removes blocks
-// from it.
+// confirmed blocks are stored (the fee statistics of head blocks apart, see GetFeeStats): a block
+// is in the store once it has ConfirmationBlockCount confirmations, and a deep reorg (which only
+// happens with DeepReorgRevert) removes blocks from it.
 type StorageHandler interface {
 	// GetLatestConfirmedPoint returns the highest confirmed block, or nil when none is stored.
 	GetLatestConfirmedPoint() (*BlockPoint, error)
@@ -106,6 +106,16 @@ type StorageHandler interface {
 	// GetRevertedTxs returns the transactions that deep reorgs removed and that are currently out
 	// of the chain, ordered by txid. An entry is deleted when its transaction confirms again.
 	GetRevertedTxs() ([]*RevertedTx, error)
+	// GetFeeStats returns the fee statistics of the block at height: of the confirmed block, or of
+	// the head block above it. ErrHeightNotIndexed is returned for a height below the first
+	// indexed block and ErrFeeStatsUnavailable when none are stored for the height. The head
+	// statistics are for the fee rate only; the confirmed view stays the only source of UTXOs,
+	// deposits and batch confirmations.
+	GetFeeStats(height int64) (*BlockFeeStats, error)
+	// GetFeeTip returns the newest block the fee statistics cover: the highest head block, or the
+	// latest confirmed block when there is no head block. It is nil when the store holds no
+	// statistics at all.
+	GetFeeTip() (*BlockPoint, error)
 }
 
 // Database is the storage of the indexer: the read API plus the writes of the indexer and the
@@ -124,7 +134,8 @@ type Database interface {
 	// update.ClaimedInputs must be an output of the UTXO set or created in the block
 	// (ErrStartHeightTooHigh otherwise); on any error nothing is stored.
 	ApplyConfirmedBlock(update *ConfirmedBlockUpdate) ([]*Tx, error)
-	// RevertTo removes every confirmed block above point with its transactions and UTXO changes,
+	// RevertTo removes every confirmed block above point with its transactions, UTXO changes and
+	// fee statistics, removes all head statistics,
 	// and records the removed transactions. Contract: point must be a stored block (its hash must
 	// match; reverting to the latest block is an error, as there is nothing above it), or the
 	// anchor of the store, the block below the first stored one. A revert to the anchor empties the
@@ -134,6 +145,12 @@ type Database interface {
 	// nothing changes. The caller decides whether replacing an anchor is acceptable (the
 	// BlockIndexer refuses it under a pinned start hash before it calls RevertTo).
 	RevertTo(point BlockPoint) error
+	// SaveHeadFeeStats stores the fee statistics of a head block (a block above the latest
+	// confirmed one), replacing any statistics stored for the same height.
+	SaveHeadFeeStats(stats *BlockFeeStats) error
+	// DeleteHeadFeeStatsAbove removes the head statistics above height (all of them for a height
+	// at or below the latest confirmed block).
+	DeleteHeadFeeStatsAbove(height int64) error
 	// GetUnprocessedConfirmedTxs returns up to maxCnt confirmed transactions the consumer has not
 	// marked processed, oldest first (all of them when maxCnt is 0).
 	GetUnprocessedConfirmedTxs(maxCnt int) ([]*Tx, error)

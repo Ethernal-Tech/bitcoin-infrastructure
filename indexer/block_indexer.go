@@ -211,6 +211,12 @@ func (bi *BlockIndexer) Reset() (BlockPoint, error) {
 		point = *latest
 	}
 
+	// The head statistics of the previous run may belong to a branch the node has left, and the
+	// syncer replays every block above the latest confirmed one, which recomputes them.
+	if err := bi.db.DeleteHeadFeeStatsAbove(point.Height); err != nil {
+		return BlockPoint{}, fmt.Errorf("drop head fee statistics: %w", err)
+	}
+
 	bi.latest = &point
 	bi.queue = nil
 
@@ -230,6 +236,10 @@ func (bi *BlockIndexer) RollBackward(point BlockPoint) error {
 	if i := slices.IndexFunc(bi.queue, func(h BlockHeader) bool { return h.Point() == point }); i >= 0 {
 		bi.logger.Info("Roll backward to an unconfirmed block", "point", point.String())
 
+		if err := bi.dropHeadStatsAbove(point); err != nil {
+			return err
+		}
+
 		bi.queue = bi.queue[:i+1]
 
 		return nil
@@ -237,6 +247,10 @@ func (bi *BlockIndexer) RollBackward(point BlockPoint) error {
 
 	if bi.isLatest(point) {
 		bi.logger.Info("Roll backward to the latest confirmed block", "point", point.String())
+
+		if err := bi.dropHeadStatsAbove(point); err != nil {
+			return err
+		}
 
 		if !bi.latest.HashKnown() && point.HashKnown() {
 			bi.latest = &point // the anchor's hash is known now, so the next block's parent is checked
@@ -258,6 +272,10 @@ func (bi *BlockIndexer) RollBackward(point BlockPoint) error {
 	// was replaced. There is nothing to revert, so the indexer starts over from the new anchor.
 	if point.Height == bi.latest.Height && point.Height == bi.AnchorHeight() {
 		bi.logger.Warn("Reorg below the start height; re-anchoring", "to", point.String(), "was", bi.latest.String())
+
+		if err := bi.dropHeadStatsAbove(point); err != nil {
+			return err
+		}
 
 		bi.latest = &point
 		bi.queue = nil
@@ -283,6 +301,16 @@ func (bi *BlockIndexer) RollBackward(point BlockPoint) error {
 
 	bi.latest = &point
 	bi.queue = nil
+
+	return nil
+}
+
+// dropHeadStatsAbove deletes the head fee statistics of the blocks the new chain replaced: the
+// ones above point. They are recomputed when the new branch is rolled forward.
+func (bi *BlockIndexer) dropHeadStatsAbove(point BlockPoint) error {
+	if err := bi.db.DeleteHeadFeeStatsAbove(point.Height); err != nil {
+		return fmt.Errorf("drop head fee statistics above %s: %w", point, err)
+	}
 
 	return nil
 }
@@ -330,17 +358,35 @@ func (bi *BlockIndexer) rollForward(header BlockHeader, retriever BlockRetriever
 
 	// The queue holds depth-1 blocks. With one more the oldest has depth confirmations.
 	if len(bi.queue) < bi.depth-1 {
+		// A head block: only its fee statistics are kept, nothing else of it is used.
+		head, err := bi.headFeeStats(header, retriever)
+		if err != nil {
+			return nil, nil, err
+		}
+
+		if err := bi.db.SaveHeadFeeStats(head); err != nil {
+			return nil, nil, fmt.Errorf("store head fee statistics of %s: %w", header.Point(), err)
+		}
+
 		bi.queue = append(bi.queue, header)
 
 		return nil, nil, nil
 	}
 
 	toConfirm := header
+
+	var head *BlockFeeStats
+
 	if bi.depth > 1 {
 		toConfirm = bi.queue[0]
+
+		var err error
+		if head, err = bi.headFeeStats(header, retriever); err != nil {
+			return nil, nil, err
+		}
 	}
 
-	block, txs, err := bi.confirm(toConfirm, retriever)
+	block, txs, err := bi.confirm(toConfirm, head, retriever)
 	if err != nil {
 		return nil, nil, err // nothing was stored and nothing changed in memory: the caller may retry
 	}
@@ -377,17 +423,41 @@ func (bi *BlockIndexer) checkExtends(header BlockHeader) error {
 	return nil
 }
 
-// confirm fetches the block of header, checks it is the block it was asked for and stores it
-// with its UTXO changes in one database transaction.
-func (bi *BlockIndexer) confirm(header BlockHeader, retriever BlockRetriever) (*Block, []*Tx, error) {
+// fetchBlock gets the block of header and checks it is the block it was asked for.
+func fetchBlock(header BlockHeader, retriever BlockRetriever) (*provider.Block, error) {
 	block, err := retriever.GetBlock(header)
 	if err != nil {
-		return nil, nil, fmt.Errorf("get block %s: %w", header.Point(), err)
+		return nil, fmt.Errorf("get block %s: %w", header.Point(), err)
 	}
 
 	if block.Hash != header.Hash || block.Height != header.Height {
-		return nil, nil, fmt.Errorf("%w: asked for block %s, got (%d, %s)", provider.ErrInvalidResponse,
+		return nil, fmt.Errorf("%w: asked for block %s, got (%d, %s)", provider.ErrInvalidResponse,
 			header.Point(), block.Height, block.Hash)
+	}
+
+	return block, nil
+}
+
+// headFeeStats computes the fee statistics of a head block. It fails closed: a block whose
+// prevouts are missing gives no statistics and the call is repeated.
+func (bi *BlockIndexer) headFeeStats(header BlockHeader, retriever BlockRetriever) (*BlockFeeStats, error) {
+	block, err := fetchBlock(header, retriever)
+	if err != nil {
+		return nil, err
+	}
+
+	return ComputeBlockFeeStats(block)
+}
+
+// confirm fetches the block of header, checks it is the block it was asked for and stores it
+// with its UTXO changes and fee statistics in one database transaction. head, when not nil, are
+// the fee statistics of the newest head block, stored in the same transaction.
+func (bi *BlockIndexer) confirm(
+	header BlockHeader, head *BlockFeeStats, retriever BlockRetriever,
+) (*Block, []*Tx, error) {
+	block, err := fetchBlock(header, retriever)
+	if err != nil {
+		return nil, nil, err
 	}
 
 	allTxs, err := NewTxs(block, bi.params)
@@ -395,7 +465,14 @@ func (bi *BlockIndexer) confirm(header BlockHeader, retriever BlockRetriever) (*
 		return nil, nil, err
 	}
 
+	feeStats, err := ComputeBlockFeeStats(block)
+	if err != nil {
+		return nil, nil, err
+	}
+
 	update := bi.buildUpdate(header, allTxs)
+	update.FeeStats = feeStats
+	update.HeadFeeStats = head
 
 	relevant, err := bi.db.ApplyConfirmedBlock(update)
 	if err != nil {

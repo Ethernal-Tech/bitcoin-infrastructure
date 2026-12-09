@@ -258,4 +258,11 @@ type ConfirmedBlockUpdate struct {
 	// the database fails the block with ErrStartHeightTooHigh for one that is neither in its
 	// UTXO set nor created in the block.
 	ClaimedInputs []Outpoint
+	// FeeStats are the fee statistics of the block, stored with it; the BlockIndexer always sets
+	// them. When nil none are stored.
+	FeeStats *BlockFeeStats
+	// HeadFeeStats, when set, are stored in the same database transaction as the head statistics of
+	// the newest block above Block. The head statistics of Block and of the blocks below it are
+	// removed: they are confirmed now.
+	HeadFeeStats *BlockFeeStats
 }

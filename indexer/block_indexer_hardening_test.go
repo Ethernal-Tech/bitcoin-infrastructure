@@ -557,7 +557,7 @@ func TestBlockSyncer_AlertChKeepsTheNewestAlertWhenNobodyReads(t *testing.T) {
 	select {
 	case err := <-h.syncer.AlertCh():
 		require.ErrorIs(t, err, indexer.ErrPersistentPrevoutsUnavailable)
-		require.Contains(t, err.Error(), "(3, ", "the newest alert is about block 3")
+		require.Contains(t, err.Error(), "(5, ", "the newest alert is about block 5, the new head block")
 		require.NotContains(t, err.Error(), "(0, ", "the oldest was dropped")
 	default:
 		require.FailNow(t, "no alert")
