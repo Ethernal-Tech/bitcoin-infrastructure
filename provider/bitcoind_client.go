@@ -3,6 +3,8 @@ package provider
 import (
 	"bytes"
 	"context"
+	"crypto/rand"
+	"encoding/binary"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -105,6 +107,10 @@ func NewBitcoindClient(cfg BitcoindConfig) (*BitcoindClient, error) {
 		httpClient:  httpClient,
 	}
 
+	// Ids start at a random value, so a response misrouted from another client or an earlier
+	// process does not carry the id of this one's request by chance.
+	client.nextID.Store(randomIDSeed())
+
 	// validate has parsed the URL already
 	client.endpoint, _ = url.Parse(cfg.URL)
 	client.redactBodies = urlHasSecret(client.endpoint) || cfg.hasCredentials()
@@ -124,6 +130,16 @@ func NewBitcoindClient(cfg BitcoindConfig) (*BitcoindClient, error) {
 	return client, nil
 }
 
+// randomIDSeed returns a random start for the request ids below 2^52, so ids stay exact in a
+// proxy that reads JSON numbers as float64 (JavaScript).
+func randomIDSeed() uint64 {
+	var b [8]byte
+
+	_, _ = rand.Read(b[:]) // never fails since Go 1.24
+
+	return binary.BigEndian.Uint64(b[:]) >> 12
+}
+
 type rpcRequest struct {
 	JSONRPC string `json:"jsonrpc"`
 	ID      uint64 `json:"id"`
@@ -140,13 +156,15 @@ type rpcResponse struct {
 }
 
 // checkResponseID fails when the id of a response is not the id of its request, so a stale,
-// cached or misrouted response (a hosted proxy) is not taken as another call's answer. A result
-// needs the id; an error may carry a null or no id, which JSON-RPC allows when the server could
-// not read the request, but a different id is refused there too.
-func checkResponseID(raw json.RawMessage, want uint64, isError bool) error {
+// cached or misrouted response (a hosted proxy) is not taken as another call's answer. With
+// idOptional (an error the caller does not take as success) a null or missing id passes, which
+// JSON-RPC allows when the server could not read the request; such an error is taken as the
+// node's, so a proxy page in the {"error":{"code","message"}} shape is returned as an RPCError,
+// not as its HTTP status. A different id is always refused.
+func checkResponseID(raw json.RawMessage, want uint64, idOptional bool) error {
 	trimmed := bytes.TrimSpace(raw)
 	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
-		if isError {
+		if idOptional {
 			return nil
 		}
 
@@ -251,12 +269,15 @@ func (c *BitcoindClient) callOnce(ctx context.Context, method string, out any, p
 	case decodeErr != nil:
 		return fmt.Errorf("%s: decode response: %w", method, decodeError(decodeErr))
 	case decoded.Error != nil:
-		if err := checkResponseID(decoded.ID, id, true); err != nil {
-			return fmt.Errorf("%s: %w", method, err)
-		}
-
 		decoded.Error.method = method
 		decoded.Error.classify()
+
+		// Broadcast takes these two as success, so they need the id like a result does.
+		countsAsSuccess := errors.Is(decoded.Error, ErrAlreadyKnown) || errors.Is(decoded.Error, ErrAlreadyInChain)
+
+		if err := checkResponseID(decoded.ID, id, !countsAsSuccess); err != nil {
+			return fmt.Errorf("%s: %w", method, err)
+		}
 
 		// The credentials of this request, not of the config: a cookie changes when the node
 		// restarts.

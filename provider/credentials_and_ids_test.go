@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"testing"
 
 	"github.com/stretchr/testify/require"
@@ -159,9 +160,12 @@ func TestBitcoindResponseIDMustMatch(t *testing.T) {
 	t.Parallel()
 
 	hash := `"` + strings.Repeat("ab", 32) + `"`
+	// runs in the server's goroutine: Errorf, not require
 	other := func(id string) string {
 		n, err := strconv.ParseUint(id, 10, 64)
-		require.NoError(t, err)
+		if err != nil {
+			t.Errorf("request id %s is not a number", id)
+		}
 
 		return strconv.FormatUint(n+1, 10)
 	}
@@ -191,6 +195,20 @@ func TestBitcoindResponseIDMustMatch(t *testing.T) {
 		"result with the id as a string": {
 			reply: func(id string) (int, string) { return 200, `{"id":"` + id + `","result":` + hash + `,"error":null}` },
 			check: func(t *testing.T, err error) { t.Helper(); require.ErrorIs(t, err, provider.ErrInvalidResponse) },
+		},
+		"result with the id as a float": {
+			reply: func(id string) (int, string) { return 200, `{"id":` + id + `.0,"result":` + hash + `,"error":null}` },
+			check: func(t *testing.T, err error) { t.Helper(); require.ErrorIs(t, err, provider.ErrInvalidResponse) },
+		},
+		"error with another id on status 200": {
+			reply: func(id string) (int, string) {
+				return 200, `{"id":` + other(id) + `,"result":null,"error":{"code":-26,"message":"txn-already-in-mempool"}}`
+			},
+			check: func(t *testing.T, err error) {
+				t.Helper()
+				require.ErrorIs(t, err, provider.ErrInvalidResponse)
+				require.NotErrorIs(t, err, provider.ErrAlreadyKnown)
+			},
 		},
 		"error with another id": {
 			reply: func(id string) (int, string) {
@@ -229,5 +247,110 @@ func TestBitcoindResponseIDMustMatch(t *testing.T) {
 			_, err := newTestBitcoind(t, srv.URL).GetBestBlockHash(context.Background())
 			tc.check(t, err)
 		})
+	}
+}
+
+// A response with another id is refused at once: the attempt is not repeated.
+func TestBitcoindMismatchedIDIsNotRetried(t *testing.T) {
+	t.Parallel()
+
+	var calls atomic.Int32
+
+	srv := answerNode(t, func(string, string) (int, string) {
+		calls.Add(1)
+
+		return 200, `{"id":999999,"result":"` + strings.Repeat("ab", 32) + `","error":null}`
+	})
+
+	_, err := newTestBitcoind(t, srv.URL).GetBestBlockHash(context.Background())
+	require.ErrorIs(t, err, provider.ErrInvalidResponse)
+	require.EqualValues(t, 1, calls.Load())
+}
+
+// A credential is plain text: a '%' in it is a literal '%', and its escaped forms are scrubbed
+// as well, for credentials in the config and in the URL userinfo alike.
+func TestBitcoindScrubsCredentialsWithPercent(t *testing.T) {
+	t.Parallel()
+
+	for _, password := range []string{"50%off-pass", "a%41-pass"} {
+		forms := []string{password, url.PathEscape(password), url.QueryEscape(password)}
+
+		srv := answerNode(t, func(id, _ string) (int, string) {
+			return http.StatusInternalServerError, `{"id":` + id + `,"result":null,"error":{"code":-1,"message":"refused ` +
+				strings.Join(forms, " ") + `"}}`
+		})
+
+		host := strings.TrimPrefix(srv.URL, "http://")
+
+		for name, cfg := range map[string]provider.BitcoindConfig{
+			"config":   {URL: srv.URL, User: "alice-user", Password: password, Retry: fastRetry},
+			"userinfo": {URL: "http://" + url.UserPassword("alice-user", password).String() + "@" + host, Retry: fastRetry},
+		} {
+			t.Run(password+" in "+name, func(t *testing.T) {
+				t.Parallel()
+
+				client, err := provider.NewBitcoindClient(cfg)
+				require.NoError(t, err)
+
+				_, err = client.GetBestBlockHash(context.Background())
+				require.ErrorContains(t, err, "refused [redacted] [redacted] [redacted]")
+
+				for _, form := range forms {
+					require.NotContains(t, err.Error(), form)
+				}
+			})
+		}
+	}
+}
+
+// An error that Broadcast takes as success (already known, already in chain) needs the id of its
+// request: without it the transaction would count as sent.
+func TestBitcoindSuccessLikeErrorNeedsID(t *testing.T) {
+	t.Parallel()
+
+	for name, rpcError := range map[string]string{
+		"already known":    `{"code":-26,"message":"txn-already-known"}`,
+		"already in chain": `{"code":-27,"message":"Transaction outputs already in utxo set"}`,
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+
+			srv := answerNode(t, func(string, string) (int, string) {
+				return http.StatusInternalServerError, `{"id":null,"result":null,"error":` + rpcError + `}`
+			})
+
+			txid, err := newTestBitcoind(t, srv.URL).Broadcast(context.Background(), sampleTx(t, 2, 1))
+			require.ErrorIs(t, err, provider.ErrInvalidResponse)
+			require.NotErrorIs(t, err, provider.ErrAlreadyKnown)
+			require.NotErrorIs(t, err, provider.ErrAlreadyInChain)
+			require.Zero(t, txid)
+		})
+	}
+}
+
+// Request ids start at a random value below 2^52 (exact as a float64), not at 1 in every client.
+func TestBitcoindRequestIDsStartRandom(t *testing.T) {
+	t.Parallel()
+
+	ids := make(chan string, 2)
+
+	srv := answerNode(t, func(id, _ string) (int, string) {
+		ids <- id
+
+		return 200, `{"id":` + id + `,"result":"` + strings.Repeat("ab", 32) + `","error":null}`
+	})
+
+	for range 2 {
+		_, err := newTestBitcoind(t, srv.URL).GetBestBlockHash(context.Background())
+		require.NoError(t, err)
+	}
+
+	first, second := <-ids, <-ids
+	require.NotEqual(t, first, second)
+
+	for _, id := range []string{first, second} {
+		n, err := strconv.ParseUint(id, 10, 64)
+		require.NoError(t, err)
+		require.Less(t, n, uint64(1)<<52)
 	}
 }

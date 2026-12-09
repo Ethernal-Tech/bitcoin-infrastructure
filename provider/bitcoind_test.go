@@ -132,7 +132,7 @@ func result(v any) rpcReply {
 }
 
 // requestID reads the JSON-RPC request and returns its id as raw JSON, for a hand-written
-// answer to echo.
+// answer to echo. It runs in the server's goroutine, so a failure is reported with Errorf.
 func requestID(t *testing.T, r *http.Request) string {
 	t.Helper()
 
@@ -140,7 +140,11 @@ func requestID(t *testing.T, r *http.Request) string {
 		ID json.RawMessage `json:"id"`
 	}
 
-	require.NoError(t, json.NewDecoder(r.Body).Decode(&req))
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil || len(req.ID) == 0 {
+		t.Errorf("request has no readable id: %v", err)
+
+		return "null"
+	}
 
 	return string(req.ID)
 }

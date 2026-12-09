@@ -68,7 +68,9 @@ func (c TLSConfig) build() (*tls.Config, error) {
 // secrets replaced by "[redacted]": the fragments of the URL (userinfo, every path segment, the
 // query and its values) and the user, password and basic-auth token sent with that request, raw
 // and escaped. A node's reason such as "min relay fee not met" survives. A short path segment or
-// credential is scrubbed wherever it occurs in the message.
+// credential is scrubbed wherever it occurs in the message, which can garble the reason (a
+// password "1" turns "141 < 1000" into "[redacted]4[redacted] < [redacted]000"); the kind of the
+// error is decided before scrubbing and is not affected.
 type BitcoindConfig struct {
 	// URL is the JSON-RPC endpoint, for example "http://127.0.0.1:8332" or "https://host/key".
 	URL string `json:"url"`
@@ -262,27 +264,15 @@ func credentialSecrets(user, password string) []string {
 }
 
 // newScrubber returns a replacer that removes the secret fragments of u (userinfo, every path
-// segment, the query string and its values) and the extra secrets from a text, in raw,
-// path-escaped and query-escaped form, or nil when there are none.
+// segment, the query string and its values) and the extra secrets (plain text, such as
+// credentials) from a text, in raw, path-escaped and query-escaped form, or nil when there are
+// none.
 func newScrubber(u *url.URL, extra ...string) *strings.Replacer {
 	seen := map[string]bool{}
 
 	var fragments []string
 
-	add := func(raw string) {
-		if raw == "" {
-			return
-		}
-
-		// Both decodings: a '+' stands for a space in a query and for itself in a path.
-		forms := []string{raw}
-
-		for _, unescape := range []func(string) (string, error){url.PathUnescape, url.QueryUnescape} {
-			if plain, err := unescape(raw); err == nil {
-				forms = append(forms, plain, url.PathEscape(plain), url.QueryEscape(plain))
-			}
-		}
-
+	keep := func(forms ...string) {
 		for _, f := range forms {
 			if f != "" && !seen[f] {
 				seen[f] = true
@@ -291,11 +281,29 @@ func newScrubber(u *url.URL, extra ...string) *strings.Replacer {
 		}
 	}
 
+	// addPlain adds a secret given as plain text (a credential, decoded userinfo) and its
+	// escaped forms. It is not unescaped: a '%' in a password is a literal '%'.
+	addPlain := func(plain string) {
+		keep(plain, url.PathEscape(plain), url.QueryEscape(plain))
+	}
+
+	// add adds a fragment as written in the URL (escaped) and the forms of its decodings: a '+'
+	// stands for a space in a query and for itself in a path.
+	add := func(raw string) {
+		keep(raw)
+
+		for _, unescape := range []func(string) (string, error){url.PathUnescape, url.QueryUnescape} {
+			if plain, err := unescape(raw); err == nil {
+				addPlain(plain)
+			}
+		}
+	}
+
 	if u.User != nil {
-		add(u.User.Username())
+		addPlain(u.User.Username())
 
 		if password, ok := u.User.Password(); ok {
-			add(password)
+			addPlain(password)
 		}
 	}
 
@@ -306,7 +314,7 @@ func newScrubber(u *url.URL, extra ...string) *strings.Replacer {
 	add(u.RawQuery)
 
 	for _, secret := range extra {
-		add(secret)
+		addPlain(secret)
 	}
 
 	for _, pair := range strings.Split(u.RawQuery, "&") {
