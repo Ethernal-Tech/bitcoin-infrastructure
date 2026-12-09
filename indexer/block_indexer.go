@@ -187,6 +187,11 @@ func (bi *BlockIndexer) Config() BlockIndexerConfig {
 	return bi.config
 }
 
+// AnchorHeight implements AnchorHeighter: the block before the first block to index.
+func (bi *BlockIndexer) AnchorHeight() int64 {
+	return bi.config.StartHeight - 1
+}
+
 // Reset implements BlockSyncerHandler. It drops the unconfirmed blocks and returns the latest
 // confirmed point, so the syncer replays the blocks above it.
 func (bi *BlockIndexer) Reset() (BlockPoint, error) {
@@ -230,6 +235,21 @@ func (bi *BlockIndexer) RollBackward(point BlockPoint) error {
 	if bi.isLatest(point) {
 		bi.logger.Info("Roll backward to the latest confirmed block", "point", point.String())
 
+		if !bi.latest.HashKnown() && point.HashKnown() {
+			bi.latest = &point // the anchor's hash is known now, so the next block's parent is checked
+		}
+
+		bi.queue = nil
+
+		return nil
+	}
+
+	// Nothing is confirmed and the chain changed below the start height: the anchor block itself
+	// was replaced. There is nothing to revert, so the indexer starts over from the new anchor.
+	if point.Height == bi.latest.Height && point.Height == bi.AnchorHeight() {
+		bi.logger.Warn("Reorg below the start height; re-anchoring", "to", point.String(), "was", bi.latest.String())
+
+		bi.latest = &point
 		bi.queue = nil
 
 		return nil

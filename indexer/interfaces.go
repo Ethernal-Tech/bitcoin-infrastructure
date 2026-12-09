@@ -52,6 +52,16 @@ type BlockSyncerHandler interface {
 	Reset() (BlockPoint, error)
 }
 
+// AnchorHeighter is optionally implemented by a BlockSyncerHandler that does not index the chain
+// from its genesis block. AnchorHeight is the height of the block before the first block the
+// handler indexes (BlockIndexer: StartHeight-1). The syncer never walks below it when it looks for
+// the common ancestor after a reorg: when the anchor block itself is replaced, the new best-chain
+// block at that height is the ancestor (the new anchor). Handlers without it are followed down to
+// BeforeGenesisHeight.
+type AnchorHeighter interface {
+	AnchorHeight() int64
+}
+
 // HeadTrigger tells the syncer that the node may have a new best block, so it need not wait for
 // the next poll. It is a hint only: the syncer still polls getbestblockhash and takes the chain
 // from the node, so a missing or lying trigger costs latency, never correctness.

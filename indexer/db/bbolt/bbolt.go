@@ -586,8 +586,9 @@ func (bd *BBoltDatabase) RevertTo(point indexer.BlockPoint) error {
 	})
 }
 
-// checkRevertPoint verifies that point is a stored block, or the parent of the first stored
-// block (then the whole store is emptied and keepPoint is false).
+// checkRevertPoint verifies that point is a stored block, or the anchor of the store: the block
+// before the first stored one, with whatever hash (then the whole store is emptied and keepPoint
+// is false).
 func checkRevertPoint(tx *bolt.Tx, point indexer.BlockPoint) (keepPoint bool, err error) {
 	block, err := blockAt(tx, point.Height)
 	if err == nil {
@@ -603,8 +604,14 @@ func checkRevertPoint(tx *bolt.Tx, point indexer.BlockPoint) (keepPoint bool, er
 		return false, err
 	}
 
-	first, err := blockAt(tx, point.Height+1)
-	if err != nil || first.PrevHash != point.Hash {
+	// The parent of the first stored block is the anchor of the store. Another hash there means
+	// the anchor block itself was reorged: every stored block is replaced, so the store is emptied.
+	if _, err := blockAt(tx, point.Height+1); err != nil {
+		return false, fmt.Errorf("%w: %s is not in the store", indexer.ErrNotFound, point)
+	}
+
+	first, _ := tx.Bucket(confirmedBlocksBucket).Cursor().First()
+	if first == nil || keyHeight(first) != point.Height+1 {
 		return false, fmt.Errorf("%w: %s is not in the store", indexer.ErrNotFound, point)
 	}
 

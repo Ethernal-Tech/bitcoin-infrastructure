@@ -521,3 +521,36 @@ func TestIntegrationZMQTriggersTheSyncer(t *testing.T) {
 		waitConfirmed(t, db, node.BlockCount(t))
 	}
 }
+
+// The block before the start height is replaced before anything is confirmed: the indexer
+// re-anchors and follows the new branch instead of stopping.
+func TestIntegrationReorgBelowTheStartHeightReAnchors(t *testing.T) {
+	t.Parallel()
+
+	node := privateNode(t)
+	node.Mine(t, regtest.CoinbaseMaturity+1)
+
+	base := node.BlockCount(t)
+	startHeight := base + 3 // the anchor is base+2
+
+	h := start(t, newClient(t, node), integrationConfig(startHeight, node.NewAddress(t)), dbPath(t))
+
+	node.Mine(t, 3) // tip base+3 = startHeight: queued, not confirmed
+
+	// The anchor (base+2) and the block above it are replaced by a longer branch.
+	replaceFrom(t, node, base+2, 8)
+
+	tip := node.BlockCount(t)
+	waitConfirmed(t, h.db, tip-confirmations+1)
+	requireNoFatal(t, h)
+
+	requireMatchesNode(t, node, h.db, startHeight, tip-confirmations+1)
+
+	first, err := h.db.GetConfirmedBlockByHeight(startHeight)
+	require.NoError(t, err)
+
+	var anchor string
+
+	node.Call(t, "getblockhash", &anchor, startHeight-1)
+	require.Equal(t, hashOf(t, anchor), first.PrevHash, "the first stored block continues the new anchor")
+}

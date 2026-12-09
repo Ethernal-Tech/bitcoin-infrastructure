@@ -948,3 +948,35 @@ func TestDatabase_ClaimedSpendOfACoinIsAcceptedAgainAfterARevert(t *testing.T) {
 	require.NoError(t, err)
 	require.Empty(t, reverted, "both reverted txs confirmed again")
 }
+
+// The anchor of the store (the parent of its first block) was reorged: whatever hash it has now,
+// the store is emptied. A mismatching hash at any other stored height is still refused.
+func TestDatabase_RevertToAnAnchorWithAnotherHashEmptiesTheStore(t *testing.T) {
+	t.Parallel()
+
+	db := openDB(t, filepath.Join(t.TempDir(), "db"))
+	fill(t, db, 3, 6)
+
+	require.Error(t, db.RevertTo(indexer.BlockPoint{Height: 4, Hash: h(99)}), "a stored height with another hash")
+	require.Error(t, db.RevertTo(indexer.BlockPoint{Height: 1, Hash: h(99)}), "not the anchor of the store")
+	require.Error(t, db.RevertTo(indexer.BlockPoint{Height: 7, Hash: h(99)}), "above the store")
+
+	point, err := db.GetLatestConfirmedPoint()
+	require.NoError(t, err)
+	require.EqualValues(t, 6, point.Height, "the refused reverts changed nothing")
+
+	require.NoError(t, db.RevertTo(indexer.BlockPoint{Height: 2, Hash: h(99)}))
+
+	point, err = db.GetLatestConfirmedPoint()
+	require.NoError(t, err)
+	require.Nil(t, point)
+
+	outbox, err := db.GetUnprocessedConfirmedTxs(0)
+	require.NoError(t, err)
+	require.Empty(t, outbox)
+
+	// The new chain starts from the new anchor.
+	first := update(3)
+	first.Block.PrevHash = h(99)
+	applyOK(t, db, first)
+}

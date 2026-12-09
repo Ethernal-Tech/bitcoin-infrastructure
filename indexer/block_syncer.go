@@ -364,6 +364,13 @@ func (s *BlockSyncer) resolveStart(ctx context.Context) error {
 func (s *BlockSyncer) findAncestor(ctx context.Context) (BlockPoint, error) {
 	cur := *s.last
 
+	// The walk stops at the anchor of a handler that starts above genesis: below it the handler
+	// has nothing, so a reorg there only moves the anchor.
+	floor := int64(BeforeGenesisHeight)
+	if anchored, ok := s.handler.(AnchorHeighter); ok {
+		floor = anchored.AnchorHeight()
+	}
+
 	for cur.Height >= 0 {
 		hash, err := s.source.GetBlockHash(ctx, cur.Height)
 
@@ -372,6 +379,14 @@ func (s *BlockSyncer) findAncestor(ctx context.Context) (BlockPoint, error) {
 			return cur, nil
 		case err != nil && !errors.Is(err, provider.ErrNotFound):
 			return BlockPoint{}, fmt.Errorf("get block hash at %d: %w", cur.Height, err)
+		}
+
+		if floor >= 0 && cur.Height <= floor {
+			if err != nil { // the node has no block at the anchor height: it lags behind
+				return BlockPoint{}, fmt.Errorf("%w: no block at the anchor height %d", errUnknownBlock, floor)
+			}
+
+			return BlockPoint{Height: cur.Height, Hash: hash}, nil // the new anchor
 		}
 
 		// cur is not on the best chain (or above its tip): continue with its parent.
