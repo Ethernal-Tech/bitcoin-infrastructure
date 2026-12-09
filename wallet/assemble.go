@@ -37,9 +37,11 @@ type AssembleReport struct {
 	// transaction.
 	Valid []int
 	// Skipped lists the entries that were garbage: an index beyond every input of the batch, a
-	// key outside the input's script, or a signature that does not verify. Entries for the
-	// other transaction of the batch (b's entries while assembling cancel_b, and the other way
-	// round) are not garbage and are not listed.
+	// key outside the input's script, or a signature that does not verify. Entries addressed to
+	// the other transaction of the batch (cancel_b's indexes while assembling b, and the other
+	// way round) are not inspected and not listed, so a relayer needs the reports of both
+	// assembly calls for the full picture. Witness is the position in the slice given to this
+	// call; the set of skipped (key, input, reason) does not depend on the order of the slice.
 	Skipped []SkippedSignature
 }
 
@@ -197,13 +199,15 @@ func (h *batchHashers) validSignatures(
 				continue
 			}
 
-			if known, ok := valid[index][position]; ok && bytes.Compare(entry.Signature[:], known) >= 0 {
-				continue
-			}
-
+			// every entry is verified, even when a smaller valid signature of the key is known,
+			// so the skipped set does not depend on the order of the witnesses
 			if hasher.Verify(w.PubKey, entry.Signature[:], local, script) != nil {
 				skip(SkipInvalidSig)
 
+				continue
+			}
+
+			if known, ok := valid[index][position]; ok && bytes.Compare(entry.Signature[:], known) >= 0 {
 				continue
 			}
 

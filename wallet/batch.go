@@ -5,6 +5,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"slices"
 
 	"github.com/btcsuite/btcd/chainhash/v2"
 	"github.com/btcsuite/btcd/wire/v2"
@@ -74,7 +75,8 @@ type Batch struct {
 
 // TxHash returns the txid of b, which is the identity of the batch.
 // A nil Batch, or one without Tx, has no identity: TxHash returns the zero hash for it rather
-// than panicking (Validate reports the problem).
+// than panicking. Use TxHash only on a batch that passed Validate or came from DecodeBatch;
+// BatchTxHash(record) is the safe way to get the hash of a record.
 func (b *Batch) TxHash() chainhash.Hash {
 	if b == nil || b.Tx == nil {
 		return chainhash.Hash{}
@@ -196,6 +198,23 @@ func (b *Batch) validateCancel() error {
 	}
 
 	return nil
+}
+
+// clone returns a deep copy: transactions, slices and scripts share nothing with b.
+func (b *Batch) clone() *Batch {
+	c := &Batch{
+		Tx:      b.Tx.Copy(),
+		Amounts: slices.Clone(b.Amounts),
+		Groups:  slices.Clone(b.Groups),
+		Bridge:  b.Bridge.clone(),
+		Fee:     b.Fee.clone(),
+	}
+
+	if b.Cancel != nil {
+		c.Cancel = b.Cancel.Copy()
+	}
+
+	return c
 }
 
 // feeInputIndexes returns the input indexes of b that are in the fee group, ascending.

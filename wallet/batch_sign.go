@@ -33,7 +33,8 @@ func newBatchHashers(batch *Batch) (*batchHashers, error) {
 		return nil, fmt.Errorf("hash b: %w", err)
 	}
 
-	h := &batchHashers{batch: batch, b: b}
+	// the hashers own a private copy, so later changes to the caller's batch cannot affect them
+	h := &batchHashers{batch: batch.clone(), b: b}
 
 	if batch.Cancel == nil {
 		return h, nil

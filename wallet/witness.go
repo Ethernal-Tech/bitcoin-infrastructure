@@ -197,9 +197,9 @@ func NewBatchVerifier(record []byte) (*BatchVerifier, error) {
 	return &BatchVerifier{hashers: hashers}, nil
 }
 
-// Batch returns the decoded batch.
+// Batch returns a deep copy of the decoded batch; changing it does not affect the verifier.
 func (v *BatchVerifier) Batch() *Batch {
-	return v.hashers.batch
+	return v.hashers.batch.clone()
 }
 
 // Verify decodes the witness bytes and checks them as BitcoinKeyWitness.Verify does.

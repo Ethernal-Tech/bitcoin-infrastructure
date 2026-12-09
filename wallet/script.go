@@ -145,6 +145,18 @@ func NewMultiATaprootScript(keys []XOnlyPubKey, k int) (*MultiATaprootScript, er
 	return s, nil
 }
 
+// clone returns a copy that shares no memory with s.
+func (s *MultiATaprootScript) clone() *MultiATaprootScript {
+	c := *s
+	c.keys = slices.Clone(s.keys)
+	c.leaf = slices.Clone(s.leaf)
+	c.tapLeaf = txscript.NewBaseTapLeaf(c.leaf)
+	c.controlBlk = slices.Clone(s.controlBlk)
+	c.pkScript = slices.Clone(s.pkScript)
+
+	return &c
+}
+
 // K returns the signature threshold.
 func (s *MultiATaprootScript) K() int { return s.k }
 
