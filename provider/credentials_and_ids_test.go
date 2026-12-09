@@ -2,6 +2,7 @@ package provider_test
 
 import (
 	"context"
+	"errors"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -220,11 +221,30 @@ func TestBitcoindResponseIDMustMatch(t *testing.T) {
 				require.NotErrorIs(t, err, provider.ErrMethodNotFound)
 			},
 		},
-		"error without id keeps its meaning": {
+		"error with null id is not classified": {
 			reply: func(string) (int, string) {
 				return 404, `{"id":null,"result":null,"error":{"code":-32601,"message":"Method not found"}}`
 			},
-			check: func(t *testing.T, err error) { t.Helper(); require.ErrorIs(t, err, provider.ErrMethodNotFound) },
+			check: func(t *testing.T, err error) {
+				t.Helper()
+				require.ErrorIs(t, err, provider.ErrInvalidResponse)
+				require.NotErrorIs(t, err, provider.ErrMethodNotFound)
+				require.ErrorContains(t, err, "code -32601: Method not found")
+			},
+		},
+		"error without id is not classified": {
+			reply: func(string) (int, string) {
+				return 200, `{"result":null,"error":{"code":-32700,"message":"Parse error"}}`
+			},
+			check: func(t *testing.T, err error) {
+				t.Helper()
+				require.ErrorIs(t, err, provider.ErrInvalidResponse)
+				require.ErrorContains(t, err, "without the request id (code -32700: Parse error)")
+
+				var rpcErr *provider.RPCError
+
+				require.False(t, errors.As(err, &rpcErr), "an uncorrelated error is not an RPCError")
+			},
 		},
 		"proxy page without id keeps its status": {
 			reply: func(string) (int, string) { return http.StatusForbidden, `{"message":"plan limit"}` },
@@ -353,4 +373,77 @@ func TestBitcoindRequestIDsStartRandom(t *testing.T) {
 		require.NoError(t, err)
 		require.Less(t, n, uint64(1)<<52)
 	}
+}
+
+// rpcErrorNode answers every call with an RPC error with a null id on the given status, and
+// counts the calls.
+func rpcErrorNode(t *testing.T, status, code int, message string) (*httptest.Server, *atomic.Int32) {
+	t.Helper()
+
+	calls := &atomic.Int32{}
+
+	srv := answerNode(t, func(string, string) (int, string) {
+		calls.Add(1)
+
+		return status, `{"id":null,"result":null,"error":{"code":` + strconv.Itoa(code) + `,"message":"` + message + `"}}`
+	})
+
+	return srv, calls
+}
+
+// A null-id "not found" error is not taken as this call's answer: GetTx does not report the
+// transaction as missing, and GetTxStatus does not report it as unknown.
+func TestBitcoindNullIDErrorIsNotMethodState(t *testing.T) {
+	t.Parallel()
+
+	srv, _ := rpcErrorNode(t, http.StatusInternalServerError, -5,
+		"No such mempool or blockchain transaction. Use gettransaction for wallet transactions.")
+	client := newTestBitcoind(t, srv.URL)
+
+	_, err := client.GetTx(context.Background(), sampleTx(t, 2, 1).TxHash())
+	require.ErrorIs(t, err, provider.ErrInvalidResponse)
+	require.NotErrorIs(t, err, provider.ErrNotFound)
+
+	// TxStateNotFound is the zero state: the fix is that an error comes back, not (NotFound, nil).
+	_, err = client.GetTxStatus(context.Background(), sampleTx(t, 2, 1).TxHash())
+	require.ErrorIs(t, err, provider.ErrInvalidResponse)
+}
+
+// A null-id error on a 503 is retried like the status, but text in it is never classified: a
+// "txn-already-known" page does not make Broadcast report success.
+func TestBitcoindNullIDErrorKeepsOnlyItsStatus(t *testing.T) {
+	t.Parallel()
+
+	srv, calls := rpcErrorNode(t, http.StatusServiceUnavailable, -26, "txn-already-known")
+
+	txid, err := newTestBitcoind(t, srv.URL).Broadcast(context.Background(), sampleTx(t, 2, 1))
+	require.ErrorIs(t, err, provider.ErrInvalidResponse)
+	require.NotErrorIs(t, err, provider.ErrAlreadyKnown)
+	require.Zero(t, txid)
+
+	var statusErr *provider.HTTPStatusError
+
+	require.ErrorAs(t, err, &statusErr)
+	require.Equal(t, http.StatusServiceUnavailable, statusErr.StatusCode)
+	require.Empty(t, statusErr.Body)
+	require.EqualValues(t, fastRetry.RetryCount, calls.Load(), "a 503 is retried (RetryCount is the attempts)")
+}
+
+// The message of an uncorrelated error is scrubbed of credentials and the URL key, and cut.
+func TestBitcoindNullIDErrorIsScrubbedAndCut(t *testing.T) {
+	t.Parallel()
+
+	srv, _ := rpcErrorNode(t, http.StatusOK, -32600, "bad request from hunter2-pass via KEY123 "+strings.Repeat("x", 2000))
+
+	client, err := provider.NewBitcoindClient(provider.BitcoindConfig{
+		URL: srv.URL + "/KEY123", User: "alice-user", Password: "hunter2-pass", Retry: fastRetry,
+	})
+	require.NoError(t, err)
+
+	_, err = client.GetBestBlockHash(context.Background())
+	require.ErrorIs(t, err, provider.ErrInvalidResponse)
+	require.NotContains(t, err.Error(), "hunter2-pass")
+	require.NotContains(t, err.Error(), "KEY123")
+	require.Contains(t, err.Error(), "bad request from [redacted] via [redacted]")
+	require.Less(t, len(err.Error()), 1000)
 }

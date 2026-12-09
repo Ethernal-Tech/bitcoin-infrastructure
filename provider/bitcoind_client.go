@@ -155,21 +155,21 @@ type rpcResponse struct {
 	Error  *RPCError `json:"error"`
 }
 
-// checkResponseID fails when the id of a response is not the id of its request, so a stale,
-// cached or misrouted response (a hosted proxy) is not taken as another call's answer. With
-// idOptional (an error the caller does not take as success) a null or missing id passes, which
-// JSON-RPC allows when the server could not read the request; such an error is taken as the
-// node's, so a proxy page in the {"error":{"code","message"}} shape is returned as an RPCError,
-// not as its HTTP status. A different id is always refused.
-func checkResponseID(raw json.RawMessage, want uint64, idOptional bool) error {
+// hasNoID reports whether a response carries no id: the member is missing or null.
+func hasNoID(raw json.RawMessage) bool {
 	trimmed := bytes.TrimSpace(raw)
-	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
-		if idOptional {
-			return nil
-		}
 
+	return len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null"))
+}
+
+// checkResponseID fails when the id of a response is not the id of its request, so a stale,
+// cached or misrouted response (a hosted proxy) is not taken as another call's answer.
+func checkResponseID(raw json.RawMessage, want uint64) error {
+	if hasNoID(raw) {
 		return fmt.Errorf("%w: response has no id", ErrInvalidResponse)
 	}
+
+	trimmed := bytes.TrimSpace(raw)
 
 	var got uint64
 	if err := json.Unmarshal(trimmed, &got); err != nil || got != want {
@@ -268,27 +268,21 @@ func (c *BitcoindClient) callOnce(ctx context.Context, method string, out any, p
 		return fmt.Errorf("%s: %w", method, newHTTPStatusError(resp.StatusCode, head.buf, c.redactBodies))
 	case decodeErr != nil:
 		return fmt.Errorf("%s: decode response: %w", method, decodeError(decodeErr))
+	case decoded.Error != nil && hasNoID(decoded.ID):
+		// JSON-RPC sends a null id when the server could not read the request (parse error,
+		// invalid request), and a proxy's own error page may have none. Such an error is not
+		// this call's answer: it is reported as an uncorrelated protocol error, never classified
+		// (not found, already known, ...) and never an RPCError, so no caller takes it as
+		// method-specific state. On a 408, 429 or 5xx status it is retried like that status.
+		return fmt.Errorf("%s: %w", method, c.uncorrelatedError(resp.StatusCode, decoded.Error, user, password, ok))
 	case decoded.Error != nil:
-		decoded.Error.method = method
-		decoded.Error.classify()
-
-		// Broadcast takes these two as success, so they need the id like a result does.
-		countsAsSuccess := errors.Is(decoded.Error, ErrAlreadyKnown) || errors.Is(decoded.Error, ErrAlreadyInChain)
-
-		if err := checkResponseID(decoded.ID, id, !countsAsSuccess); err != nil {
+		if err := checkResponseID(decoded.ID, id); err != nil {
 			return fmt.Errorf("%s: %w", method, err)
 		}
 
-		// The credentials of this request, not of the config: a cookie changes when the node
-		// restarts.
-		var secrets []string
-		if ok {
-			secrets = credentialSecrets(user, password)
-		}
-
-		if scrubber := newScrubber(c.endpoint, secrets...); scrubber != nil {
-			decoded.Error.Message = scrubber.Replace(decoded.Error.Message)
-		}
+		decoded.Error.method = method
+		decoded.Error.classify()
+		decoded.Error.Message = c.scrub(decoded.Error.Message, user, password, ok)
 
 		return decoded.Error
 	case resp.StatusCode != http.StatusOK:
@@ -297,7 +291,7 @@ func (c *BitcoindClient) callOnce(ctx context.Context, method string, out any, p
 
 	// Only a 200 answer is held to its id: a proxy's own JSON error page (a 429) has none and
 	// keeps its status error above.
-	if err := checkResponseID(decoded.ID, id, false); err != nil {
+	if err := checkResponseID(decoded.ID, id); err != nil {
 		return fmt.Errorf("%s: %w", method, err)
 	}
 
@@ -306,4 +300,42 @@ func (c *BitcoindClient) callOnce(ctx context.Context, method string, out any, p
 	}
 
 	return nil
+}
+
+// scrub removes the secrets of the URL and the credentials of this request (not those of the
+// config: a cookie changes when the node restarts) from an error message.
+func (c *BitcoindClient) scrub(message, user, password string, hasCredentials bool) string {
+	var secrets []string
+	if hasCredentials {
+		secrets = credentialSecrets(user, password)
+	}
+
+	if scrubber := newScrubber(c.endpoint, secrets...); scrubber != nil {
+		return scrubber.Replace(message)
+	}
+
+	return message
+}
+
+// uncorrelatedError is the error for an RPC error without a request id. It wraps
+// ErrInvalidResponse and, on a status other than 200, an HTTPStatusError with that status alone
+// (no body, no rejection), so a 429 or 5xx is retried but nothing in the text is classified. The
+// code and the scrubbed message are kept for the log.
+func (c *BitcoindClient) uncorrelatedError(
+	status int, rpcErr *RPCError, user, password string, hasCredentials bool,
+) error {
+	// Cut after scrubbing, so a cut cannot leave part of a secret behind.
+	message := c.scrub(rpcErr.Message, user, password, hasCredentials)
+	if len(message) > maxErrorBody {
+		message = message[:maxErrorBody] + "..."
+	}
+
+	err := fmt.Errorf("%w: error response without the request id (code %d: %s)",
+		ErrInvalidResponse, rpcErr.Code, message)
+
+	if status != http.StatusOK {
+		return fmt.Errorf("%w: %w", err, &HTTPStatusError{StatusCode: status})
+	}
+
+	return err
 }
