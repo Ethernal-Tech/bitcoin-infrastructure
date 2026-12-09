@@ -3,6 +3,7 @@ package provider
 import (
 	"crypto/tls"
 	"crypto/x509"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -61,12 +62,13 @@ func (c TLSConfig) build() (*tls.Config, error) {
 // is not a secret: transport errors keep it (as host:port); the path, query, userinfo, user,
 // password and cookie contents are what stay hidden.
 //
-// When the URL holds a secret (userinfo, a path or a query), the body of an HTTP error response
-// is not kept at all (only the status and the recognised rejection), and the message of a
-// JSON-RPC error is kept with the fragments of the URL (userinfo, every path segment, the query
-// and its values, raw and escaped) replaced by "[redacted]", so a node's reason such as
-// "min relay fee not met" survives. A short path segment is scrubbed wherever it occurs in the
-// message.
+// When the URL holds a secret (userinfo, a path or a query) or credentials are set (user and
+// password, or a cookie file), the body of an HTTP error response is not kept at all (only the
+// status and the recognised rejection), and the message of a JSON-RPC error is kept with the
+// secrets replaced by "[redacted]": the fragments of the URL (userinfo, every path segment, the
+// query and its values) and the user, password and basic-auth token sent with that request, raw
+// and escaped. A node's reason such as "min relay fee not met" survives. A short path segment or
+// credential is scrubbed wherever it occurs in the message.
 type BitcoindConfig struct {
 	// URL is the JSON-RPC endpoint, for example "http://127.0.0.1:8332" or "https://host/key".
 	URL string `json:"url"`
@@ -163,7 +165,7 @@ func (c BitcoindConfig) validate() error {
 		return fmt.Errorf("%w: rps, scanTimeout, maxFeeRate and maxResponseBytes must not be negative", ErrInvalidConfig)
 	}
 
-	hasSecret := hasBasic || c.CookieFile != ""
+	hasSecret := c.hasCredentials()
 
 	return checkTransportSecurity(u, hasSecret, c.AllowInsecureHTTP)
 }
@@ -246,10 +248,23 @@ func urlHasSecret(u *url.URL) bool {
 	return u.User != nil || (u.Path != "" && u.Path != "/") || u.RawQuery != ""
 }
 
+// hasCredentials reports whether the config sends credentials: user and password or a cookie.
+func (c BitcoindConfig) hasCredentials() bool {
+	return c.User != "" || c.Password != "" || c.CookieFile != ""
+}
+
+// credentialSecrets returns the forms in which the credentials of one request may be echoed:
+// the user, the password, "user:password" and the basic-auth token.
+func credentialSecrets(user, password string) []string {
+	pair := user + ":" + password
+
+	return []string{user, password, pair, base64.StdEncoding.EncodeToString([]byte(pair))}
+}
+
 // newScrubber returns a replacer that removes the secret fragments of u (userinfo, every path
-// segment, the query string and its values) from a text, in raw, path-escaped and query-escaped
-// form, or nil when u has none.
-func newScrubber(u *url.URL) *strings.Replacer {
+// segment, the query string and its values) and the extra secrets from a text, in raw,
+// path-escaped and query-escaped form, or nil when there are none.
+func newScrubber(u *url.URL, extra ...string) *strings.Replacer {
 	seen := map[string]bool{}
 
 	var fragments []string
@@ -289,6 +304,10 @@ func newScrubber(u *url.URL) *strings.Replacer {
 	}
 
 	add(u.RawQuery)
+
+	for _, secret := range extra {
+		add(secret)
+	}
 
 	for _, pair := range strings.Split(u.RawQuery, "&") {
 		if _, value, found := strings.Cut(pair, "="); found {

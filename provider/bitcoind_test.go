@@ -131,6 +131,20 @@ func result(v any) rpcReply {
 	return rpcReply{Result: v}
 }
 
+// requestID reads the JSON-RPC request and returns its id as raw JSON, for a hand-written
+// answer to echo.
+func requestID(t *testing.T, r *http.Request) string {
+	t.Helper()
+
+	var req struct {
+		ID json.RawMessage `json:"id"`
+	}
+
+	require.NoError(t, json.NewDecoder(r.Body).Decode(&req))
+
+	return string(req.ID)
+}
+
 func newTestBitcoind(t *testing.T, url string) *provider.BitcoindClient {
 	t.Helper()
 
@@ -580,7 +594,7 @@ func TestBitcoindContext(t *testing.T) {
 		var calls atomic.Int32
 
 		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			_, _ = io.Copy(io.Discard, r.Body)
+			id := requestID(t, r)
 
 			if calls.Add(1) == 1 {
 				<-r.Context().Done()
@@ -588,7 +602,7 @@ func TestBitcoindContext(t *testing.T) {
 				return
 			}
 
-			_, _ = io.WriteString(w, `{"result":"`+strings.Repeat("cd", 32)+`","error":null}`)
+			_, _ = io.WriteString(w, `{"id":`+id+`,"result":"`+strings.Repeat("cd", 32)+`","error":null}`)
 		}))
 		t.Cleanup(srv.Close)
 
@@ -607,8 +621,8 @@ func TestBitcoindContext(t *testing.T) {
 func TestBitcoindTLS(t *testing.T) {
 	t.Parallel()
 
-	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-		_, _ = io.WriteString(w, `{"result":"`+strings.Repeat("ef", 32)+`","error":null}`)
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.WriteString(w, `{"id":`+requestID(t, r)+`,"result":"`+strings.Repeat("ef", 32)+`","error":null}`)
 	}))
 	t.Cleanup(srv.Close)
 

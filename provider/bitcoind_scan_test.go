@@ -32,6 +32,7 @@ func newScanNode(t *testing.T, onStart func()) *scanNode {
 	n := &scanNode{aborted: make(chan struct{}, 4), release: make(chan struct{})}
 	n.Server = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		var req struct {
+			ID     json.RawMessage   `json:"id"`
 			Params []json.RawMessage `json:"params"`
 		}
 
@@ -42,7 +43,7 @@ func newScanNode(t *testing.T, onStart func()) *scanNode {
 
 			<-n.release
 
-			_, _ = io.WriteString(w, `{"result":true,"error":null}`)
+			_, _ = io.WriteString(w, `{"id":`+string(req.ID)+`,"result":true,"error":null}`)
 
 			return
 		}
@@ -197,11 +198,11 @@ func TestBitcoindScanUsesItsOwnTimeout(t *testing.T) {
 
 	// An answer slower than the per-attempt timeout of other calls, within the scan timeout.
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		_, _ = io.Copy(io.Discard, r.Body)
+		id := requestID(t, r)
 
 		time.Sleep(500 * time.Millisecond)
 
-		_, _ = io.WriteString(w, `{"result":{"success":true,"unspents":[]},"error":null}`)
+		_, _ = io.WriteString(w, `{"id":`+id+`,"result":{"success":true,"unspents":[]},"error":null}`)
 	}))
 	t.Cleanup(srv.Close)
 

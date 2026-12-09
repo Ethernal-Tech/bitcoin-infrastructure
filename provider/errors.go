@@ -171,7 +171,7 @@ type HTTPStatusError struct {
 func (e *HTTPStatusError) Error() string {
 	if e.Body == "" {
 		if e.Rejection != nil {
-			// Body withheld (endpoint URL holds a secret): only the sentinel is shown.
+			// Body withheld (endpoint URL or credentials are secret): only the sentinel is shown.
 			return fmt.Sprintf("http status %d: %s", e.StatusCode, e.Rejection)
 		}
 
@@ -202,8 +202,9 @@ func decodeError(err error) error {
 }
 
 // newHTTPStatusError builds the error for a response. The rejection is classified from the raw
-// body first. With redact set (the endpoint URL holds a secret, see urlHasSecret) the body text
-// is dropped: a proxy may echo the request path or query, and with it the key, in its error page.
+// body first. With redact set (the endpoint URL holds a secret, see urlHasSecret, or the request
+// carries credentials) the body text is dropped: a proxy may echo the request path, query or
+// credentials, and with them the key or password, in its error page.
 func newHTTPStatusError(status int, body []byte, redact bool) *HTTPStatusError {
 	text := strings.TrimSpace(string(body))
 	rejection := mapRejection(text)

@@ -10,7 +10,6 @@ import (
 	"net/http"
 	"net/url"
 	"reflect"
-	"strings"
 	"sync/atomic"
 	"time"
 
@@ -52,11 +51,11 @@ type BitcoindClient struct {
 	logger      hclog.Logger
 	httpClient  *http.Client
 	nextID      atomic.Uint64
-	// redactBodies is set when the URL holds a secret: HTTP error bodies of the endpoint, which
-	// may echo the URL, are not kept.
+	// endpoint is the parsed URL, for scrubbing its secret fragments from RPC error messages.
+	endpoint *url.URL
+	// redactBodies is set when the URL holds a secret or credentials are set: HTTP error bodies
+	// of the endpoint, which may echo the URL or the credentials, are not kept.
 	redactBodies bool
-	// scrubber removes the secret fragments of the URL from RPC error messages.
-	scrubber *strings.Replacer
 }
 
 // String shows the client without its configuration, which holds credentials.
@@ -106,10 +105,9 @@ func NewBitcoindClient(cfg BitcoindConfig) (*BitcoindClient, error) {
 		httpClient:  httpClient,
 	}
 
-	if u, err := url.Parse(cfg.URL); err == nil {
-		client.redactBodies = urlHasSecret(u)
-		client.scrubber = newScrubber(u)
-	}
+	// validate has parsed the URL already
+	client.endpoint, _ = url.Parse(cfg.URL)
+	client.redactBodies = urlHasSecret(client.endpoint) || cfg.hasCredentials()
 
 	if client.scanTimeout == 0 {
 		client.scanTimeout = defaultScanTimeout
@@ -134,9 +132,33 @@ type rpcRequest struct {
 }
 
 type rpcResponse struct {
+	// ID is the echoed request id; checkResponseID compares it with the one sent.
+	ID json.RawMessage `json:"id"`
 	// Result is the caller's output value; the decoder writes the result straight into it.
 	Result any       `json:"result"`
 	Error  *RPCError `json:"error"`
+}
+
+// checkResponseID fails when the id of a response is not the id of its request, so a stale,
+// cached or misrouted response (a hosted proxy) is not taken as another call's answer. A result
+// needs the id; an error may carry a null or no id, which JSON-RPC allows when the server could
+// not read the request, but a different id is refused there too.
+func checkResponseID(raw json.RawMessage, want uint64, isError bool) error {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
+		if isError {
+			return nil
+		}
+
+		return fmt.Errorf("%w: response has no id", ErrInvalidResponse)
+	}
+
+	var got uint64
+	if err := json.Unmarshal(trimmed, &got); err != nil || got != want {
+		return fmt.Errorf("%w: response id does not match the request", ErrInvalidResponse)
+	}
+
+	return nil
 }
 
 // headBuffer keeps the first bytes written to it, for the error message of a response that is
@@ -167,7 +189,9 @@ func (c *BitcoindClient) call(ctx context.Context, method string, out any, param
 
 func (c *BitcoindClient) callOnce(ctx context.Context, method string, out any, params []any) error {
 	// JSON-RPC 1.0 is the dialect every bitcoind version and hosted proxy accepts.
-	body, err := json.Marshal(rpcRequest{JSONRPC: "1.0", ID: c.nextID.Add(1), Method: method, Params: params})
+	id := c.nextID.Add(1)
+
+	body, err := json.Marshal(rpcRequest{JSONRPC: "1.0", ID: id, Method: method, Params: params})
 	if err != nil {
 		return fmt.Errorf("%s: encode request: %w", method, err)
 	}
@@ -227,16 +251,33 @@ func (c *BitcoindClient) callOnce(ctx context.Context, method string, out any, p
 	case decodeErr != nil:
 		return fmt.Errorf("%s: decode response: %w", method, decodeError(decodeErr))
 	case decoded.Error != nil:
+		if err := checkResponseID(decoded.ID, id, true); err != nil {
+			return fmt.Errorf("%s: %w", method, err)
+		}
+
 		decoded.Error.method = method
 		decoded.Error.classify()
 
-		if c.scrubber != nil {
-			decoded.Error.Message = c.scrubber.Replace(decoded.Error.Message)
+		// The credentials of this request, not of the config: a cookie changes when the node
+		// restarts.
+		var secrets []string
+		if ok {
+			secrets = credentialSecrets(user, password)
+		}
+
+		if scrubber := newScrubber(c.endpoint, secrets...); scrubber != nil {
+			decoded.Error.Message = scrubber.Replace(decoded.Error.Message)
 		}
 
 		return decoded.Error
 	case resp.StatusCode != http.StatusOK:
 		return fmt.Errorf("%s: %w", method, newHTTPStatusError(resp.StatusCode, head.buf, c.redactBodies))
+	}
+
+	// Only a 200 answer is held to its id: a proxy's own JSON error page (a 429) has none and
+	// keeps its status error above.
+	if err := checkResponseID(decoded.ID, id, false); err != nil {
+		return fmt.Errorf("%s: %w", method, err)
 	}
 
 	if out != nil {
