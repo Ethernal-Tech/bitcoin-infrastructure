@@ -64,7 +64,7 @@ func (c TLSConfig) build() (*tls.Config, error) {
 //
 // When the URL holds a secret (userinfo, a path or a query) or credentials are set (user and
 // password, or a cookie file), the body of an HTTP error response is not kept at all (only the
-// status and the recognised rejection), and the message of a JSON-RPC error is kept with the
+// status), and the message of a JSON-RPC error is kept with the
 // secrets replaced by "[redacted]": the fragments of the URL (userinfo, every path segment, the
 // query and its values) and the user, password and basic-auth token sent with that request, raw
 // and escaped. A node's reason such as "min relay fee not met" survives. A short path segment or

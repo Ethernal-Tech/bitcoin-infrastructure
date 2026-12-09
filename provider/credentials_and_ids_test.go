@@ -13,6 +13,7 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+	"unicode/utf8"
 
 	"github.com/stretchr/testify/require"
 
@@ -229,7 +230,7 @@ func TestBitcoindResponseIDMustMatch(t *testing.T) {
 				t.Helper()
 				require.ErrorIs(t, err, provider.ErrInvalidResponse)
 				require.NotErrorIs(t, err, provider.ErrMethodNotFound)
-				require.ErrorContains(t, err, "code -32601: Method not found")
+				require.ErrorContains(t, err, "(code -32601): Method not found")
 			},
 		},
 		"error without id is not classified": {
@@ -239,7 +240,7 @@ func TestBitcoindResponseIDMustMatch(t *testing.T) {
 			check: func(t *testing.T, err error) {
 				t.Helper()
 				require.ErrorIs(t, err, provider.ErrInvalidResponse)
-				require.ErrorContains(t, err, "without the request id (code -32700: Parse error)")
+				require.ErrorContains(t, err, "without the request id (code -32700): Parse error")
 
 				var rpcErr *provider.RPCError
 
@@ -429,21 +430,106 @@ func TestBitcoindNullIDErrorKeepsOnlyItsStatus(t *testing.T) {
 	require.EqualValues(t, fastRetry.RetryCount, calls.Load(), "a 503 is retried (RetryCount is the attempts)")
 }
 
-// The message of an uncorrelated error is scrubbed of credentials and the URL key, and cut.
-func TestBitcoindNullIDErrorIsScrubbedAndCut(t *testing.T) {
+// With a secret URL or credentials the message of an uncorrelated error is withheld, like an
+// error body; only the code is kept.
+func TestBitcoindNullIDErrorMessageWithheldWhenRedacting(t *testing.T) {
 	t.Parallel()
 
-	srv, _ := rpcErrorNode(t, http.StatusOK, -32600, "bad request from hunter2-pass via KEY123 "+strings.Repeat("x", 2000))
+	srv, _ := rpcErrorNode(t, http.StatusOK, -32600, "bad request from hunter2-pass via KEY123 and KEY")
 
-	client, err := provider.NewBitcoindClient(provider.BitcoindConfig{
-		URL: srv.URL + "/KEY123", User: "alice-user", Password: "hunter2-pass", Retry: fastRetry,
-	})
-	require.NoError(t, err)
+	for name, cfg := range map[string]provider.BitcoindConfig{
+		"credentials": {URL: srv.URL, User: "alice-user", Password: "hunter2-pass", Retry: fastRetry},
+		"url key":     {URL: srv.URL + "/KEY123", Retry: fastRetry},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
 
-	_, err = client.GetBestBlockHash(context.Background())
+			client, err := provider.NewBitcoindClient(cfg)
+			require.NoError(t, err)
+
+			_, err = client.GetBestBlockHash(context.Background())
+			require.ErrorIs(t, err, provider.ErrInvalidResponse)
+			require.ErrorContains(t, err, "without the request id (code -32600)")
+			require.NotContains(t, err.Error(), "bad request")
+			require.NotContains(t, err.Error(), "KEY")
+		})
+	}
+}
+
+// Without secrets the message is kept, cut on a rune boundary.
+func TestBitcoindNullIDErrorMessageKeptAndCut(t *testing.T) {
+	t.Parallel()
+
+	srv, _ := rpcErrorNode(t, http.StatusOK, -32600, "bad request "+strings.Repeat("€", 400))
+
+	_, err := newTestBitcoind(t, srv.URL).GetBestBlockHash(context.Background())
 	require.ErrorIs(t, err, provider.ErrInvalidResponse)
-	require.NotContains(t, err.Error(), "hunter2-pass")
-	require.NotContains(t, err.Error(), "KEY123")
-	require.Contains(t, err.Error(), "bad request from [redacted] via [redacted]")
-	require.Less(t, len(err.Error()), 1000)
+	require.ErrorContains(t, err, "(code -32600): bad request €")
+	require.True(t, utf8.ValidString(err.Error()))
+	require.Less(t, len(err.Error()), 700)
+}
+
+// A null-id error is retried exactly when its status is: 408, 429 and 5xx, not 404 or 200.
+func TestBitcoindNullIDErrorRetriesByStatus(t *testing.T) {
+	t.Parallel()
+
+	for status, attempts := range map[int]int32{
+		http.StatusRequestTimeout:      int32(fastRetry.RetryCount),
+		http.StatusTooManyRequests:     int32(fastRetry.RetryCount),
+		http.StatusInternalServerError: int32(fastRetry.RetryCount),
+		http.StatusNotFound:            1,
+		http.StatusOK:                  1,
+	} {
+		t.Run(strconv.Itoa(status), func(t *testing.T) {
+			t.Parallel()
+
+			srv, calls := rpcErrorNode(t, status, -5, "No such mempool or blockchain transaction")
+
+			_, err := newTestBitcoind(t, srv.URL).GetBestBlockHash(context.Background())
+			require.ErrorIs(t, err, provider.ErrInvalidResponse)
+			require.Equal(t, attempts, calls.Load())
+		})
+	}
+}
+
+// The relayer's mempool lookup does not take a null-id "not found" as its answer either.
+func TestBitcoindNullIDErrorIsNotMempoolState(t *testing.T) {
+	t.Parallel()
+
+	srv, _ := rpcErrorNode(t, http.StatusInternalServerError, -5, "Transaction not in mempool")
+
+	_, err := newTestBitcoind(t, srv.URL).GetMempoolEntry(context.Background(), sampleTx(t, 2, 1).TxHash())
+	require.ErrorIs(t, err, provider.ErrInvalidResponse)
+	require.NotErrorIs(t, err, provider.ErrNotFound)
+}
+
+// No answer without this request's id becomes a broadcast result, whatever its JSON shape.
+func TestBitcoindBroadcastNeedsCorrelatedRejection(t *testing.T) {
+	t.Parallel()
+
+	for name, tc := range map[string]struct {
+		status int
+		body   string
+	}{
+		"null-id error with a wrong-typed result": {
+			http.StatusInternalServerError,
+			`{"id":null,"result":1,"error":{"code":-26,"message":"txn-already-known"}}`,
+		},
+		"plain-text 400":         {http.StatusBadRequest, "txn-already-known"},
+		"result text on a 500":   {http.StatusInternalServerError, `{"result":"txn-already-known","error":null}`},
+		"missing inputs in text": {http.StatusInternalServerError, "bad-txns-inputs-missingorspent"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+
+			srv := answerNode(t, func(string, string) (int, string) { return tc.status, tc.body })
+
+			txid, err := newTestBitcoind(t, srv.URL).Broadcast(context.Background(), sampleTx(t, 2, 1))
+			require.Error(t, err)
+			require.NotErrorIs(t, err, provider.ErrAlreadyKnown)
+			require.NotErrorIs(t, err, provider.ErrAlreadyInChain)
+			require.NotErrorIs(t, err, provider.ErrMissingInputs)
+			require.Zero(t, txid)
+		})
+	}
 }

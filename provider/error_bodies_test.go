@@ -146,23 +146,30 @@ func TestBitcoindErrorBodyIsRedactedWhenURLHoldsKey(t *testing.T) {
 	}
 }
 
-func TestBitcoindRejectionStillMappedWhenBodyIsRedacted(t *testing.T) {
+// Rejection text in an error body is not mapped for bitcoind, redacted or not: only a JSON-RPC
+// error with the request id carries the node's reason, so Broadcast does not take a proxy's page
+// as "already known" (success) or "missing inputs".
+func TestBitcoindRejectionInBodyIsNotMapped(t *testing.T) {
 	t.Parallel()
 
-	for body, want := range map[string]error{
-		"txn-already-known":              provider.ErrAlreadyKnown,
-		"bad-txns-inputs-missingorspent": provider.ErrMissingInputs,
-	} {
-		srv := echoServer(t, http.StatusBadRequest, body)
+	for _, body := range []string{"txn-already-known", "bad-txns-inputs-missingorspent"} {
+		for _, path := range []string{"", "/v1/SECRET%20KEY"} {
+			srv := echoServer(t, http.StatusBadRequest, body)
 
-		client, err := provider.NewBitcoindClient(provider.BitcoindConfig{
-			URL: srv.URL + "/v1/SECRET%20KEY", Retry: fastRetry,
-		})
-		require.NoError(t, err)
+			client, err := provider.NewBitcoindClient(provider.BitcoindConfig{URL: srv.URL + path, Retry: fastRetry})
+			require.NoError(t, err)
 
-		_, err = client.Broadcast(context.Background(), sampleTx(t, 2, 1))
-		require.ErrorIs(t, err, want)
-		requireNoSecret(t, err, "")
+			txid, err := client.Broadcast(context.Background(), sampleTx(t, 2, 1))
+			require.NotErrorIs(t, err, provider.ErrAlreadyKnown, body+path)
+			require.NotErrorIs(t, err, provider.ErrMissingInputs, body+path)
+			require.Zero(t, txid)
+
+			var statusErr *provider.HTTPStatusError
+
+			require.ErrorAs(t, err, &statusErr)
+			require.Equal(t, http.StatusBadRequest, statusErr.StatusCode)
+			requireNoSecret(t, err, "")
+		}
 	}
 }
 

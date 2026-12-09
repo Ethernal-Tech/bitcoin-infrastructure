@@ -301,8 +301,9 @@ func TestBitcoindErrorExcerptIsCompleteForSlowBody(t *testing.T) {
 	require.NoError(t, err)
 
 	_, err = client.Broadcast(context.Background(), sampleTx(t, 2, 1))
-	require.ErrorIs(t, err, provider.ErrAlreadyKnown)
 	require.ErrorContains(t, err, page)
+	// the rejection text in a page without the request id is not mapped
+	require.NotErrorIs(t, err, provider.ErrAlreadyKnown)
 
 	var statusErr *provider.HTTPStatusError
 	require.True(t, errors.As(err, &statusErr))

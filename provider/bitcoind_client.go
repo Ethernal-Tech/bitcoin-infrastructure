@@ -265,7 +265,7 @@ func (c *BitcoindClient) callOnce(ctx context.Context, method string, out any, p
 	case limited.N <= 0:
 		return fmt.Errorf("%s: response larger than %d bytes", method, c.maxResponse)
 	case decodeErr != nil && resp.StatusCode != http.StatusOK:
-		return fmt.Errorf("%s: %w", method, newHTTPStatusError(resp.StatusCode, head.buf, c.redactBodies))
+		return fmt.Errorf("%s: %w", method, c.statusError(resp.StatusCode, head.buf))
 	case decodeErr != nil:
 		return fmt.Errorf("%s: decode response: %w", method, decodeError(decodeErr))
 	case decoded.Error != nil && hasNoID(decoded.ID):
@@ -286,7 +286,7 @@ func (c *BitcoindClient) callOnce(ctx context.Context, method string, out any, p
 
 		return decoded.Error
 	case resp.StatusCode != http.StatusOK:
-		return fmt.Errorf("%s: %w", method, newHTTPStatusError(resp.StatusCode, head.buf, c.redactBodies))
+		return fmt.Errorf("%s: %w", method, c.statusError(resp.StatusCode, head.buf))
 	}
 
 	// Only a 200 answer is held to its id: a proxy's own JSON error page (a 429) has none and
@@ -319,23 +319,35 @@ func (c *BitcoindClient) scrub(message, user, password string, hasCredentials bo
 
 // uncorrelatedError is the error for an RPC error without a request id. It wraps
 // ErrInvalidResponse and, on a status other than 200, an HTTPStatusError with that status alone
-// (no body, no rejection), so a 429 or 5xx is retried but nothing in the text is classified. The
-// code and the scrubbed message are kept for the log.
+// (no body, no rejection), so a 408, 429 or 5xx is retried but nothing in the text is
+// classified. The code is kept for the log, and the scrubbed message unless bodies are redacted.
 func (c *BitcoindClient) uncorrelatedError(
 	status int, rpcErr *RPCError, user, password string, hasCredentials bool,
 ) error {
-	// Cut after scrubbing, so a cut cannot leave part of a secret behind.
-	message := c.scrub(rpcErr.Message, user, password, hasCredentials)
-	if len(message) > maxErrorBody {
-		message = message[:maxErrorBody] + "..."
-	}
+	err := fmt.Errorf("%w: error response without the request id (code %d)", ErrInvalidResponse, rpcErr.Code)
 
-	err := fmt.Errorf("%w: error response without the request id (code %d: %s)",
-		ErrInvalidResponse, rpcErr.Code, message)
+	// With a secret URL or credentials the message is withheld like an error body: an error
+	// without an id is likely a proxy's own page, which may echo the secret in a form the
+	// scrubber does not know.
+	if !c.redactBodies {
+		err = fmt.Errorf("%w: %s", err, cutText(c.scrub(rpcErr.Message, user, password, hasCredentials)))
+	}
 
 	if status != http.StatusOK {
 		return fmt.Errorf("%w: %w", err, &HTTPStatusError{StatusCode: status})
 	}
 
 	return err
+}
+
+// statusError is the error for a response that is not a JSON-RPC error with the request id: a
+// body that is not JSON, or JSON without an error member, on a status other than 200. Unlike for
+// Esplora, rejection text in the body ("txn-already-known", ...) is not mapped to a sentinel:
+// only an error with this request's id carries the node's reason, so a proxy's page or a cached
+// answer cannot make Broadcast report success or missing inputs.
+func (c *BitcoindClient) statusError(status int, body []byte) *HTTPStatusError {
+	statusErr := newHTTPStatusError(status, body, c.redactBodies)
+	statusErr.Rejection = nil
+
+	return statusErr
 }

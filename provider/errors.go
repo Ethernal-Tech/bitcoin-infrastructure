@@ -164,7 +164,8 @@ func notFoundOnCode(err error, codes ...int) error {
 type HTTPStatusError struct {
 	StatusCode int
 	Body       string
-	// Rejection is the sentinel for a broadcast rejection quoted in the body, or nil.
+	// Rejection is the sentinel for a broadcast rejection quoted in the body, or nil. Only the
+	// Esplora client sets it; for bitcoind only a JSON-RPC error with the request id does.
 	Rejection error
 }
 
@@ -213,11 +214,16 @@ func newHTTPStatusError(status int, body []byte, redact bool) *HTTPStatusError {
 		return &HTTPStatusError{StatusCode: status, Rejection: rejection}
 	}
 
-	if len(text) > maxErrorBody {
-		text = text[:maxErrorBody] + "..."
+	return &HTTPStatusError{StatusCode: status, Body: cutText(text), Rejection: rejection}
+}
+
+// cutText cuts text to maxErrorBody bytes, on a rune boundary, and marks the cut with "...".
+func cutText(text string) string {
+	if len(text) <= maxErrorBody {
+		return text
 	}
 
-	return &HTTPStatusError{StatusCode: status, Body: text, Rejection: rejection}
+	return strings.ToValidUTF8(text[:maxErrorBody], "") + "..."
 }
 
 // retryableStatus reports whether a server may answer differently on the next attempt.
