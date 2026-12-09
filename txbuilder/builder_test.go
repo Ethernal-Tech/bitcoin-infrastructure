@@ -491,15 +491,28 @@ func TestBuildFeeIsIntegerMath(t *testing.T) {
 	t.Parallel()
 
 	user, dest := p2wpkh(1), p2wpkh(2)
-	// 141 vB at 1.234 sat/vB = 173.994 -> 174
-	res, err := txbuilder.Build(txbuilder.Params{
-		Candidates:   []txbuilder.Input{utxo(1, 100_000, user)},
-		Outputs:      []txbuilder.Output{{PkScript: dest, Value: 40_000}},
-		ChangeScript: user,
-		FeeRate:      1.234,
-	})
-	require.NoError(t, err)
-	require.EqualValues(t, 174, res.Fee)
+	// The fee is never below ceil(141 vB * rate), and float noise in the rate is not charged.
+	for _, tc := range []struct {
+		rate provider.FeeRate
+		fee  int64
+	}{
+		{1.234, 174},  // 173.994
+		{1.2344, 175}, // 174.0504: the rate is rounded up to 1.235, never down to 1.234 (173.994 -> 174)
+		{1.2341, 175}, // 174.0081
+		{2.007, 283},  // 282.987; 2.007 * 1000 is 2007.0000000000002, not rounded up to 2.008 (284)
+		{1.001, 142},  // 141.141; 1.001 * 1000 is 1000.9999999999999
+	} {
+		res, err := txbuilder.Build(txbuilder.Params{
+			Candidates:   []txbuilder.Input{utxo(1, 100_000, user)},
+			Outputs:      []txbuilder.Output{{PkScript: dest, Value: 40_000}},
+			ChangeScript: user,
+			FeeRate:      tc.rate,
+		})
+		require.NoError(t, err)
+		require.Equal(t, 141, res.VSize)
+		require.EqualValues(t, tc.fee, res.Fee, "rate %v", tc.rate)
+		require.GreaterOrEqual(t, float64(res.Fee), float64(res.VSize)*float64(tc.rate), "rate %v", tc.rate)
+	}
 }
 
 // TestBuildPlanWithChangeStaysStandard: a plan whose change output would make the transaction

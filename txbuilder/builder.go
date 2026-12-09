@@ -156,10 +156,21 @@ func Build(p Params) (*Result, error) {
 	return nil, fmt.Errorf("%w: have %d sat, need %d sat plus fee", ErrInsufficientFunds, sum, target)
 }
 
+// rateNoise is the relative distance from a whole number of milli-satoshis below which rateMilli
+// takes a rate as that number: 2.007 sat/vB is 2007.0000000000002 milli-sat/vB in float64.
+const rateNoise = 1e-12
+
 // rateMilli converts a fee rate to milli-satoshis per vbyte, the integer unit the fee is
-// computed in, after checking it against the maximum.
+// computed in, rounding up so the fee never undershoots the rate (1.2344 sat/vB is 1235). A
+// product within rateNoise of a whole number is float noise, not a fraction, and is not rounded up.
 func rateMilli(rate provider.FeeRate) (int64, error) {
-	v := math.Round(float64(rate) * milliPerSat)
+	v := float64(rate) * milliPerSat
+	if r := math.Round(v); math.Abs(v-r) <= r*rateNoise {
+		v = r
+	} else {
+		v = math.Ceil(v)
+	}
+
 	if v > math.MaxInt64/(MaxStandardVSize+1) { // also true for +Inf, never reached after validate
 		return 0, fmt.Errorf("%w: %v sat/vB", ErrFeeRateTooHigh, float64(rate))
 	}
