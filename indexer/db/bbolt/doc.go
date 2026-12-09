@@ -12,14 +12,19 @@
 //	TXs               txid (32 bytes)           -> indexer.Tx
 //	UnprocessedTxs    height+index (8+4 bytes)  -> txid          (outbox, oldest first)
 //	ProcessedTxs      height+index (8+4 bytes)  -> txid
-//	UTXOs             txid+vout (32+4 bytes)    -> indexer.UTXO  (spent ones stay, with their spend)
-//	RevertedTxs       txid (32 bytes)           -> indexer.RevertedTx
+//	UTXOs             txid+vout (32+4 bytes)    -> indexer.UTXO  (the live set: unspent outputs only)
+//	SpentUTXOs        spentHeight+txid+vout     -> indexer.UTXO  (spend history, with SpentHeight and SpentBy)
+//	CreatedUTXOs      height+txid+vout          -> 1 (index of the outputs a block created, for reverts)
+//	RevertedTxs       txid (32 bytes)           -> indexer.RevertedTx (deleted when the tx confirms again)
 //
 // Hash keys hold the bytes of the usual hex form of the hash (the reverse of the internal byte
 // order), so the keys of the UTXOs sort the way their hex strings do. Records hold no wall-clock
-// time: two databases fed the same blocks hold the same records for them.
+// time. The UTXO set as of height H is the live set plus the spent rows with a spent height above
+// H (all created at or below H are kept), so a query reads the live set and only the spent rows
+// above H, and a revert walks only the rows above the revert height.
 //
 // A block is written in one bbolt transaction with its transactions, UTXO changes, outbox
 // entries and the latest point, so a crash leaves the database at a block boundary. One process
-// may open the file at a time.
+// may open the file at a time: bbolt takes an exclusive lock, so the readers of the store (apex-bridge)
+// use the same in-process *BBoltDatabase as the indexer.
 package bbolt

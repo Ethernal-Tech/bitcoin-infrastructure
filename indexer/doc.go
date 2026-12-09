@@ -30,22 +30,41 @@
 //
 // A block is stored only with the prevout of every input (getblock verbosity 3, checked by the
 // provider against the transaction fee). When the node cannot give them (a pruned block without
-// undo data) the pass fails, nothing is stored and it is retried on the next poll.
+// undo data) the pass fails, nothing is stored and it is retried on the next poll. After
+// PrevoutFailureThreshold failed passes in a row ErrPersistentPrevoutsUnavailable is sent once on
+// ErrorCh (a non-fatal alert; the syncer keeps retrying).
+//
+// # What is trusted
+//
+// Each validator must run its own fully validating node (or a provider it trusts as much): the
+// indexer takes from it the heights, the proof of work and the retarget of the headers, the
+// witness data and the prevouts. The provider checks that a block hashes to its header, that the
+// transactions give the Merkle root and that fees match the prevouts; nothing here verifies proof
+// of work. BlockIndexerConfig.StartHash only pins the block at the start height, so a node on the
+// wrong chain is caught at the start. Proof of work and retarget verification is a follow-up.
+//
+// Which transactions spend an output of the UTXO set is decided from the indexer's own set
+// (the outpoints in the transaction), never from the prevout scripts the node reports.
 //
 // # Determinism
 //
-// The stored confirmed view depends only on the chain and the configuration: the records are
-// built from the blocks, iterated in block and index order, keyed by fixed-width big-endian
-// encodings and hold no wall-clock time. Two indexers that cover the same blocks hold
-// byte-identical records for them, whatever heights they started at, provided the first block
-// they index is at or below the first block that pays an address of interest.
+// The consensus-relevant part of the stored view depends only on the chain and the
+// configuration: blocks (hash, parent, time, transaction ids), transactions (txids, outpoints,
+// outputs, resolved prevouts, fee), the UTXO set and the outbox order. The records are built in
+// block and index order, keyed by fixed-width big-endian encodings and hold no wall-clock time.
+// Two indexers that cover the same blocks agree on all of that, whatever heights they started at,
+// provided the first block they index is at or below the first block that pays an address of
+// interest. Fields that depend on witness data (Tx.VSize) are the node's word, as the Merkle root
+// does not commit to witnesses, and are not part of that guarantee.
 //
 // # Read API
 //
-// apex-bridge reads the store directly through StorageHandler (bbolt: the same file or a
-// read-only open of it): the latest confirmed point, a confirmed block by height or hash, the
-// height-hash lookup, the UTXOs at the addresses of interest as of a confirmed height, and a
-// transaction by txid. The outbox is Database.GetUnprocessedConfirmedTxs and
+// apex-bridge reads the store directly through StorageHandler: the latest confirmed point, a
+// confirmed block by height or hash, the height-hash lookup, the UTXOs at the addresses of
+// interest as of a confirmed height (sorted by txid in display-hex order, then vout), and a
+// transaction by txid. bbolt takes an exclusive lock on its file, so the readers must run in the
+// indexer's process and share its database object (*bbolt.BBoltDatabase); a second process cannot
+// open the file. The outbox is Database.GetUnprocessedConfirmedTxs and
 // MarkConfirmedTxsProcessed. See the bucket layout in indexer/db/bbolt.
 //
 // # Extension points

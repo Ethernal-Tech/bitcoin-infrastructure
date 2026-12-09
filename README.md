@@ -55,16 +55,29 @@ txs, _ := db.GetUnprocessedConfirmedTxs(0)
 |---|---|---|
 | `network` | required | `mainnet`, `testnet4`, `signet` or `regtest`; decides how addresses are decoded. |
 | `startHeight` | 0 | First block to index on an empty database. Start at or before the first block that can pay an address of interest: earlier coins are not in the UTXO set. |
-| `confirmationBlockCount` | 6 | Depth at which a block is confirmed (the tip has 1 confirmation). |
-| `addressesOfInterest` | required | Bridging and fee addresses. The database remembers them and the network, and refuses to open under another set (`ErrStoreMismatch`). |
+| `startHash` | unset | Optional hash of the block at `startHeight`; a node with another block there stops the indexer (fatal). Guards against a node on the wrong chain; it is not proof-of-work verification. |
+| `confirmationBlockCount` | 6 | Depth at which a block is confirmed (the tip has 1 confirmation). Accepted range 1..1000; on mainnet at least 6 unless `allowLowConfirmationsOnMainnet` is set. |
+| `addressesOfInterest` | required | Bridging and fee addresses. The database remembers them together with the network, `startHeight`, `startHash` and `confirmationBlockCount`, and refuses to open under other values (`ErrStoreMismatch`). |
 | `deepReorgPolicy` | `fatal` | `fatal` stops with `ErrBlockIndexerFatal` when the node replaces a confirmed block; `revert` removes the replaced blocks from the confirmed view and records their transactions (`GetRevertedTxs`). |
 | `pollInterval` (syncer) | 5s | Time between polls of `getbestblockhash`. `NewZMQHashBlockTrigger("tcp://host:28332", logger)` (node started with `-zmqpubhashblock`) only cuts the wait short; polling stays the source of truth. |
+| `minTriggerInterval` (syncer) | 1s | Least time between the starts of two passes that a trigger starts. |
+| `prevoutFailureThreshold` (syncer) | 5 | Failed passes in a row for want of prevouts before `ErrPersistentPrevoutsUnavailable` is sent once on `ErrorCh` (not fatal: the syncer keeps retrying). |
 
 - A block is stored only with the prevout of every input (`getblock` verbosity 3). When the node cannot
   provide them (a pruned block without undo data) nothing is stored and the pass is retried.
-- Two indexers on the same chain hold identical records for every block they both cover.
+- Two indexers on the same chain agree on the consensus-relevant records of every block they both cover
+  (blocks, txids, outpoints, outputs, prevouts, fees, UTXO set, outbox order). Fields that depend on
+  witness data (`vsize`) are taken from the node and are not part of that guarantee.
 - The store is read directly through `indexer.StorageHandler`: latest confirmed point, block by height or
-  hash, height-hash lookup, UTXOs as of a confirmed height (sorted by txid, vout), transaction by txid.
+  hash, height-hash lookup, UTXOs as of a confirmed height (sorted by txid in display-hex order, then
+  vout), transaction by txid. bbolt takes an exclusive lock on the file, so apex-bridge reads through the
+  same in-process `*bbolt.BBoltDatabase` as the indexer; a second process cannot open the file.
+- Trust: each validator runs its own fully validating node. Heights, proof of work, retargeting and witness
+  data come from it unchecked (the provider verifies only that blocks hash to their header, the Merkle root
+  and the fees). Spends are found in the indexer's own UTXO set, not from the prevout scripts the node
+  reports. Proof-of-work verification is a follow-up.
+- Operators: with the default `fatal` policy a deep reorg stops the indexer, and it stops again on every
+  restart until the operator switches `deepReorgPolicy` to `revert` or wipes the database and reindexes.
 
 ## Make targets
 
