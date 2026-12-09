@@ -2,6 +2,7 @@ package indexer_test
 
 import (
 	"context"
+	"errors"
 	"math/rand/v2"
 	"slices"
 	"sync"
@@ -12,6 +13,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/Ethernal-Tech/bitcoin-infrastructure/indexer"
+	indexerbbolt "github.com/Ethernal-Tech/bitcoin-infrastructure/indexer/db/bbolt"
 	"github.com/Ethernal-Tech/bitcoin-infrastructure/provider"
 )
 
@@ -287,15 +289,16 @@ func TestHeadView_HeadFailureDoesNotStallTheConfirmedChain(t *testing.T) {
 			waitConfirmed(t, h.db, 4)
 			requireNoFatal(t, h)
 
-			// The head blocks 5 and 6 have no rows, so the fee tip stays at the confirmed block.
+			// The first head fetch of every block failed. The row of block 5 was computed again when
+			// block 6 arrived; the newest block 6 has none yet, so the fee tip is 5.
 			_, err := h.db.GetFeeStats(6)
 			require.ErrorIs(t, err, indexer.ErrFeeStatsUnavailable)
 
 			tip, err := h.db.GetFeeTip()
 			require.NoError(t, err)
-			require.EqualValues(t, 4, tip.Height)
+			require.EqualValues(t, 5, tip.Height)
 
-			src, err := indexer.NewFeeRateSource(h.db, nil, indexer.FeeRateConfig{MaxFeeRate: maxRate})
+			src, err := indexer.NewFeeRateSource(h.db, chain, indexer.FeeRateConfig{MaxFeeRate: maxRate})
 			require.NoError(t, err)
 
 			_, err = src.Reference(t.Context())
@@ -324,28 +327,31 @@ func TestHeadView_CatchUpFetchesHeadBlocksNearTheTipOnly(t *testing.T) {
 	addr, _ := testAddress(t, 1)
 	chain := newFakeChain(t)
 
-	for range 199 {
-		chain.mine(t) // blocks 1..199
+	for range 399 {
+		chain.mine(t) // blocks 1..399
 	}
 
-	cfg := testConfig(addr) // depth 3, lookback 64
+	cfg := testConfig(addr) // depth 3
+	cfg.FeeStatsLookback = indexer.MinFeeStatsLookback(cfg.ConfirmationBlockCount)
+	require.EqualValues(t, 183, cfg.FeeStatsLookback)
+
 	h := start(t, chain, cfg, dbPath(t))
 
-	waitConfirmed(t, h.db, 197)
-	waitFeeTip(t, h.db, 199)
+	waitConfirmed(t, h.db, 397)
+	waitFeeTip(t, h.db, 399)
 
-	// 198 confirmed blocks (0..197) are fetched once each; of the 200 blocks only the 65 within 64
-	// blocks of the tip (135..199) are fetched a second time. Without the lookback it would be 398.
-	require.Equal(t, 198+65, chain.blockFetches())
+	// 398 confirmed blocks (0..397) are fetched once each; of the 400 blocks only the 184 within 183
+	// blocks of the tip (216..399) are fetched a second time. Without the lookback it would be 798.
+	require.Equal(t, 398+184, chain.blockFetches())
 
 	_, err := h.db.GetFeeStats(100)
 	require.ErrorIs(t, err, indexer.ErrFeeStatsUnavailable, "far below the tip: not kept")
 
-	for _, height := range []int64{135, 190, 197, 199} {
+	for _, height := range []int64{216, 300, 397, 399} {
 		feeStatsAt(t, h.db, height)
 	}
 
-	_, err = h.db.GetFeeStats(134)
+	_, err = h.db.GetFeeStats(215)
 	require.ErrorIs(t, err, indexer.ErrFeeStatsUnavailable)
 }
 
@@ -355,24 +361,41 @@ func TestHeadView_OldConfirmedStatsArePruned(t *testing.T) {
 
 	addr, _ := testAddress(t, 1)
 	chain := newFakeChain(t)
-	mineFees(t, chain, 1000, 1100, 1200, 1300, 1400, 1500, 1600, 1700, 1800, 1900) // 1..10
 
-	cfg := testConfig(addr)
-	cfg.FeeStatsRetention = 3 // tip 10 confirms 8: heights 5..8 stay
-
-	h := start(t, chain, cfg, dbPath(t))
-	waitConfirmed(t, h.db, 8)
-
-	for height := int64(0); height <= 4; height++ {
-		_, err := h.db.GetFeeStats(height)
-		require.ErrorIs(t, err, indexer.ErrFeeStatsUnavailable, "height %d", height)
+	for range 260 {
+		chain.mine(t) // blocks 1..260
 	}
 
-	for height := int64(5); height <= 10; height++ {
+	cfg := testConfig(addr)
+	cfg.FeeStatsLookback = indexer.MinFeeStatsLookback(cfg.ConfirmationBlockCount) // 183
+	cfg.FeeStatsRetention = 190
+
+	h := start(t, chain, cfg, dbPath(t))
+	waitConfirmed(t, h.db, 258)
+
+	// Blocks 77..258 are within the lookback of the tip 260 and got statistics; older ones never did.
+	feeStatsAt(t, h.db, 77)
+
+	_, err := h.db.GetFeeStats(76)
+	require.ErrorIs(t, err, indexer.ErrFeeStatsUnavailable)
+
+	// 30 more blocks: confirmed 288 keeps the statistics of 98..288, the ones below are pruned.
+	for range 30 {
+		chain.mine(t)
+	}
+
+	waitConfirmed(t, h.db, 288)
+
+	for _, height := range []int64{77, 90, 97} {
+		_, err := h.db.GetFeeStats(height)
+		require.ErrorIs(t, err, indexer.ErrFeeStatsUnavailable, "height %d is pruned", height)
+	}
+
+	for _, height := range []int64{98, 150, 288} {
 		feeStatsAt(t, h.db, height)
 	}
 
-	_, err := h.db.GetConfirmedBlockByHeight(2)
+	_, err = h.db.GetConfirmedBlockByHeight(90)
 	require.NoError(t, err, "only the statistics are pruned, the blocks stay")
 }
 
@@ -476,4 +499,194 @@ func TestComputeBlockFeeStats_AgreesWithCoreOnClassesOfEqualSatPerVByte(t *testi
 			require.Equal(t, want[i], got.FeeRatePercentiles[i].SatPerVByte(), "round %d percentile %d", round, i)
 		}
 	}
+}
+
+// A head block that has no statistics (its first fetch failed) gets them on the next roll forward,
+// before it is confirmed, and the failure is alerted once.
+func TestHeadView_MissingHeadStatsAreRetriedOnTheNextBlock(t *testing.T) {
+	t.Parallel()
+
+	addr, _ := testAddress(t, 1)
+	chain := newFakeChain(t)
+	mineFees(t, chain, 1000, 1100, 1200, 1300, 1400, 1500, 1600, 1700) // 1..8
+
+	cfg := testConfig(addr)
+	cfg.ConfirmationBlockCount = 4 // the queue holds three blocks
+
+	d := drive(t, chain, cfg)
+
+	var (
+		mu     sync.Mutex
+		alerts []error
+	)
+
+	d.idx.SetAlertFunc(func(err error) {
+		mu.Lock()
+		defer mu.Unlock()
+
+		alerts = append(alerts, err)
+	})
+
+	d.forward(t, 0, 2)
+
+	// Block 3 is a head block whose fetch fails (the block it confirms, 0, is fetched fine).
+	failing := map[indexer.Hash]bool{d.header(t, 3).Hash: true}
+
+	require.NoError(t, d.idx.RollForward(d.header(t, 3), selectiveRetriever{retrieverOf(chain), failing}))
+
+	_, err := d.fee.GetFeeStats(3)
+	require.ErrorIs(t, err, indexer.ErrFeeStatsUnavailable)
+
+	// Block 4 fails to fetch as well; block 3 is tried again, fails again, and is not alerted twice.
+	failing[d.header(t, 4).Hash] = true
+
+	require.NoError(t, d.idx.RollForward(d.header(t, 4), selectiveRetriever{retrieverOf(chain), failing}))
+
+	mu.Lock()
+	require.Len(t, alerts, 2, "one alert for each of the blocks 3 and 4")
+	mu.Unlock()
+
+	// The node answers again: block 5 arrives and the rows of 3 and 4 are filled in, while they are
+	// still head blocks (the confirmed block is 2).
+	d.forward(t, 5, 5)
+
+	confirmed, err := d.db.GetLatestConfirmedPoint()
+	require.NoError(t, err)
+	require.EqualValues(t, 2, confirmed.Height)
+
+	require.Equal(t, rateOf(1200), feeStatsAt(t, d.fee, 3).P75())
+	require.Equal(t, rateOf(1300), feeStatsAt(t, d.fee, 4).P75())
+	require.Equal(t, rateOf(1400), feeStatsAt(t, d.fee, 5).P75())
+
+	mu.Lock()
+	require.Len(t, alerts, 2, "no new alert when the retry succeeds")
+	mu.Unlock()
+}
+
+// selectiveRetriever fails to give the blocks whose hash is in failing.
+type selectiveRetriever struct {
+	inner   chainRetriever
+	failing map[indexer.Hash]bool
+}
+
+func (r selectiveRetriever) GetBlock(h indexer.BlockHeader) (*provider.Block, error) {
+	if r.failing[h.Hash] {
+		return nil, provider.ErrNotOnBestChain
+	}
+
+	return r.inner.GetBlock(h)
+}
+
+// failingRevertDB is a database whose RevertTo fails.
+type failingRevertDB struct {
+	*indexerbbolt.BBoltDatabase
+}
+
+func (failingRevertDB) RevertTo(indexer.BlockPoint) error { return errors.New("disk full") }
+
+// When the revert of a deep reorg fails the indexer halts, and it must not keep serving the head
+// statistics of the branch the node left.
+func TestHeadView_FailedRevertDeletesTheHeadStats(t *testing.T) {
+	t.Parallel()
+
+	addr, _ := testAddress(t, 1)
+	chain := newFakeChain(t)
+	mineFees(t, chain, 1000, 1100, 1200, 1300, 1400, 1500) // 1..6
+
+	db := failingRevertDB{openDB(t, dbPath(t))}
+	t.Cleanup(func() { _ = db.Close() })
+
+	cfg := testConfig(addr)
+	cfg.DeepReorgPolicy = indexer.DeepReorgRevert
+
+	idx, err := indexer.NewBlockIndexer(cfg, db, nil, hclog.NewNullLogger())
+	require.NoError(t, err)
+
+	d := &driven{chain: chain, db: db, idx: idx, fee: db}
+
+	_, err = idx.Reset()
+	require.NoError(t, err)
+
+	d.forward(t, 0, 6) // confirmed 4, heads 5 and 6
+
+	err = idx.RollBackward(d.point(t, 2))
+	require.ErrorIs(t, err, indexer.ErrBlockIndexerFatal)
+	require.ErrorContains(t, err, "disk full")
+
+	d.requireNoStatsAbove(t, 4, 6)
+}
+
+func TestBlockIndexer_FeeStatsLookbackAndRetentionAreValidated(t *testing.T) {
+	t.Parallel()
+
+	addr, _ := testAddress(t, 1)
+
+	require.EqualValues(t, 6+12+144+12+12, indexer.MinFeeStatsLookback(6))
+	require.EqualValues(t, 1000+12+144+12+12, indexer.MinFeeStatsLookback(1000))
+
+	// What a FeeRateConfig accepts at most fits the floor: the two cannot disagree.
+	worst := indexer.FeeRateConfig{
+		HeightRoundingThreshold: indexer.MaxFeeHeightRoundingThreshold, TipOffset: indexer.MaxFeeTipOffset,
+		MaxTipLag: indexer.MaxFeeTipLag, Window: indexer.MaxFeeWindow, MaxFeeRate: maxRate,
+	}.WithDefaults()
+	require.NoError(t, worst.Validate())
+	require.LessOrEqual(t, worst.HeightRoundingThreshold+worst.TipOffset+worst.MaxTipLag+uint64(worst.Window),
+		indexer.MinFeeStatsLookback(0))
+
+	floor := indexer.MinFeeStatsLookback(3)
+
+	tests := map[string]struct {
+		lookback, retention uint64
+		ok                  bool
+	}{
+		"defaults":                 {0, 0, true},
+		"the floor":                {floor, floor, true},
+		"below the floor":          {floor - 1, 2016, false},
+		"retention below lookback": {floor + 10, floor + 9, false},
+		"large lookback":           {5000, 0, true}, // the default retention follows it
+	}
+
+	for name, tt := range tests {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+
+			cfg := testConfig(addr)
+			cfg.FeeStatsLookback, cfg.FeeStatsRetention = tt.lookback, tt.retention
+
+			idx, err := indexer.NewBlockIndexer(cfg, openDB(t, dbPath(t)), nil, nil)
+			if !tt.ok {
+				require.ErrorIs(t, err, indexer.ErrInvalidConfig)
+
+				return
+			}
+
+			require.NoError(t, err)
+			require.GreaterOrEqual(t, idx.Config().FeeStatsLookback, floor)
+			require.GreaterOrEqual(t, idx.Config().FeeStatsRetention, idx.Config().FeeStatsLookback)
+		})
+	}
+}
+
+// noFeeStatsDB hides the fee statistics methods of a database.
+type noFeeStatsDB struct{ indexer.Database }
+
+func TestBlockIndexer_WarnsOnceWhenTheDatabaseKeepsNoFeeStats(t *testing.T) {
+	t.Parallel()
+
+	addr, _ := testAddress(t, 1)
+
+	var out syncBuffer
+
+	logger := hclog.New(&hclog.LoggerOptions{Output: &out, Level: hclog.Warn})
+
+	_, err := indexer.NewBlockIndexer(testConfig(addr), noFeeStatsDB{openDB(t, dbPath(t))}, nil, logger)
+	require.NoError(t, err)
+	require.Contains(t, out.String(), "keeps no fee statistics")
+
+	var quiet syncBuffer
+
+	_, err = indexer.NewBlockIndexer(testConfig(addr), openDB(t, dbPath(t)), nil,
+		hclog.New(&hclog.LoggerOptions{Output: &quiet, Level: hclog.Warn}))
+	require.NoError(t, err)
+	require.NotContains(t, quiet.String(), "fee statistics")
 }

@@ -170,7 +170,8 @@ type FeeStatsStorage interface {
 	GetFeeTip() (*BlockPoint, error)
 	// GetFeeSnapshot reads, in one database snapshot, the fee tip, the latest confirmed block and
 	// the statistics of the window blocks that end at the block feeHeight(tip) returns (ascending
-	// by height). An error of feeHeight is returned as it is. ErrFeeStatsUnavailable is returned
+	// by height). feeHeight runs inside the read transaction: it must be pure and fast, and must not
+	// call the store. An error of feeHeight is returned as it is. ErrFeeStatsUnavailable is returned
 	// when the store has no tip or lacks a block of the window.
 	GetFeeSnapshot(feeHeight func(tip BlockPoint) (int64, error), window uint) (*FeeSnapshot, error)
 }
@@ -208,7 +209,9 @@ type TipHinter interface {
 
 // AlertReceiver is optionally implemented by a BlockSyncerHandler that reports non-fatal problems
 // (a head block whose fee statistics could not be computed). NewBlockSyncer gives it the function
-// that puts an alert on the syncer's AlertCh.
+// that puts an alert on the syncer's AlertCh. That channel holds one alert and drops the oldest
+// unread one for a newer, so a head fee statistics alert may replace, or be replaced by, another
+// alert (such as ErrPersistentPrevoutsUnavailable) when nobody reads fast enough.
 type AlertReceiver interface {
 	SetAlertFunc(alert func(error))
 }

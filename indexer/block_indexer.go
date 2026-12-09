@@ -64,16 +64,30 @@ type BlockIndexerConfig struct {
 	AllowLowConfirmationsOnMainnet bool `json:"allowLowConfirmationsOnMainnet"`
 	// FeeStatsLookback is how far below the node's best block (in blocks) fee statistics are still
 	// computed. Blocks further below are not fetched a second time as head blocks and their
-	// confirmed statistics are not stored: fee statistics only matter near the tip. It must cover
-	// the fee window, the rounding threshold and the tip lag. Zero means DefaultFeeStatsLookback.
+	// confirmed statistics are not stored: fee statistics only matter near the tip. At least
+	// MinFeeStatsLookback(ConfirmationBlockCount), which covers every fee window, rounding threshold,
+	// tip offset and tip lag a FeeRateConfig accepts. Zero means that floor, or DefaultFeeStatsLookback
+	// when it is larger.
 	FeeStatsLookback uint64 `json:"feeStatsLookback"`
-	// FeeStatsRetention is the number of confirmed blocks whose fee statistics are kept. Zero
-	// means DefaultFeeStatsRetention.
+	// FeeStatsRetention is the number of confirmed blocks whose fee statistics are kept; at least
+	// FeeStatsLookback. Zero means DefaultFeeStatsRetention, or FeeStatsLookback when it is larger.
 	FeeStatsRetention uint64 `json:"feeStatsRetention"`
 }
 
-// DefaultFeeStatsLookback is the default BlockIndexerConfig.FeeStatsLookback.
-const DefaultFeeStatsLookback uint64 = 64
+// DefaultFeeStatsLookback is the default BlockIndexerConfig.FeeStatsLookback for a small
+// confirmation depth.
+const DefaultFeeStatsLookback uint64 = 200
+
+// MinFeeStatsLookback is the smallest BlockIndexerConfig.FeeStatsLookback that is safe with the given
+// confirmation depth: the fee reference block can be as far below the node's tip as the tip lag, the
+// rounding threshold, the tip offset and the window together, at their largest accepted values
+// (MaxFeeTipLag, MaxFeeHeightRoundingThreshold, MaxFeeTipOffset, MaxFeeWindow), plus the depth.
+// FeeRateConfig.Validate refuses values above those maxima, so a FeeRateConfig and a
+// BlockIndexerConfig that pass their checks cannot disagree.
+func MinFeeStatsLookback(confirmationBlockCount uint) uint64 {
+	return uint64(confirmationBlockCount) + uint64(MaxFeeWindow) + MaxFeeHeightRoundingThreshold +
+		MaxFeeTipLag + MaxFeeTipOffset
+}
 
 // ErrHeadFeeStatsUnavailable is the cause of a non-fatal alert: the fee statistics of a block could
 // not be computed. The block is indexed as usual and has no statistics, so the fee rate fails
@@ -104,9 +118,9 @@ type BlockIndexer struct {
 	// a block does not compute them again.
 	headStats map[Hash]*BlockFeeStats
 	alert     func(error)
-	// alerted is the block of the last head statistics alert: a repeated pass over the same block
-	// does not alert again, so such alerts do not hide the syncer's own.
-	alerted Hash
+	// alerted holds the queued blocks whose statistics failure was alerted: a repeated pass over the
+	// same block does not alert again, so such alerts do not hide the syncer's own.
+	alerted map[Hash]struct{}
 }
 
 var (
@@ -122,14 +136,6 @@ func NewBlockIndexer(
 ) (*BlockIndexer, error) {
 	if config.ConfirmationBlockCount == 0 {
 		config.ConfirmationBlockCount = DefaultConfirmationBlockCount
-	}
-
-	if config.FeeStatsLookback == 0 {
-		config.FeeStatsLookback = DefaultFeeStatsLookback
-	}
-
-	if config.FeeStatsRetention == 0 {
-		config.FeeStatsRetention = DefaultFeeStatsRetention
 	}
 
 	if config.DeepReorgPolicy == "" {
@@ -153,6 +159,26 @@ func NewBlockIndexer(
 		!config.AllowLowConfirmationsOnMainnet {
 		return nil, fmt.Errorf("%w: %d confirmations are too few for mainnet (minimum %d)", ErrInvalidConfig,
 			config.ConfirmationBlockCount, MinMainnetConfirmationBlockCount)
+	}
+
+	floor := MinFeeStatsLookback(config.ConfirmationBlockCount)
+
+	if config.FeeStatsLookback == 0 {
+		config.FeeStatsLookback = max(DefaultFeeStatsLookback, floor)
+	}
+
+	if config.FeeStatsRetention == 0 {
+		config.FeeStatsRetention = max(DefaultFeeStatsRetention, config.FeeStatsLookback)
+	}
+
+	if config.FeeStatsLookback < floor {
+		return nil, fmt.Errorf("%w: fee stats lookback %d is below %d, what %d confirmations and the largest fee window need",
+			ErrInvalidConfig, config.FeeStatsLookback, floor, config.ConfirmationBlockCount)
+	}
+
+	if config.FeeStatsRetention < config.FeeStatsLookback {
+		return nil, fmt.Errorf("%w: fee stats retention %d is below the lookback %d", ErrInvalidConfig,
+			config.FeeStatsRetention, config.FeeStatsLookback)
 	}
 
 	if config.StartHash != "" {
@@ -192,11 +218,16 @@ func NewBlockIndexer(
 		return nil, err
 	}
 
-	feeDB, _ := db.(FeeStatsDatabase)
+	feeDB, hasFeeDB := db.(FeeStatsDatabase)
+	if !hasFeeDB {
+		logger.Warn("The database keeps no fee statistics (it does not implement FeeStatsDatabase): " +
+			"the fee rate is not available")
+	}
 
 	return &BlockIndexer{
 		feeDB:     feeDB,
 		headStats: map[Hash]*BlockFeeStats{},
+		alerted:   map[Hash]struct{}{},
 		config:    config,
 		params:    params,
 		depth:     int(config.ConfirmationBlockCount),
@@ -346,7 +377,7 @@ func (bi *BlockIndexer) RollBackward(point BlockPoint) error {
 	bi.logger.Warn("Deep reorg: reverting confirmed blocks", "to", point.String(), "latest", bi.latest.String())
 
 	if err := bi.db.RevertTo(point); err != nil {
-		return errors.Join(ErrBlockIndexerFatal, fmt.Errorf("revert to %s: %w", point, err))
+		return bi.failDroppingHead(errors.Join(ErrBlockIndexerFatal, fmt.Errorf("revert to %s: %w", point, err)))
 	}
 
 	bi.latest = &point
@@ -393,6 +424,12 @@ func (bi *BlockIndexer) pruneStatsCache() {
 			delete(bi.headStats, hash)
 		}
 	}
+
+	for hash := range bi.alerted {
+		if _, ok := keep[hash]; !ok {
+			delete(bi.alerted, hash)
+		}
+	}
 }
 
 // isLatest compares with the latest confirmed point; the hash of the point before the first
@@ -436,6 +473,8 @@ func (bi *BlockIndexer) rollForward(header BlockHeader, retriever BlockRetriever
 		return nil, nil, err
 	}
 
+	bi.retryMissingHeadStats(retriever)
+
 	// The queue holds depth-1 blocks. With one more the oldest has depth confirmations.
 	if len(bi.queue) < bi.depth-1 {
 		// A head block: only its fee statistics are kept, nothing else of it is used. A failure
@@ -469,6 +508,7 @@ func (bi *BlockIndexer) rollForward(header BlockHeader, retriever BlockRetriever
 	}
 
 	delete(bi.headStats, toConfirm.Hash)
+	delete(bi.alerted, toConfirm.Hash)
 
 	return block, txs, nil
 }
@@ -548,13 +588,33 @@ func (bi *BlockIndexer) computeHeadStats(header BlockHeader, retriever BlockRetr
 
 	bi.logger.Warn("Fee statistics of a head block are unavailable", "block", header.Point().String(), "error", err)
 
-	if bi.alert != nil && bi.alerted != header.Hash {
-		bi.alerted = header.Hash
+	if _, done := bi.alerted[header.Hash]; bi.alert != nil && !done {
+		bi.alerted[header.Hash] = struct{}{}
 
 		bi.alert(fmt.Errorf("%w: %s: %w", ErrHeadFeeStatsUnavailable, header.Point(), err))
 	}
 
 	return nil
+}
+
+// retryMissingHeadStats computes again the statistics of the queued blocks that have none (an
+// earlier attempt failed), so a transient failure does not leave the head view with a hole until
+// the block is confirmed. The block that this call confirms is left out. A block that is still
+// failing alerts only once.
+func (bi *BlockIndexer) retryMissingHeadStats(retriever BlockRetriever) {
+	if bi.feeDB == nil {
+		return
+	}
+
+	confirming := bi.depth > 1 && len(bi.queue) >= bi.depth-1
+
+	for i, queued := range bi.queue {
+		if (confirming && i == 0) || bi.headStats[queued.Hash] != nil {
+			continue
+		}
+
+		bi.storeHeadStats(queued, retriever)
+	}
 }
 
 // storeHeadStats computes and stores the statistics of a head block that joins the queue.

@@ -230,7 +230,7 @@ func TestHeadView_IndexersStartedAtDifferentHeightsAgreeOnTheBaseRate(t *testing
 
 		waitFeeTip(t, h.db, 15)
 
-		src, err := indexer.NewFeeRateSource(h.db, nil, indexer.FeeRateConfig{MaxFeeRate: maxRate})
+		src, err := indexer.NewFeeRateSource(h.db, chain, indexer.FeeRateConfig{MaxFeeRate: maxRate})
 		require.NoError(t, err)
 
 		ref, err := src.Reference(t.Context())
@@ -240,13 +240,14 @@ func TestHeadView_IndexersStartedAtDifferentHeightsAgreeOnTheBaseRate(t *testing
 	}
 
 	want := &indexer.FeeReference{
-		Tip: refs[0].Tip, Height: 11, Hash: refs[0].Hash, Window: 1, RawP75: rateOf(2100), BaseRate: rateOf(2100),
+		Tip: refs[0].Tip, Height: 11, Hash: refs[0].Hash, RawP75: rateOf(2100), BaseRate: rateOf(2100),
 	}
 
 	wantHash, err := chain.GetBlockHash(t.Context(), 11)
 	require.NoError(t, err)
 
 	want.Hash = wantHash
+	want.Window = []indexer.BlockPoint{{Height: 11, Hash: wantHash}}
 	want.Tip.Height = 15
 
 	// Whether H_fee is a confirmed block depends on the depth only: 11 is confirmed at depth 3 (tip
@@ -265,7 +266,7 @@ func TestHeadView_IndexersStartedAtDifferentHeightsAgreeOnTheBaseRate(t *testing
 	late := start(t, chain, cfg, dbPath(t))
 	waitFeeTip(t, late.db, 15)
 
-	src, err := indexer.NewFeeRateSource(late.db, nil, indexer.FeeRateConfig{MaxFeeRate: maxRate})
+	src, err := indexer.NewFeeRateSource(late.db, chain, indexer.FeeRateConfig{MaxFeeRate: maxRate})
 	require.NoError(t, err)
 
 	ref, err := src.Reference(t.Context())

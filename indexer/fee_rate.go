@@ -26,6 +26,13 @@ const (
 	DefaultFeeWindow uint = 1
 	// MaxFeeWindow is the largest FeeRateConfig.Window.
 	MaxFeeWindow uint = 12
+	// MaxFeeHeightRoundingThreshold is the largest FeeRateConfig.HeightRoundingThreshold (a day of
+	// blocks).
+	MaxFeeHeightRoundingThreshold uint64 = 144
+	// MaxFeeTipOffset is the largest FeeRateConfig.TipOffset.
+	MaxFeeTipOffset uint64 = 12
+	// MaxFeeTipLag is the largest FeeRateConfig.MaxTipLag.
+	MaxFeeTipLag uint64 = 12
 	// DefaultMaxTipLag is the default FeeRateConfig.MaxTipLag.
 	DefaultMaxTipLag uint64 = 2
 	// DefaultFeeStatsRetention is the number of confirmed blocks whose fee statistics are kept.
@@ -119,8 +126,13 @@ func (c FeeRateConfig) Validate() error {
 	switch {
 	case c.HeightRoundingThreshold == 0:
 		return fmt.Errorf("%w: zero rounding threshold", ErrInvalidFeeConfig)
-	case c.TipOffset == 0:
-		return fmt.Errorf("%w: the tip offset must be at least 1", ErrInvalidFeeConfig)
+	case c.HeightRoundingThreshold > MaxFeeHeightRoundingThreshold:
+		return fmt.Errorf("%w: rounding threshold %d is above %d", ErrInvalidFeeConfig, c.HeightRoundingThreshold,
+			MaxFeeHeightRoundingThreshold)
+	case c.TipOffset == 0 || c.TipOffset > MaxFeeTipOffset:
+		return fmt.Errorf("%w: the tip offset %d is not in [1, %d]", ErrInvalidFeeConfig, c.TipOffset, MaxFeeTipOffset)
+	case c.MaxTipLag > MaxFeeTipLag:
+		return fmt.Errorf("%w: max tip lag %d is above %d", ErrInvalidFeeConfig, c.MaxTipLag, MaxFeeTipLag)
 	case !(c.NoBatchPeriodPercent > 0 && c.NoBatchPeriodPercent < 0.5):
 		return fmt.Errorf("%w: no batch period percent %v is not in (0, 0.5)", ErrInvalidFeeConfig,
 			c.NoBatchPeriodPercent)
@@ -188,8 +200,10 @@ type FeeReference struct {
 	// signatures differ and no quorum forms, which only costs liveness.
 	Height int64
 	Hash   Hash
-	// Window is the number of blocks the rate is taken from.
-	Window uint
+	// Window lists the blocks the rate is taken from, ascending by height; the last one is H_fee.
+	// The batcher must check each of them against its own best chain (Reference does it against the
+	// node it was given).
+	Window []BlockPoint
 	// RawP75 is the median of the window's 75th percentiles before the clamp. Never use it for fees;
 	// use BaseRate.
 	RawP75 FeeRateSatPerKvB
@@ -219,10 +233,14 @@ type FeeRateSource struct {
 }
 
 // NewFeeRateSource validates the config (defaults applied to unset fields) and returns the source.
-// chain is the node the indexer follows. When it is not nil, Reference checks the freshness of
-// the fee tip and that the window blocks are on the node's best chain. It may be nil when the
-// caller does both checks itself (compare FeeReference.Hash and Tip with its own node).
+// chain is the node the indexer follows and is required: Reference checks the freshness of the fee
+// tip and that every window block is on the node's best chain, so a lagging indexer or one that
+// followed another branch cannot give a rate.
 func NewFeeRateSource(stats FeeStatsStorage, chain FeeChainSource, config FeeRateConfig) (*FeeRateSource, error) {
+	if stats == nil || chain == nil {
+		return nil, fmt.Errorf("%w: the fee statistics and the chain source are required", ErrInvalidFeeConfig)
+	}
+
 	config = config.WithDefaults()
 	if err := config.Validate(); err != nil {
 		return nil, err
@@ -246,30 +264,63 @@ func (s *FeeRateSource) Config() FeeRateConfig {
 // an empty or near-empty block at H_fee does not raise the fee (the relayer's boost covers a
 // sudden spike). A Window above 1 takes the median and so ignores one such block.
 func (s *FeeRateSource) Reference(ctx context.Context) (*FeeReference, error) {
-	snap, err := s.stats.GetFeeSnapshot(s.feeHeight, s.config.Window)
+	var feeHeight int64
+
+	snap, err := s.stats.GetFeeSnapshot(func(tip BlockPoint) (int64, error) {
+		height, err := s.feeHeight(tip)
+		feeHeight = height
+
+		return height, err
+	}, s.config.Window)
 	if err != nil {
 		return nil, err
 	}
 
-	last := snap.Stats[len(snap.Stats)-1]
-
-	if s.chain != nil {
-		if err := s.checkNode(ctx, snap); err != nil {
-			return nil, err
-		}
+	if err := s.checkSnapshot(snap, feeHeight); err != nil {
+		return nil, err
 	}
 
+	if err := s.checkNode(ctx, snap); err != nil {
+		return nil, err
+	}
+
+	last := snap.Stats[len(snap.Stats)-1]
 	raw := medianP75(snap.Stats)
+
+	window := make([]BlockPoint, len(snap.Stats))
+	for i, st := range snap.Stats {
+		window[i] = st.Point()
+	}
 
 	return &FeeReference{
 		Tip:       snap.Tip,
 		Height:    last.Height,
 		Hash:      last.Hash,
-		Window:    s.config.Window,
+		Window:    window,
 		RawP75:    raw,
 		BaseRate:  ClampFeeRate(raw, s.config.MinFeeRate, s.config.MaxFeeRate),
 		Confirmed: snap.Confirmed != nil && last.Height <= snap.Confirmed.Height,
 	}, nil
+}
+
+// checkSnapshot refuses a snapshot that is not the Window blocks ending at feeHeight, ascending
+// and without gaps: a storage that returns fewer or other blocks cannot give a rate.
+func (s *FeeRateSource) checkSnapshot(snap *FeeSnapshot, feeHeight int64) error {
+	if snap == nil || len(snap.Stats) != int(s.config.Window) {
+		return fmt.Errorf("%w: the snapshot does not hold the %d blocks of the window", ErrFeeStatsUnavailable,
+			s.config.Window)
+	}
+
+	first := feeHeight - int64(len(snap.Stats)) + 1
+
+	for i, st := range snap.Stats {
+		if st == nil || st.Height != first+int64(i) {
+			return fmt.Errorf("%w: the window of the snapshot is not the blocks %d to %d", ErrFeeStatsUnavailable,
+				first, feeHeight)
+		}
+	}
+
+	return nil
 }
 
 // feeHeight derives H_fee from the tip and checks the rounding period and the window.
