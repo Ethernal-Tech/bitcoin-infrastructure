@@ -123,9 +123,10 @@ type Note struct {
 	OperationFee uint64
 }
 
-// Fees returns the sum of both fees.
-func (n *Note) Fees() uint64 {
-	return n.BridgingFee + n.OperationFee // each is at most MaxFee, so this cannot overflow
+// fees returns the sum of both fees. The note must be valid: each fee is then at most MaxFee,
+// so the sum cannot overflow.
+func (n *Note) fees() uint64 {
+	return n.BridgingFee + n.OperationFee
 }
 
 // Validate checks every field of the note.

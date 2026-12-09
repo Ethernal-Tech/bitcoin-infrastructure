@@ -6,6 +6,9 @@ import (
 	"errors"
 	"fmt"
 
+	"github.com/btcsuite/btcd/address/v2"
+	"github.com/btcsuite/btcd/btcec/v2"
+	"github.com/btcsuite/btcd/btcec/v2/schnorr"
 	"github.com/btcsuite/btcd/chainhash/v2"
 	"github.com/btcsuite/btcd/psbt/v2"
 	"github.com/btcsuite/btcd/txscript/v2"
@@ -58,24 +61,67 @@ type sender struct {
 	// tapKey is the optional x-only internal key of a P2TR sender, added to the PSBT inputs
 	// because some wallets need it to find the key.
 	tapKey []byte
+	// redeem is the redeem script of a P2SH sender (P2SH-P2WPKH), put in the PSBT inputs.
+	redeem []byte
 }
 
-func newSender(network common.Network, addr string, tapKey []byte) (*sender, error) {
+func newSender(network common.Network, addr string, tapKey, redeem []byte) (*sender, error) {
 	script, err := wallet.PkScriptFromAddress(addr, network)
 	if err != nil {
 		return nil, fmt.Errorf("sender: %w", err)
 	}
 
-	if len(tapKey) != 0 && (len(tapKey) != taprootKeyLen || !txscript.IsPayToTaproot(script)) {
-		return nil, errors.New("sender: taproot internal key must be 32 bytes and the sender a P2TR address")
+	switch {
+	case txscript.IsPayToScriptHash(script):
+		// Only P2SH-P2WPKH is sized and supported; the redeem script proves it is that.
+		if len(redeem) == 0 {
+			return nil, errors.New("sender: a P2SH sender needs its redeem script")
+		}
+
+		if !bytes.Equal(address.Hash160(redeem), script[2:22]) {
+			return nil, errors.New("sender: the redeem script does not match the P2SH address")
+		}
+
+		if !txscript.IsPayToWitnessPubKeyHash(redeem) {
+			return nil, errors.New("sender: only P2SH-P2WPKH senders are supported (redeem script is not P2WPKH)")
+		}
+	case len(redeem) != 0:
+		return nil, errors.New("sender: a redeem script is only for a P2SH sender")
 	}
 
-	return &sender{addr: addr, script: script, tapKey: tapKey}, nil
+	if len(tapKey) != 0 {
+		if err := checkTaprootKey(script, tapKey); err != nil {
+			return nil, err
+		}
+	}
+
+	return &sender{addr: addr, script: script, tapKey: tapKey, redeem: redeem}, nil
+}
+
+// checkTaprootKey checks that the address is the key-path-only P2TR address of the internal key
+// (the output key is the internal key tweaked with no script tree).
+func checkTaprootKey(script, tapKey []byte) error {
+	if !txscript.IsPayToTaproot(script) || len(tapKey) != taprootKeyLen {
+		return errors.New("sender: taproot internal key must be 32 bytes and the sender a P2TR address")
+	}
+
+	internal, err := btcec.ParsePubKey(append([]byte{0x02}, tapKey...))
+	if err != nil {
+		return fmt.Errorf("sender: taproot internal key: %w", err)
+	}
+
+	outputKey := schnorr.SerializePubKey(txscript.ComputeTaprootKeyNoScript(internal))
+	if !bytes.Equal(outputKey, script[2:]) {
+		return errors.New("sender: taproot internal key does not match the sender address")
+	}
+
+	return nil
 }
 
 // feeParams are the fee settings of a request.
 type feeParams struct {
 	rate             provider.FeeRate
+	maxRate          provider.FeeRate
 	confTarget       int
 	allowUnconfirmed bool
 }
@@ -114,6 +160,7 @@ func buildPSBT(
 		Outputs:          outputs,
 		ChangeScript:     from.script,
 		FeeRate:          rate,
+		MaxFeeRate:       fp.maxRate,
 	})
 	if err != nil {
 		return nil, err
@@ -161,30 +208,35 @@ func newPacket(
 		return nil, fmt.Errorf("create PSBT updater: %w", err)
 	}
 
-	// Legacy and nested-segwit inputs need the whole previous transaction. All inputs share
-	// the sender's script, so one kind applies to all of them.
-	needFullTx := txscript.IsPayToPubKeyHash(from.script) || txscript.IsPayToScriptHash(from.script)
+	// The signer must be able to check the amount it signs for: segwit inputs carry the witness
+	// UTXO and, except for Taproot, the whole previous transaction as well, since a signature of
+	// a segwit v0 input does not commit to the amount of other inputs and a lying UTXO could make
+	// a wallet pay a hidden fee. All inputs share the sender's script, so one kind applies.
+	isP2TR := txscript.IsPayToTaproot(from.script)
+	needFullTx := !isP2TR
+	needWitness := !txscript.IsPayToPubKeyHash(from.script)
 	prevTxs := make(map[chainhash.Hash]*wire.MsgTx)
 
 	for i, in := range plan.Inputs {
-		if !needFullTx {
+		if needFullTx {
+			prev, err := fetchPrevTx(ctx, p, prevTxs, in)
+			if err != nil {
+				return nil, fmt.Errorf("input %d: %w", i, err)
+			}
+
+			if err := updater.AddInNonWitnessUtxo(prev, i); err != nil {
+				return nil, fmt.Errorf("input %d: previous transaction: %w", i, err)
+			}
+		}
+
+		if needWitness {
 			if err := updater.AddInWitnessUtxo(wire.NewTxOut(in.Utxo.Value, in.PkScript), i); err != nil {
 				return nil, fmt.Errorf("input %d: witness UTXO: %w", i, err)
 			}
-
-			packet.Inputs[i].TaprootInternalKey = bytes.Clone(from.tapKey)
-
-			continue
 		}
 
-		prev, err := fetchPrevTx(ctx, p, prevTxs, in)
-		if err != nil {
-			return nil, fmt.Errorf("input %d: %w", i, err)
-		}
-
-		if err := updater.AddInNonWitnessUtxo(prev, i); err != nil {
-			return nil, fmt.Errorf("input %d: previous transaction: %w", i, err)
-		}
+		packet.Inputs[i].TaprootInternalKey = bytes.Clone(from.tapKey)
+		packet.Inputs[i].RedeemScript = bytes.Clone(from.redeem)
 	}
 
 	return packet, nil

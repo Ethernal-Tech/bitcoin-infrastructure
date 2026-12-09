@@ -228,7 +228,7 @@ func TestDecodeNoteAcceptsCapBoundary(t *testing.T) {
 	require.NoError(t, err)
 	require.EqualValues(t, sendtx.MaxFee, note.BridgingFee)
 	require.EqualValues(t, 256, note.OperationFee)
-	require.EqualValues(t, sendtx.MaxFee+256, note.Fees())
+	require.EqualValues(t, uint64(sendtx.MaxFee)+256, note.BridgingFee+note.OperationFee)
 }
 
 func TestEncodeRejects(t *testing.T) {

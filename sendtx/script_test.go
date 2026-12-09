@@ -221,6 +221,9 @@ func FuzzParseNoteScript(f *testing.F) {
 			return
 		}
 
+		// Whatever parses as a note is counted as one by ParseDeposit.
+		require.True(t, sendtx.IsNoteCandidate(script))
+
 		again, err := sendtx.NoteScript(note)
 		require.NoError(t, err)
 		require.Equal(t, script, again)

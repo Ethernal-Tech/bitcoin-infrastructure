@@ -105,28 +105,10 @@ func ParseNoteScript(script []byte) (*Note, error) {
 	return DecodeNote(payload)
 }
 
-// looksLikeNote reports whether an output script is an OP_RETURN whose first push starts with
-// the SKY magic, however malformed the rest is. A deposit counts such outputs, so a malformed
-// note is a rejected deposit rather than an ignored output.
-func looksLikeNote(script []byte) bool {
-	if len(script) < 2 || script[0] != txscript.OP_RETURN {
-		return false
-	}
-
-	var data []byte
-
-	switch op := script[1]; {
-	case op >= txscript.OP_DATA_1 && op <= txscript.OP_DATA_75:
-		data = script[2:]
-	case op == txscript.OP_PUSHDATA1 && len(script) >= 3:
-		data = script[3:]
-	case op == txscript.OP_PUSHDATA2 && len(script) >= 4:
-		data = script[4:]
-	case op == txscript.OP_PUSHDATA4 && len(script) >= 6:
-		data = script[6:]
-	default:
-		return false
-	}
-
-	return bytes.HasPrefix(data, Magic[:])
+// IsNoteCandidate reports whether an output script has to be treated as a SKY note output: an
+// OP_RETURN script that contains the SKY magic anywhere, however malformed the rest is. ParseDeposit
+// counts these, so a note hidden behind another push or opcode makes a deposit invalid instead of
+// being ignored, and every script ParseNoteScript accepts is a candidate.
+func IsNoteCandidate(script []byte) bool {
+	return len(script) > 0 && script[0] == txscript.OP_RETURN && bytes.Contains(script, Magic[:])
 }

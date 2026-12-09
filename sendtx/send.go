@@ -1,6 +1,7 @@
 package sendtx
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -33,8 +34,11 @@ type SendTxDto struct {
 	// Data is an optional payload (1..MaxNoteSize bytes) put in an OP_RETURN output after the
 	// receivers.
 	Data []byte
-	// FeeRate, ConfTarget and AllowUnconfirmed are as in BridgingTxDto.
+	// SenderRedeemScript is as in BridgingTxDto.
+	SenderRedeemScript []byte
+	// FeeRate, MaxFeeRate, ConfTarget and AllowUnconfirmed are as in BridgingTxDto.
 	FeeRate          provider.FeeRate
+	MaxFeeRate       provider.FeeRate
 	ConfTarget       int
 	AllowUnconfirmed bool
 }
@@ -46,7 +50,7 @@ func CreateSendTx(ctx context.Context, p provider.ITxProvider, dto SendTxDto) (*
 		return nil, errors.New("no receivers")
 	}
 
-	from, err := newSender(dto.Network, dto.SenderAddr, dto.SenderTaprootKey)
+	from, err := newSender(dto.Network, dto.SenderAddr, dto.SenderTaprootKey, dto.SenderRedeemScript)
 	if err != nil {
 		return nil, err
 	}
@@ -67,6 +71,10 @@ func CreateSendTx(ctx context.Context, p provider.ITxProvider, dto SendTxDto) (*
 	}
 
 	if len(dto.Data) != 0 {
+		if bytes.Contains(dto.Data, Magic[:]) {
+			return nil, errors.New("data must not contain the SKY magic: it would look like a deposit note")
+		}
+
 		if len(dto.Data) > MaxNoteSize {
 			return nil, fmt.Errorf("data is %d bytes, more than %d", len(dto.Data), MaxNoteSize)
 		}
@@ -80,6 +88,6 @@ func CreateSendTx(ctx context.Context, p provider.ITxProvider, dto SendTxDto) (*
 	}
 
 	return buildPSBT(ctx, p, from, outputs, feeParams{
-		rate: dto.FeeRate, confTarget: dto.ConfTarget, allowUnconfirmed: dto.AllowUnconfirmed,
+		rate: dto.FeeRate, maxRate: dto.MaxFeeRate, confTarget: dto.ConfTarget, allowUnconfirmed: dto.AllowUnconfirmed,
 	})
 }

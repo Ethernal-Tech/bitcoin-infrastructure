@@ -45,8 +45,9 @@ for 76 to 80. Fields in this order, no padding:
 Each fee is at most 2^32-1 sats, so a fee takes at most 5 bytes and the longest note (Cardano base
 address) is 75 bytes. The decoder rejects trailing bytes, unknown version, type or encoding, wrong
 receiver lengths, non-canonical CompactSize, fees above the cap, and any script that is not exactly
-`OP_RETURN` plus one minimal push. A deposit with a bridge output and several SKY outputs, or none,
-is rejected by `ParseDeposit`. The bridged amount is `V - bridgingFee - operationFee`, `V` being the
+`OP_RETURN` plus one minimal push. A deposit with several SKY outputs, or none, is rejected by `ParseDeposit`; every
+`OP_RETURN` that contains the magic anywhere counts as a SKY output, and fees that leave nothing to
+bridge are refused. The bridged amount is `V - bridgingFee - operationFee`, `V` being the
 value of the one output to the bridge address.
 
 ### Provider configuration notes

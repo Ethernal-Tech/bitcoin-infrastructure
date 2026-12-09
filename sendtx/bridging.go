@@ -27,8 +27,12 @@ type BridgingTxDto struct {
 	// inputs, and the script of the first one is where a refund goes.
 	SenderAddr string
 	// SenderTaprootKey is the optional 32-byte x-only internal key when SenderAddr is a P2TR
-	// address; it is put in the PSBT inputs for wallets that need it.
+	// address; it is put in the PSBT inputs for wallets that need it. It must produce the
+	// address (a key-path-only output, tweaked with no script tree).
 	SenderTaprootKey []byte
+	// SenderRedeemScript is the redeem script of a P2SH sender, required then and only then; it
+	// must be the P2WPKH script behind the address (nested segwit).
+	SenderRedeemScript []byte
 	// BridgeAddr is the address of the bridge.
 	BridgeAddr string
 	// DstChainID is the destination chain, numbered as in the bridge contracts.
@@ -43,6 +47,9 @@ type BridgingTxDto struct {
 	// FeeRate is the Bitcoin fee rate in sat/vB. When zero the provider's estimate for
 	// ConfTarget blocks is used.
 	FeeRate provider.FeeRate
+	// MaxFeeRate is the highest FeeRate (given or estimated) accepted, in sat/vB;
+	// provider.DefaultMaxFeeRate when zero.
+	MaxFeeRate provider.FeeRate
 	// ConfTarget is the target of the fee estimate in blocks; DefaultConfTarget when zero.
 	ConfTarget int
 	// AllowUnconfirmed lets the transaction spend unconfirmed outputs of the sender.
@@ -88,13 +95,13 @@ func createNoteTx(ctx context.Context, p provider.ITxProvider, dto BridgingTxDto
 		return nil, errors.New("amount too large")
 	}
 
-	// note.Fees() <= 2 * MaxFee and Amount is checked against MaxInt64, so the sum fits uint64
-	total := dto.Amount + note.Fees()
+	// note.fees() <= 2 * MaxFee and Amount is checked against MaxInt64, so the sum fits uint64
+	total := dto.Amount + note.fees()
 	if total > math.MaxInt64 {
 		return nil, errors.New("amount and fees too large")
 	}
 
-	from, err := newSender(dto.Network, dto.SenderAddr, dto.SenderTaprootKey)
+	from, err := newSender(dto.Network, dto.SenderAddr, dto.SenderTaprootKey, dto.SenderRedeemScript)
 	if err != nil {
 		return nil, err
 	}
@@ -110,6 +117,6 @@ func createNoteTx(ctx context.Context, p provider.ITxProvider, dto BridgingTxDto
 	}
 
 	return buildPSBT(ctx, p, from, outputs, feeParams{
-		rate: dto.FeeRate, confTarget: dto.ConfTarget, allowUnconfirmed: dto.AllowUnconfirmed,
+		rate: dto.FeeRate, maxRate: dto.MaxFeeRate, confTarget: dto.ConfTarget, allowUnconfirmed: dto.AllowUnconfirmed,
 	})
 }

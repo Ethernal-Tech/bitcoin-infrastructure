@@ -65,6 +65,16 @@ func newRegtestEnv(t *testing.T) *regtestEnv {
 func (e *regtestEnv) userAddress(t *testing.T, addrType string) (string, []byte) {
 	t.Helper()
 
+	addr, script, _ := e.userAddressWithRedeem(t, addrType)
+
+	return addr, script
+}
+
+// userAddressWithRedeem is userAddress that also returns the redeem script of a P2SH-P2WPKH
+// ("p2sh-segwit") address, from the wallet.
+func (e *regtestEnv) userAddressWithRedeem(t *testing.T, addrType string) (string, []byte, []byte) {
+	t.Helper()
+
 	var addr string
 
 	e.node.WalletCall(t, "getnewaddress", &addr, "", addrType)
@@ -72,7 +82,22 @@ func (e *regtestEnv) userAddress(t *testing.T, addrType string) (string, []byte)
 	script, err := wallet.PkScriptFromAddress(addr, common.NetworkRegtest)
 	require.NoError(t, err)
 
-	return addr, script
+	if addrType != "p2sh-segwit" {
+		return addr, script, nil
+	}
+
+	var info struct {
+		Embedded struct {
+			ScriptPubKey string `json:"scriptPubKey"`
+		} `json:"embedded"`
+	}
+
+	e.node.WalletCall(t, "getaddressinfo", &info, addr)
+
+	redeem, err := hex.DecodeString(info.Embedded.ScriptPubKey)
+	require.NoError(t, err)
+
+	return addr, script, redeem
 }
 
 // signAndBroadcast has the node's wallet sign the PSBT, extracts the transaction with btcd,
@@ -163,25 +188,26 @@ func TestIntegrationDepositBuildSignBroadcastDecode(t *testing.T) {
 		"cardano": cardanoReceiver(sendtx.MaxCardanoReceiverLen),
 	}
 
-	for _, addrType := range []string{"bech32", "bech32m"} { // P2WPKH and P2TR users
+	for _, addrType := range []string{"bech32", "bech32m", "p2sh-segwit"} { // P2WPKH, P2TR, nested
 		for name, receiver := range receivers {
 			t.Run(addrType+"/"+name, func(t *testing.T) {
 				t.Parallel()
 
 				e := newRegtestEnv(t)
-				userAddr, userScript := e.userAddress(t, addrType)
+				userAddr, userScript, redeem := e.userAddressWithRedeem(t, addrType)
 				fundUser(t, e, userAddr, utxoSats, utxoSats)
 
 				dto := sendtx.BridgingTxDto{
-					Network:      common.NetworkRegtest,
-					SenderAddr:   userAddr,
-					BridgeAddr:   e.bridgeAddr,
-					DstChainID:   4,
-					Receiver:     receiver,
-					Amount:       250_000,
-					BridgingFee:  10_000,
-					OperationFee: 2_500,
-					FeeRate:      feeRate,
+					Network:            common.NetworkRegtest,
+					SenderAddr:         userAddr,
+					SenderRedeemScript: redeem,
+					BridgeAddr:         e.bridgeAddr,
+					DstChainID:         4,
+					Receiver:           receiver,
+					Amount:             250_000,
+					BridgingFee:        10_000,
+					OperationFee:       2_500,
+					FeeRate:            feeRate,
 				}
 
 				// V = 262,500 needs both 150,000 UTXOs.
