@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -31,9 +32,18 @@ const (
 	zmqGreetingSize   = 64
 	zmqDialTimeout    = 5 * time.Second
 	zmqHandshakeLimit = 10 * time.Second
-	zmqMaxFrameSize   = 1 << 20
-	zmqMaxReconnect   = 30 * time.Second
-	zmqMinReconnect   = 500 * time.Millisecond
+	// A hashblock message is three tiny frames; anything bigger is not from bitcoind.
+	zmqMaxFrameSize = 1 << 16
+	zmqMaxFrames    = 8
+	zmqMaxReconnect = 30 * time.Second
+	zmqMinReconnect = 500 * time.Millisecond
+	// A session must have lasted this long before the reconnect delay starts over: a peer that
+	// accepts and drops at once is backed off like one that is down.
+	zmqStableSession = 10 * time.Second
+	// A silent connection is dropped and re-opened after this long. Blocks come every ten minutes
+	// on average, so it is generous; the sync passes also poll, so nothing is lost meanwhile.
+	zmqIdleTimeout = 20 * time.Minute
+	zmqKeepAlive   = 30 * time.Second
 
 	zmtpFlagMore    = 0x01
 	zmtpFlagLong    = 0x02
@@ -47,13 +57,12 @@ type ZMQHashBlockTrigger struct {
 	endpoint string
 	logger   hclog.Logger
 
+	idle time.Duration
+
 	ch     chan struct{}
 	ctx    context.Context
 	cancel context.CancelFunc
 	wg     sync.WaitGroup
-
-	mutex sync.Mutex
-	conn  net.Conn
 }
 
 var _ HeadTrigger = (*ZMQHashBlockTrigger)(nil)
@@ -61,9 +70,20 @@ var _ HeadTrigger = (*ZMQHashBlockTrigger)(nil)
 // NewZMQHashBlockTrigger starts a trigger for the endpoint, such as "tcp://127.0.0.1:28332".
 // Only tcp endpoints are supported.
 func NewZMQHashBlockTrigger(endpoint string, logger hclog.Logger) (*ZMQHashBlockTrigger, error) {
+	return newZMQHashBlockTrigger(endpoint, logger, zmqIdleTimeout)
+}
+
+func newZMQHashBlockTrigger(endpoint string, logger hclog.Logger, idle time.Duration) (*ZMQHashBlockTrigger, error) {
+	// The error does not repeat the endpoint: it is configuration and may hold something private.
 	address, ok := strings.CutPrefix(endpoint, "tcp://")
-	if !ok || address == "" {
-		return nil, fmt.Errorf("%w: zmq endpoint %q is not a tcp:// endpoint", ErrInvalidConfig, endpoint)
+	if !ok {
+		return nil, fmt.Errorf("%w: the zmq endpoint must be tcp://host:port", ErrInvalidConfig)
+	}
+
+	host, port, err := net.SplitHostPort(address)
+	if portNumber, convErr := strconv.ParseUint(port, 10, 16); err != nil || host == "" || convErr != nil ||
+		portNumber == 0 {
+		return nil, fmt.Errorf("%w: the zmq endpoint must be tcp://host:port", ErrInvalidConfig)
 	}
 
 	if logger == nil {
@@ -74,6 +94,7 @@ func NewZMQHashBlockTrigger(endpoint string, logger hclog.Logger) (*ZMQHashBlock
 	trigger := &ZMQHashBlockTrigger{
 		endpoint: address,
 		logger:   logger,
+		idle:     idle,
 		ch:       make(chan struct{}, 1),
 		ctx:      ctx,
 		cancel:   cancel,
@@ -93,13 +114,7 @@ func (t *ZMQHashBlockTrigger) Notifications() <-chan struct{} {
 
 // Close implements HeadTrigger.
 func (t *ZMQHashBlockTrigger) Close() error {
-	t.cancel()
-
-	t.mutex.Lock()
-	if t.conn != nil {
-		_ = t.conn.Close()
-	}
-	t.mutex.Unlock()
+	t.cancel() // closes the connection of the session in progress, see session
 
 	t.wg.Wait()
 
@@ -113,45 +128,61 @@ func (t *ZMQHashBlockTrigger) notify() {
 	}
 }
 
+// reconnectDelay returns how long to wait before the next connection attempt and the delay after
+// it. The delay doubles up to zmqMaxReconnect and starts over only after a stable session.
+func reconnectDelay(current time.Duration, stableSession bool) (wait, next time.Duration) {
+	if stableSession {
+		current = zmqMinReconnect
+	}
+
+	return current, min(current*2, zmqMaxReconnect)
+}
+
 func (t *ZMQHashBlockTrigger) run() {
 	defer t.wg.Done()
 
 	delay := zmqMinReconnect
+	timer := time.NewTimer(time.Hour)
+
+	defer timer.Stop()
 
 	for t.ctx.Err() == nil {
+		started := time.Now().UTC()
 		connected, err := t.session()
+
 		if t.ctx.Err() != nil {
 			return
 		}
 
-		if connected {
-			delay = zmqMinReconnect
-		}
+		var wait time.Duration
 
-		t.logger.Warn("ZMQ hashblock subscription lost, reconnecting", "delay", delay, "error", err)
+		wait, delay = reconnectDelay(delay, connected && time.Since(started) >= zmqStableSession)
+
+		t.logger.Warn("ZMQ hashblock subscription lost, reconnecting", "delay", wait, "error", err)
+
+		resetTimer(timer, wait)
 
 		select {
 		case <-t.ctx.Done():
 			return
-		case <-time.After(delay):
+		case <-timer.C:
 		}
-
-		delay = min(delay*2, zmqMaxReconnect)
 	}
 }
 
 // session runs one connection until it fails. connected reports whether the handshake succeeded.
 func (t *ZMQHashBlockTrigger) session() (connected bool, err error) {
-	dialer := net.Dialer{Timeout: zmqDialTimeout}
+	dialer := net.Dialer{Timeout: zmqDialTimeout, KeepAlive: zmqKeepAlive}
 
 	conn, err := dialer.DialContext(t.ctx, "tcp", t.endpoint)
 	if err != nil {
 		return false, err
 	}
 
-	t.mutex.Lock()
-	t.conn = conn
-	t.mutex.Unlock()
+	// Close ends the session whenever it is, also when it comes right after the dial returned: the
+	// function runs at once if the context is already done.
+	stop := context.AfterFunc(t.ctx, func() { _ = conn.Close() })
+	defer stop()
 
 	defer conn.Close()
 
@@ -171,13 +202,22 @@ func (t *ZMQHashBlockTrigger) session() (connected bool, err error) {
 
 	t.notify() // blocks may have come while no connection was open
 
-	return true, t.readMessages(reader)
+	return true, t.readMessages(reader, func() { _ = conn.SetReadDeadline(time.Now().UTC().Add(t.idle)) })
 }
 
-func (t *ZMQHashBlockTrigger) readMessages(reader *bufio.Reader) error {
-	var parts [][]byte
+// readMessages reads messages until the connection fails. beforeRead, when not nil, runs before
+// every frame is read (it arms the idle deadline).
+func (t *ZMQHashBlockTrigger) readMessages(reader io.Reader, beforeRead func()) error {
+	var (
+		parts [][]byte
+		size  int
+	)
 
 	for {
+		if beforeRead != nil {
+			beforeRead()
+		}
+
 		flags, body, err := readFrame(reader)
 		if err != nil {
 			return err
@@ -189,8 +229,12 @@ func (t *ZMQHashBlockTrigger) readMessages(reader *bufio.Reader) error {
 
 		parts = append(parts, body)
 
+		if size += len(body); size > zmqMaxFrameSize {
+			return errors.New("zmq message too large")
+		}
+
 		if flags&zmtpFlagMore != 0 {
-			if len(parts) > 8 {
+			if len(parts) >= zmqMaxFrames {
 				return errors.New("zmq message with too many frames")
 			}
 
@@ -201,7 +245,7 @@ func (t *ZMQHashBlockTrigger) readMessages(reader *bufio.Reader) error {
 			t.notify()
 		}
 
-		parts = parts[:0]
+		parts, size = parts[:0], 0
 	}
 }
 

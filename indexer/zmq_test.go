@@ -174,12 +174,112 @@ func TestZMQHashBlockTrigger(t *testing.T) {
 	require.NoError(t, trigger.Close())
 }
 
-func TestZMQHashBlockTrigger_RejectsOtherEndpoints(t *testing.T) {
+func TestZMQHashBlockTrigger_RejectsOtherEndpointsWithoutEchoingThem(t *testing.T) {
 	t.Parallel()
 
-	for _, endpoint := range []string{"", "ipc:///tmp/x", "127.0.0.1:28332", "tcp://"} {
+	for _, endpoint := range []string{
+		"", "ipc:///tmp/secret-path", "secret-host:28332", "tcp://", "tcp://user:pw-secret@host", "tcp://:28332",
+		"tcp://secret-host:",
+	} {
 		_, err := indexer.NewZMQHashBlockTrigger(endpoint, nil)
 		require.ErrorIs(t, err, indexer.ErrInvalidConfig, endpoint)
+		require.NotContains(t, err.Error(), "secret", "the error must not repeat the configured endpoint")
+	}
+}
+
+func TestZMQHashBlockTrigger_ReconnectsWhenTheConnectionGoesSilent(t *testing.T) {
+	t.Parallel()
+
+	pub := newFakePublisher(t)
+
+	trigger, err := indexer.NewZMQHashBlockTriggerWithIdle(pub.endpoint(), nil, 200*time.Millisecond)
+	require.NoError(t, err)
+
+	t.Cleanup(func() { _ = trigger.Close() })
+
+	first := <-pub.conns
+
+	defer first.Close()
+
+	expectNotification(t, trigger)
+
+	// The peer says nothing: after the idle timeout the trigger drops the connection and dials again.
+	select {
+	case second := <-pub.conns:
+		defer second.Close()
+	case <-time.After(10 * time.Second):
+		require.FailNow(t, "a silent connection was never replaced")
+	}
+
+	expectNotification(t, trigger) // a new connection triggers a pass
+}
+
+func TestZMQHashBlockTrigger_CloseDoesNotWaitForAStalledPeer(t *testing.T) {
+	t.Parallel()
+
+	// A server that accepts and never answers the handshake.
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+
+	t.Cleanup(func() { _ = listener.Close() })
+
+	accepted := make(chan net.Conn, 4)
+
+	go func() {
+		for {
+			conn, err := listener.Accept()
+			if err != nil {
+				return
+			}
+
+			accepted <- conn
+		}
+	}()
+
+	trigger, err := indexer.NewZMQHashBlockTrigger("tcp://"+listener.Addr().String(), nil)
+	require.NoError(t, err)
+
+	conn := <-accepted
+
+	defer conn.Close()
+
+	done := make(chan struct{})
+
+	go func() {
+		_ = trigger.Close()
+
+		close(done)
+	}()
+
+	select {
+	case <-done:
+	case <-time.After(3 * time.Second): // the handshake limit is 10s
+		require.FailNow(t, "Close waited for the stalled handshake")
+	}
+}
+
+func TestZMQHashBlockTrigger_CloseRightAfterCreationIsClean(t *testing.T) {
+	t.Parallel()
+
+	pub := newFakePublisher(t)
+
+	for range 20 { // Close races the dial and the handshake
+		trigger, err := indexer.NewZMQHashBlockTrigger(pub.endpoint(), nil)
+		require.NoError(t, err)
+
+		done := make(chan struct{})
+
+		go func() {
+			_ = trigger.Close()
+
+			close(done)
+		}()
+
+		select {
+		case <-done:
+		case <-time.After(3 * time.Second):
+			require.FailNow(t, "Close hung")
+		}
 	}
 }
 
