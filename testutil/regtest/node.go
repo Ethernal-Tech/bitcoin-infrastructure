@@ -110,8 +110,9 @@ func Attach(tb testing.TB, rpcURL, user, password string) *Node {
 }
 
 // StartLocal launches a private bitcoind -regtest in a temporary data directory, waits until its
-// RPC answers and creates a wallet. The node is stopped when the test ends.
-func StartLocal(tb testing.TB) *Node {
+// RPC answers and creates a wallet. The node is stopped when the test ends. extraArgs are added
+// to the bitcoind command line (for example -zmqpubhashblock=...).
+func StartLocal(tb testing.TB, extraArgs ...string) *Node {
 	tb.Helper()
 
 	binary := os.Getenv(EnvBitcoind)
@@ -127,7 +128,7 @@ func StartLocal(tb testing.TB) *Node {
 
 	// The RPC port is picked free but may be taken before bitcoind binds it, so retry.
 	for range startAttempts {
-		n, err := launch(tb, binary)
+		n, err := launch(tb, binary, extraArgs)
 		if err == nil {
 			tb.Cleanup(func() {
 				if err := n.Stop(); err != nil {
@@ -149,7 +150,7 @@ func StartLocal(tb testing.TB) *Node {
 	return nil
 }
 
-func launch(tb testing.TB, binary string) (*Node, error) {
+func launch(tb testing.TB, binary string, extraArgs []string) (*Node, error) {
 	tb.Helper()
 
 	port, err := freePort()
@@ -170,22 +171,23 @@ func launch(tb testing.TB, binary string) (*Node, error) {
 
 	// Strict relay policy: regtest accepts non-standard transactions by default, so turn that
 	// off to make what passes here what a mainnet or testnet4 node would relay.
-	//nolint:gosec // the binary comes from the test environment
-	n.cmd = exec.Command(binary,
+	args := append([]string{
 		"-regtest",
 		"-server",
-		"-datadir="+dataDir,
+		"-datadir=" + dataDir,
 		"-rpcbind=127.0.0.1",
 		"-rpcallowip=127.0.0.1",
-		"-rpcport="+strconv.Itoa(port),
-		"-rpcuser="+n.RPCUser,
-		"-rpcpassword="+password,
+		"-rpcport=" + strconv.Itoa(port),
+		"-rpcuser=" + n.RPCUser,
+		"-rpcpassword=" + password,
 		"-listen=0",
 		"-fallbackfee=0.0002",
 		"-acceptnonstdtxn=0",
 		"-txindex=1", // lets getrawtransaction find confirmed transactions by txid
 		"-printtoconsole=0",
-	)
+	}, extraArgs...)
+	//nolint:gosec // the binary comes from the test environment
+	n.cmd = exec.Command(binary, args...)
 
 	if err := n.cmd.Start(); err != nil {
 		return nil, fmt.Errorf("run %s: %w", binary, err)
