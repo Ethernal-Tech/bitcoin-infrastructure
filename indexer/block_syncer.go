@@ -39,8 +39,9 @@ var (
 	// errChainMoved is returned by a pass during which the node's chain changed under it. The
 	// pass is repeated right away.
 	errChainMoved = errors.New("chain changed during the sync pass")
-	// errUnknownBlock is returned when the node does not know the block the indexer is at: it is
-	// behind (a lagging provider) or on another network. It is not a reorg; the syncer waits.
+	// errUnknownBlock is returned when the node does not know the block the indexer is at, or has
+	// no block at the anchor height of an AnchorHeighter handler: it is behind (a lagging
+	// provider) or on another network. It is not a reorg; the syncer waits.
 	errUnknownBlock = errors.New("the node does not know the indexer's latest block")
 )
 

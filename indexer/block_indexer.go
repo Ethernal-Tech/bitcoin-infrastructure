@@ -85,7 +85,10 @@ type BlockIndexer struct {
 	queue []BlockHeader
 }
 
-var _ BlockSyncerHandler = (*BlockIndexer)(nil)
+var (
+	_ BlockSyncerHandler = (*BlockIndexer)(nil)
+	_ AnchorHeighter     = (*BlockIndexer)(nil)
+)
 
 // NewBlockIndexer validates the config, checks that the database was filled under the same
 // network and addresses, and returns the indexer. handler may be nil.
@@ -242,6 +245,13 @@ func (bi *BlockIndexer) RollBackward(point BlockPoint) error {
 		bi.queue = nil
 
 		return nil
+	}
+
+	// A pinned start hash names the block at StartHeight. A chain that continues from below it
+	// replaces that block, so the pin is broken: stop before anything is reverted or re-anchored.
+	if bi.config.StartHash != "" && point.Height < bi.config.StartHeight {
+		return fatal("chain continues from %s, below the start height %d whose block is pinned by the start hash %s",
+			point, bi.config.StartHeight, bi.config.StartHash)
 	}
 
 	// Nothing is confirmed and the chain changed below the start height: the anchor block itself

@@ -247,3 +247,96 @@ func TestBlockIndexer_ReorgOfTheAnchorAfterConfirmations(t *testing.T) {
 		})
 	}
 }
+
+// With a pinned start hash, replacing the anchor replaces the pinned block: the indexer stops
+// before it reverts anything, under either policy.
+func TestBlockIndexer_PinnedStartHashMakesAnAnchorReorgFatalBeforeAnyRevert(t *testing.T) {
+	t.Parallel()
+
+	for _, policy := range []indexer.DeepReorgPolicy{indexer.DeepReorgFatal, indexer.DeepReorgRevert} {
+		t.Run(string(policy), func(t *testing.T) {
+			t.Parallel()
+
+			addr, script := testAddress(t, 1)
+			chain := newFakeChain(t)
+			dep, _ := deposit(t, script, 11_000)
+
+			chain.mine(t)
+			chain.mine(t)
+			chain.mine(t, dep) // 3
+
+			for range 5 {
+				chain.mine(t) // tip 8: confirmed up to 6
+			}
+
+			pin, err := chain.GetBlockHash(t.Context(), 3)
+			require.NoError(t, err)
+
+			cfg := testConfig(addr)
+			cfg.StartHeight = 3
+			cfg.StartHash = pin.String()
+			cfg.DeepReorgPolicy = policy
+
+			h := start(t, chain, cfg, dbPath(t))
+			waitConfirmed(t, h.db, 6)
+
+			chain.reorg(t, 7) // the anchor (2) and everything above it is replaced
+
+			select {
+			case err := <-h.syncer.ErrorCh():
+				require.ErrorIs(t, err, indexer.ErrBlockIndexerFatal)
+				require.Contains(t, err.Error(), "start hash")
+			case <-time.After(10 * time.Second):
+				require.FailNow(t, "replacing the anchor of a pinned start did not stop the indexer")
+			}
+
+			// Nothing was reverted.
+			point, err := h.db.GetLatestConfirmedPoint()
+			require.NoError(t, err)
+			require.EqualValues(t, 6, point.Height)
+			require.Equal(t, []indexer.Hash{dep.Txid}, outboxTxids(t, h.db))
+			require.Len(t, utxoOutpoints(t, h.db, 6), 1)
+		})
+	}
+}
+
+// Nothing is confirmed yet and the pinned block is replaced: no re-anchoring, a fatal error.
+func TestBlockIndexer_PinnedStartHashMakesAReAnchorFatal(t *testing.T) {
+	t.Parallel()
+
+	addr, _ := testAddress(t, 1)
+	chain := newFakeChain(t)
+
+	for range 4 {
+		chain.mine(t)
+	}
+
+	pin, err := chain.GetBlockHash(t.Context(), 3)
+	require.NoError(t, err)
+
+	cfg := testConfig(addr)
+	cfg.StartHeight = 3
+	cfg.StartHash = pin.String()
+
+	db := openDB(t, dbPath(t))
+
+	t.Cleanup(func() { _ = db.Close() })
+
+	idx, err := indexer.NewBlockIndexer(cfg, db, nil, nil)
+	require.NoError(t, err)
+
+	_, err = idx.Reset()
+	require.NoError(t, err)
+
+	anchor, err := chain.GetBlockHash(t.Context(), 2)
+	require.NoError(t, err)
+
+	// The anchor's hash becomes known, then the chain replaces it.
+	require.NoError(t, idx.RollBackward(indexer.BlockPoint{Height: 2, Hash: anchor}))
+
+	err = idx.RollBackward(indexer.BlockPoint{Height: 2, Hash: indexer.Hash{9}})
+	require.ErrorIs(t, err, indexer.ErrBlockIndexerFatal)
+	require.Contains(t, err.Error(), "start hash")
+
+	// Without a pin the same call re-anchors (see TestBlockIndexer_RepeatedAnchorReorgsBeforeAnyConfirmation).
+}
