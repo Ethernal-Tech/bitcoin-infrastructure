@@ -247,7 +247,10 @@ func (s *BlockSyncer) run() {
 		case errors.Is(err, ErrBlockIndexerFatal):
 			s.logger.Error("Block syncer stopped", "error", err)
 
-			s.errCh <- err
+			select { // ErrorCh holds one error; a second fatal error is dropped rather than block
+			case s.errCh <- err:
+			default:
+			}
 
 			return
 		case s.ctx.Err() != nil:

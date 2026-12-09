@@ -887,3 +887,64 @@ func TestDatabase_CreateAndSpendInOneBlockAboveTheRevertTarget(t *testing.T) {
 	require.NoError(t, err)
 	require.Len(t, reverted, 2)
 }
+
+// After a revert, the replacement blocks may claim and spend a coin created below the revert
+// target again: the coin is back in the live set, so the start-height check is satisfied.
+func TestDatabase_ClaimedSpendOfACoinIsAcceptedAgainAfterARevert(t *testing.T) {
+	t.Parallel()
+
+	db := openDB(t, filepath.Join(t.TempDir(), "db"))
+	claim := []indexer.Outpoint{outpointOf(1)}
+
+	applyOK(t, db, update(1))
+	applyOK(t, db, update(2))
+
+	spend := update(3, outpointOf(1))
+	spend.ClaimedInputs = claim
+	applyOK(t, db, spend)
+
+	require.NoError(t, db.RevertTo(indexer.BlockPoint{Height: 1, Hash: h(2)}))
+
+	// The replacement blocks 2 and 3 on another branch spend the same coin again.
+	second := update(2)
+	second.Block.Hash = h(52)
+	second.Txs[1].BlockHash = h(52)
+	applyOK(t, db, second)
+
+	third := update(3, outpointOf(1))
+	third.Block.Hash, third.Block.PrevHash = h(53), h(52)
+	third.Txs[1].BlockHash = h(53)
+	third.ClaimedInputs = claim
+
+	_, err := db.ApplyConfirmedBlock(third)
+	require.NoError(t, err, "no ErrStartHeightTooHigh for a coin that is live again")
+
+	ops := func(height int64) []indexer.Outpoint {
+		utxos, err := db.GetUTXOs(height)
+		require.NoError(t, err)
+
+		out := make([]indexer.Outpoint, len(utxos))
+		for i, u := range utxos {
+			out[i] = u.Outpoint()
+		}
+
+		return out
+	}
+
+	require.Equal(t, []indexer.Outpoint{outpointOf(1)}, ops(1))
+	require.ElementsMatch(t, []indexer.Outpoint{outpointOf(1), outpointOf(2)}, ops(2))
+	require.ElementsMatch(t, []indexer.Outpoint{outpointOf(2), outpointOf(3)}, ops(3))
+
+	// The outbox has the three txs of the new branch, each once.
+	outbox, err := db.GetUnprocessedConfirmedTxs(0)
+	require.NoError(t, err)
+	require.Len(t, outbox, 3)
+
+	for i, tx := range outbox {
+		require.EqualValues(t, i+1, tx.Height)
+	}
+
+	reverted, err := db.GetRevertedTxs()
+	require.NoError(t, err)
+	require.Empty(t, reverted, "both reverted txs confirmed again")
+}

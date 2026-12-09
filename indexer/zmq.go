@@ -138,9 +138,15 @@ func reconnectDelay(current time.Duration, stableSession bool) (wait, next time.
 	return current, min(current*2, zmqMaxReconnect)
 }
 
-// logCause returns the error without the endpoint a *net.OpError carries (dial tcp host:port: ...),
-// which is configuration and may hold something private.
+// logCause returns the error without the endpoint a *net.OpError carries (dial tcp host:port: ...)
+// or the host a *net.DNSError names; both are configuration and may hold something private.
 func logCause(err error) error {
+	// A resolution error names the host, so it is replaced by fixed text.
+	var dnsErr *net.DNSError
+	if errors.As(err, &dnsErr) {
+		return errors.New("name resolution failed")
+	}
+
 	var opErr *net.OpError
 	if errors.As(err, &opErr) && opErr.Err != nil {
 		return opErr.Err

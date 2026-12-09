@@ -481,3 +481,87 @@ func TestBlockSyncer_TriggersAreRateLimited(t *testing.T) {
 	close(release)
 	require.Eventually(t, func() bool { return chain.bestHashCalls() == 2 }, 10*time.Second, time.Millisecond)
 }
+
+// Under DeepReorgRevert the replacement chain may spend our coin again, at another height: the
+// coin is live again after the revert, so the claimed spend is no hole.
+func TestBlockIndexer_DeepRevertThenReplacementChainSpendsOurCoin(t *testing.T) {
+	t.Parallel()
+
+	addr, script := testAddress(t, 1)
+	_, foreign := testAddress(t, 2)
+	chain := newFakeChain(t)
+
+	dep, depCoin := deposit(t, script, 50_000)
+	spend, _ := payTx(t, []coin{depCoin}, wire.NewTxOut(40_000, foreign))
+
+	chain.mine(t)        // 1
+	chain.mine(t, dep)   // 2
+	chain.mine(t)        // 3
+	chain.mine(t, spend) // 4
+
+	for range 4 {
+		chain.mine(t) // 5..8: confirmed 6
+	}
+
+	cfg := testConfig(addr)
+	cfg.DeepReorgPolicy = indexer.DeepReorgRevert
+
+	h := start(t, chain, cfg, dbPath(t))
+	waitConfirmed(t, h.db, 6)
+
+	// Blocks 3..8 are replaced by 3..9; the spend comes back at height 6.
+	newTxs := make([][]provider.BlockTx, 4)
+	newTxs[3] = []provider.BlockTx{spend}
+
+	chain.reorg(t, 6, newTxs...)
+	waitConfirmed(t, h.db, 7)
+	requireNoFatal(t, h)
+
+	stored, err := h.db.GetTx(spend.Txid)
+	require.NoError(t, err)
+	require.EqualValues(t, 6, stored.Height)
+
+	coinOp := indexer.Outpoint{TxID: depCoin.outpoint.Hash, Vout: depCoin.outpoint.Index}
+	require.Equal(t, []indexer.Outpoint{coinOp}, utxoOutpoints(t, h.db, 5))
+	require.Empty(t, utxoOutpoints(t, h.db, 7))
+
+	reverted, err := h.db.GetRevertedTxs()
+	require.NoError(t, err)
+	require.Empty(t, reverted)
+}
+
+func TestBlockSyncer_AlertChKeepsTheNewestAlertWhenNobodyReads(t *testing.T) {
+	t.Parallel()
+
+	addr, _ := testAddress(t, 1)
+	chain := prevoutFailureChain(t, false) // tip 4
+
+	h := startCustom(t, chain, testConfig(addr),
+		indexer.BlockSyncerConfig{PollInterval: 2 * time.Millisecond, PrevoutFailureThreshold: 2}, dbPath(t), nil, nil)
+
+	// First streak, at block 0: an alert is queued and left unread.
+	require.Eventually(t, func() bool { return len(h.syncer.AlertCh()) == 1 }, 10*time.Second, time.Millisecond)
+
+	// The node recovers (the streak ends), then fails again for a later block.
+	chain.setMissingPrevouts(false)
+	waitConfirmed(t, h.db, 2)
+
+	chain.setMissingPrevouts(true)
+	chain.mine(t)
+
+	// A second alert replaces the first: wait until enough failed passes have happened for it.
+	fetches := chain.blockFetches()
+
+	require.Eventually(t, func() bool { return chain.blockFetches() >= fetches+6 }, 10*time.Second, time.Millisecond)
+
+	select {
+	case err := <-h.syncer.AlertCh():
+		require.ErrorIs(t, err, indexer.ErrPersistentPrevoutsUnavailable)
+		require.Contains(t, err.Error(), "(3, ", "the newest alert is about block 3")
+		require.NotContains(t, err.Error(), "(0, ", "the oldest was dropped")
+	default:
+		require.FailNow(t, "no alert")
+	}
+
+	require.Empty(t, h.syncer.AlertCh(), "only the newest alert was kept")
+}

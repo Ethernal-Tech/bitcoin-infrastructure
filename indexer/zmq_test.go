@@ -341,6 +341,24 @@ func TestZMQHashBlockTrigger_DialErrorsAreLoggedWithoutTheEndpoint(t *testing.T)
 	require.Eventually(t, func() bool { return strings.Contains(out.String(), "reconnecting") },
 		10*time.Second, 5*time.Millisecond)
 
+	// The wording of the cause is the OS's; only the absence of the endpoint is asserted.
 	require.NotContains(t, out.String(), address, "the log must not repeat the configured endpoint")
-	require.Contains(t, out.String(), "refused")
+}
+
+func TestZMQHashBlockTrigger_ResolutionErrorsDoNotNameTheHost(t *testing.T) {
+	t.Parallel()
+
+	out := &syncBuffer{}
+	logger := hclog.New(&hclog.LoggerOptions{Output: out, Level: hclog.Warn})
+
+	trigger, err := indexer.NewZMQHashBlockTrigger("tcp://secret-host.invalid:28332", logger)
+	require.NoError(t, err)
+
+	t.Cleanup(func() { _ = trigger.Close() })
+
+	require.Eventually(t, func() bool { return strings.Contains(out.String(), "reconnecting") },
+		30*time.Second, 5*time.Millisecond)
+
+	require.NotContains(t, out.String(), "secret-host", "the host name must not reach the log")
+	require.Contains(t, out.String(), "name resolution failed")
 }
