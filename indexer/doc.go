@@ -43,6 +43,15 @@
 // of work. BlockIndexerConfig.StartHash only pins the block at the start height, so a node on the
 // wrong chain is caught at the start. Proof of work and retarget verification is a follow-up.
 //
+// ErrStartHeightTooHigh stops the indexer when an input spends a coin the node says is at an
+// address of interest but the indexer never saw created: either StartHeight is above that coin,
+// or the node lies about a prevout script. It repeats on every restart. Remedies: lower
+// StartHeight and reindex into a new database file, or replace or check the node. A false prevout
+// script halts the indexer, no worse than a faked deep reorg. The check catches spends only, not
+// receipts, so all validators must share StartHeight and StartHash (bridge-wide configuration).
+// A reindex (also after ErrSchemaMismatch) offers every past transaction again as unprocessed: the
+// consumer must deduplicate by txid:vout before acting.
+//
 // Which transactions spend an output of the UTXO set is decided from the indexer's own set
 // (the outpoints in the transaction), never from the prevout scripts the node reports.
 //

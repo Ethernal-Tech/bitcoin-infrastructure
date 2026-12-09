@@ -127,7 +127,8 @@ type Database interface {
 	// it lands in the processed queue if it confirms again. The known transactions of the batch
 	// are always committed; one that is neither stored nor reverted is skipped, and the error
 	// returned for that is an *UnknownTxsError (errors.As; it wraps ErrNotFound) that lists the
-	// skipped txids. Callers must not retry the whole batch on it: what could be marked is marked.
+	// skipped txids. Retrying is safe but reports the same unknown txids again, so drop them from the
+	// batch; what could be marked is marked.
 	MarkConfirmedTxsProcessed(txs []*Tx) error
 }
 

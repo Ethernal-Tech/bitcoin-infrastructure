@@ -32,10 +32,15 @@ var (
 	ErrStoreMismatch = errors.New("database was created with a different configuration")
 	// ErrStartHeightTooHigh is the cause of a fatal error when an input spends an output the node
 	// says is at an address of interest, but the indexer never saw that output created: the coin
-	// predates StartHeight (or the node lies). The UTXO set would be incomplete.
+	// predates StartHeight, or the node lies about the script of a prevout. The UTXO set would be
+	// incomplete. The error repeats on every restart. Remedies: lower StartHeight and reindex into a
+	// new database file, or replace or check the node. A false prevout script halts the indexer, no
+	// worse than a faked deep reorg. The check catches spends only, not receipts.
 	ErrStartHeightTooHigh = errors.New("a coin of interest predates the start height")
 	// ErrSchemaMismatch is returned when the database was written with another storage layout
-	// (Meta.SchemaVersion). Its data cannot be read by this version: reindex into a new file.
+	// (Meta.SchemaVersion). Its data cannot be read by this version: reindex into a new file. A
+	// reindex offers every past transaction again as unprocessed, so the consumer must deduplicate
+	// by txid:vout before acting.
 	ErrSchemaMismatch = errors.New("database has another storage schema: delete it and reindex")
 	// ErrInvalidConfig is returned for a configuration the indexer refuses to start with.
 	ErrInvalidConfig = errors.New("invalid indexer config")

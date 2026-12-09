@@ -76,6 +76,14 @@ txs, _ := db.GetUnprocessedConfirmedTxs(0)
   data come from it unchecked (the provider verifies only that blocks hash to their header, the Merkle root
   and the fees). Spends are found in the indexer's own UTXO set, not from the prevout scripts the node
   reports. Proof-of-work verification is a follow-up.
+- Start height: an input that spends a coin of interest the indexer never saw created stops the indexer
+  with `ErrStartHeightTooHigh`, on every restart. Either `startHeight` is above that coin (lower it and reindex
+  into a new file) or the node lies about a prevout script (replace or check the node); a false script halts
+  the indexer, no worse than a faked deep reorg. The check catches spends only, not receipts, so all
+  validators must share `startHeight` and `startHash` (bridge-wide configuration).
+- Reindexing (also after `ErrSchemaMismatch`) offers every past transaction again as unprocessed: the consumer
+  must deduplicate by txid:vout before acting.
+- `MarkConfirmedTxsProcessed`: retrying is safe but reports the same unknown txids again; drop them from the batch.
 - Operators: with the default `fatal` policy a deep reorg stops the indexer, and it stops again on every
   restart until the operator switches `deepReorgPolicy` to `revert` or wipes the database and reindexes.
 
