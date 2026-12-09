@@ -176,7 +176,7 @@ func TestVerifyRejects(t *testing.T) {
 		"wrong registered key":   {payment, f.wallets[1].MultiSig.PublicKey(), "registered"},
 		"payment key as fee key": {payment, fee.PubKey, "registered"},
 		"key in neither script": {
-			&BitcoinKeyWitness{PubKey: outsider, Signatures: payment.Signatures}, outsider, "neither script",
+			&BitcoinKeyWitness{PubKey: outsider, Signatures: payment.Signatures}, outsider, "neither the bridging nor the fee script",
 		},
 		"nil witness": {nil, payment.PubKey, "nil witness"},
 		"missing signature": {
@@ -296,13 +296,13 @@ func TestCreateTxWitnessRejects(t *testing.T) {
 	require.NoError(t, err)
 
 	_, _, err = CreateTxWitness(f.batch, stranger)
-	require.ErrorContains(t, err, "not in the bridging script")
+	require.ErrorContains(t, err, "the bridging script of the batch")
 
 	// the keys of the wallet are in the wrong scripts
 	swapped := &Wallet{MultiSig: f.wallets[0].Fee, Fee: f.wallets[0].MultiSig}
 
 	_, _, err = CreateTxWitness(f.batch, swapped)
-	require.ErrorContains(t, err, "not in the bridging script")
+	require.ErrorContains(t, err, "the bridging script of the batch")
 
 	f.batch.Groups[0] = 9
 	_, _, err = CreateTxWitness(f.batch, f.wallets[0])

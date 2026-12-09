@@ -24,6 +24,16 @@ type batchFixture struct {
 func newBatchFixture(t *testing.T, n, bridgeIn, feeIn int, withCancel bool) *batchFixture {
 	t.Helper()
 
+	f := buildBatchFixture(t, n, bridgeIn, feeIn, withCancel)
+	require.NoError(t, f.batch.Validate())
+
+	return f
+}
+
+// buildBatchFixture is newBatchFixture without the final validation.
+func buildBatchFixture(t *testing.T, n, bridgeIn, feeIn int, withCancel bool) *batchFixture {
+	t.Helper()
+
 	wallets := make([]*Wallet, n)
 	payment := make([]XOnlyPubKey, n)
 	fee := make([]XOnlyPubKey, n)
@@ -86,8 +96,6 @@ func newBatchFixture(t *testing.T, n, bridgeIn, feeIn int, withCancel bool) *bat
 		batch.Cancel.AddTxOut(wire.NewTxOut(40_000, P2TRPkScript(feeScript.OutputKey())))
 		batch.Cancel.LockTime = 880_006
 	}
-
-	require.NoError(t, batch.Validate())
 
 	return &batchFixture{batch: batch, wallets: wallets}
 }
