@@ -64,31 +64,56 @@ func OutputVSize(pkScript []byte) int {
 	return 8 + wire.VarIntSerializeSize(uint64(len(pkScript))) + len(pkScript)
 }
 
-// vsize returns the estimated virtual size of a transaction that spends inputs with the given
-// scripts and creates outputs with the given scripts.
-func vsize(inputScripts, outputScripts [][]byte) (int, error) {
-	weight := overheadWeight
-	anyWitness := false
+// sizer adds up the weight of a transaction as inputs are added, so the size of each
+// candidate transaction costs O(1) instead of a pass over all inputs.
+type sizer struct {
+	inWeight  int
+	outWeight int
+	nIn, nOut int
+	witness   bool
+}
 
-	for _, s := range inputScripts {
-		w, witness, err := inputWeight(s)
-		if err != nil {
-			return 0, err
-		}
-
-		weight += w
-		anyWitness = anyWitness || witness
+func newSizer(outScripts [][]byte) *sizer {
+	s := &sizer{nOut: len(outScripts)}
+	for _, o := range outScripts {
+		s.outWeight += OutputVSize(o) * weightPerByte
 	}
 
-	for _, s := range outputScripts {
-		weight += OutputVSize(s) * weightPerByte
+	return s
+}
+
+func (s *sizer) addInput(pkScript []byte) error {
+	w, witness, err := inputWeight(pkScript)
+	if err != nil {
+		return err
 	}
 
-	if anyWitness {
+	s.inWeight += w
+	s.nIn++
+	s.witness = s.witness || witness
+
+	return nil
+}
+
+// vsize returns the estimated virtual size of the transaction with the inputs added so far,
+// its outputs and, when extraOut is not nil, one more output.
+func (s *sizer) vsize(extraOut []byte) int {
+	nOut, outWeight := s.nOut, s.outWeight
+	if extraOut != nil {
+		nOut++
+
+		outWeight += OutputVSize(extraOut) * weightPerByte
+	}
+
+	// overheadWeight assumes one-byte input and output counts
+	//nolint:gosec // counts are not negative
+	weight := overheadWeight + s.inWeight + outWeight +
+		(wire.VarIntSerializeSize(uint64(s.nIn))-1+wire.VarIntSerializeSize(uint64(nOut))-1)*weightPerByte
+	if s.witness {
 		weight += segwitMarkerWeight
 	}
 
-	return (weight + weightPerByte - 1) / weightPerByte, nil
+	return (weight + weightPerByte - 1) / weightPerByte
 }
 
 // IsOpReturn reports whether the script is a data carrier output (it starts with OP_RETURN).

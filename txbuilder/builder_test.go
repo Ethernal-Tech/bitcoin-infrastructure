@@ -238,7 +238,7 @@ func TestBuildInsufficientFunds(t *testing.T) {
 	require.ErrorIs(t, build(40_000, 1), txbuilder.ErrInsufficientFunds, "nothing left for the fee")
 	require.ErrorIs(t, build(40_109, 1), txbuilder.ErrInsufficientFunds, "one satoshi short of the fee")
 	require.NoError(t, build(40_110, 1))
-	require.ErrorIs(t, build(100_000, 100_000), txbuilder.ErrInsufficientFunds, "fee larger than the funds")
+	require.ErrorIs(t, build(100_000, 5_000), txbuilder.ErrInsufficientFunds, "fee larger than the funds")
 
 	_, err := txbuilder.Build(txbuilder.Params{
 		Outputs: []txbuilder.Output{{PkScript: dest, Value: 40_000}}, ChangeScript: user, FeeRate: 1,
@@ -424,4 +424,123 @@ func TestBuildTooLarge(t *testing.T) {
 		Outputs: make([]txbuilder.Output, 20_000),
 	})
 	require.ErrorIs(t, err, txbuilder.ErrTooLarge)
+}
+
+func TestBuildFeeRateLimits(t *testing.T) {
+	t.Parallel()
+
+	user, dest := p2wpkh(1), p2wpkh(2)
+	build := func(rate, maxRate provider.FeeRate) (*txbuilder.Result, error) {
+		return txbuilder.Build(txbuilder.Params{
+			Candidates:   []txbuilder.Input{utxo(1, 100_000_000, user)},
+			Outputs:      []txbuilder.Output{{PkScript: dest, Value: 40_000}},
+			ChangeScript: user,
+			FeeRate:      rate,
+			MaxFeeRate:   maxRate,
+		})
+	}
+
+	for _, rate := range []provider.FeeRate{1e17, 1e300, 10_000.001, 10_001, provider.FeeRate(math.Inf(1))} {
+		res, err := build(rate, 0)
+		require.ErrorIs(t, err, txbuilder.ErrFeeRateTooHigh, "rate %v", rate)
+		require.Nil(t, res)
+	}
+
+	// The default maximum is provider.DefaultMaxFeeRate and is allowed itself.
+	res, err := build(provider.DefaultMaxFeeRate, 0)
+	require.NoError(t, err)
+	require.EqualValues(t, 141*10_000, res.Fee)
+
+	// The maximum can be set, up or down.
+	_, err = build(51, 50)
+	require.ErrorIs(t, err, txbuilder.ErrFeeRateTooHigh)
+
+	_, err = build(50, 50)
+	require.NoError(t, err)
+
+	_, err = build(20_000, 30_000)
+	require.NoError(t, err)
+
+	// A maximum that would overflow the fee arithmetic is refused as well.
+	_, err = build(1e17, 1e18)
+	require.ErrorIs(t, err, txbuilder.ErrFeeRateTooHigh)
+
+	_, err = build(1, -1)
+	require.Error(t, err)
+
+	_, err = build(1, provider.FeeRate(math.NaN()))
+	require.Error(t, err)
+}
+
+func TestBuildFeeIsIntegerMath(t *testing.T) {
+	t.Parallel()
+
+	user, dest := p2wpkh(1), p2wpkh(2)
+	// 141 vB at 1.234 sat/vB = 173.994 -> 174
+	res, err := txbuilder.Build(txbuilder.Params{
+		Candidates:   []txbuilder.Input{utxo(1, 100_000, user)},
+		Outputs:      []txbuilder.Output{{PkScript: dest, Value: 40_000}},
+		ChangeScript: user,
+		FeeRate:      1.234,
+	})
+	require.NoError(t, err)
+	require.EqualValues(t, 174, res.Fee)
+}
+
+// TestBuildPlanWithChangeStaysStandard: a plan whose change output would make the transaction
+// larger than the standard limit is refused rather than returned.
+func TestBuildPlanWithChangeStaysStandard(t *testing.T) {
+	t.Parallel()
+
+	in, dest := p2pkh(1), p2wpkh(2)
+	// 10 + 148 + 31 + (8 + 3 + len) = 99,990 without change, 100,021 with it.
+	big := append([]byte{txscript.OP_RETURN}, make([]byte, 99_789)...)
+
+	res, err := txbuilder.Build(txbuilder.Params{
+		Candidates:   []txbuilder.Input{utxo(1, 1_000_000, in)},
+		Outputs:      []txbuilder.Output{{PkScript: dest, Value: 40_000}, {PkScript: big}},
+		ChangeScript: dest,
+		FeeRate:      1,
+	})
+	require.ErrorIs(t, err, txbuilder.ErrTooLarge)
+	require.Nil(t, res)
+
+	// With no room for change worth keeping the plan without it is fine.
+	res, err = txbuilder.Build(txbuilder.Params{
+		Candidates:   []txbuilder.Input{utxo(1, 40_000+99_990+100, in)},
+		Outputs:      []txbuilder.Output{{PkScript: dest, Value: 40_000}, {PkScript: big}},
+		ChangeScript: dest,
+		FeeRate:      1,
+	})
+	require.NoError(t, err)
+	require.LessOrEqual(t, res.VSize, txbuilder.MaxStandardVSize)
+	require.Equal(t, -1, res.ChangeIndex)
+}
+
+// TestBuildManyInputsCountsVarint checks the input count takes 3 bytes from 253 inputs on.
+func TestBuildManyInputsCountsVarint(t *testing.T) {
+	t.Parallel()
+
+	user, dest := p2wpkh(1), p2wpkh(2)
+
+	cands := make([]txbuilder.Input, 300)
+
+	for i := range cands {
+		cands[i] = utxo(i, 1_000, user)
+	}
+
+	res, err := txbuilder.Build(txbuilder.Params{
+		Candidates: cands, Outputs: []txbuilder.Output{{PkScript: dest, Value: 270_000}}, ChangeScript: user, FeeRate: 1,
+	})
+	require.NoError(t, err)
+
+	n := len(res.Inputs)
+	require.Greater(t, n, 252)
+	// 10.5 + 68n + 31 + 31 (change, if any) + 2 extra count bytes, rounded up
+	outs := 31
+	if res.ChangeIndex >= 0 {
+		outs += 31
+	}
+
+	require.Equal(t, (42+272*n+(outs+2)*4+3)/4, res.VSize)
 }

@@ -19,11 +19,16 @@ const MinFeeRate provider.FeeRate = 1
 // maxSatoshi is the Bitcoin supply cap in satoshis, the largest value any amount can have.
 const maxSatoshi = 21_000_000 * 100_000_000
 
+// milliPerSat converts between satoshis and milli-satoshis, the unit fee rates are applied in.
+const milliPerSat = 1000
+
 var (
 	// ErrInsufficientFunds means the candidate inputs cannot pay the outputs and the fee.
 	ErrInsufficientFunds = errors.New("insufficient funds")
 	// ErrDustOutput means a fixed output is below the dust threshold of its script.
 	ErrDustOutput = errors.New("output below dust threshold")
+	// ErrFeeRateTooHigh means the fee rate is above the allowed maximum (Params.MaxFeeRate).
+	ErrFeeRateTooHigh = errors.New("fee rate above the maximum")
 	// ErrTooLarge means the transaction would exceed the standard size limit.
 	ErrTooLarge = errors.New("transaction exceeds the standard size")
 )
@@ -53,6 +58,9 @@ type Params struct {
 	ChangeScript []byte
 	// FeeRate is the rate in sat/vB; MinFeeRate is used when it is lower.
 	FeeRate provider.FeeRate
+	// MaxFeeRate is the highest FeeRate Build accepts, so that a wrong or hostile estimate
+	// cannot drain the inputs into the fee. provider.DefaultMaxFeeRate when zero.
+	MaxFeeRate provider.FeeRate
 }
 
 // Result is a transaction plan.
@@ -83,11 +91,14 @@ func Build(p Params) (*Result, error) {
 		return nil, err
 	}
 
-	rate := max(p.FeeRate, MinFeeRate)
+	milli, err := rateMilli(max(p.FeeRate, MinFeeRate))
+	if err != nil {
+		return nil, err
+	}
 
 	var target int64
 
-	outScripts := make([][]byte, 0, len(p.Outputs)+1)
+	outScripts := make([][]byte, 0, len(p.Outputs))
 
 	for _, o := range p.Outputs {
 		target += o.Value
@@ -98,48 +109,61 @@ func Build(p Params) (*Result, error) {
 		outScripts = append(outScripts, o.PkScript)
 	}
 
-	candidates := usable(p)
-	changeDust := DustThreshold(p.ChangeScript)
+	changeDust := max(DustThreshold(p.ChangeScript), 1)
+	sz := newSizer(outScripts)
 
 	var (
 		chosen []Input
 		sum    int64
-		scr    [][]byte
 	)
 
-	for _, c := range candidates {
+	for _, c := range usable(p) {
 		chosen = append(chosen, c)
-		scr = append(scr, c.PkScript)
 		sum += c.Utxo.Value
 
 		if sum > maxSatoshi {
 			return nil, fmt.Errorf("candidates hold more than the supply of %d sat", maxSatoshi)
 		}
 
-		sizeNoChange, err := vsize(scr, outScripts)
-		if err != nil {
+		if err := sz.addInput(c.PkScript); err != nil {
 			return nil, err
 		}
 
+		sizeNoChange := sz.vsize(nil)
 		if sizeNoChange > MaxStandardVSize {
 			return nil, ErrTooLarge
 		}
 
-		sizeChange, err := vsize(scr, append(slices.Clone(outScripts), p.ChangeScript))
-		if err != nil {
-			return nil, err
-		}
+		sizeChange := sz.vsize(p.ChangeScript)
+		feeWith := feeFor(sizeChange, milli)
 
-		if feeWith := feeFor(sizeChange, rate); sum-target-feeWith >= max(changeDust, 1) {
+		if sum-target-feeWith >= changeDust {
+			// Giving up a change this large to the fee would be a loss, so a plan whose change
+			// output makes it non-standard fails instead.
+			if sizeChange > MaxStandardVSize {
+				return nil, ErrTooLarge
+			}
+
 			return plan(chosen, p, sum-target-feeWith, feeWith, sizeChange), nil
 		}
 
-		if feeWithout := feeFor(sizeNoChange, rate); sum-target >= feeWithout {
+		if sum-target >= feeFor(sizeNoChange, milli) {
 			return plan(chosen, p, 0, sum-target, sizeNoChange), nil
 		}
 	}
 
 	return nil, fmt.Errorf("%w: have %d sat, need %d sat plus fee", ErrInsufficientFunds, sum, target)
+}
+
+// rateMilli converts a fee rate to milli-satoshis per vbyte, the integer unit the fee is
+// computed in, after checking it against the maximum.
+func rateMilli(rate provider.FeeRate) (int64, error) {
+	v := math.Round(float64(rate) * milliPerSat)
+	if v > math.MaxInt64/(MaxStandardVSize+1) { // also true for +Inf, never reached after validate
+		return 0, fmt.Errorf("%w: %v sat/vB", ErrFeeRateTooHigh, float64(rate))
+	}
+
+	return int64(v), nil
 }
 
 func plan(chosen []Input, p Params, change, fee int64, size int) *Result {
@@ -154,9 +178,10 @@ func plan(chosen []Input, p Params, change, fee int64, size int) *Result {
 	return &Result{Inputs: chosen, Outputs: outs, ChangeIndex: idx, Fee: fee, VSize: size}
 }
 
-// feeFor returns ceil(vsize * rate) in satoshis.
-func feeFor(size int, rate provider.FeeRate) int64 {
-	return int64(math.Ceil(float64(size) * float64(rate)))
+// feeFor returns ceil(vsize * rate) in satoshis for a rate in milli-satoshis per vbyte. The
+// rate was bounded by rateMilli and vsize by MaxStandardVSize, so the product cannot overflow.
+func feeFor(size int, milli int64) int64 {
+	return (int64(size)*milli + milliPerSat - 1) / milliPerSat
 }
 
 func validate(p Params) error {
@@ -168,8 +193,17 @@ func validate(p Params) error {
 		return errors.New("change script is empty")
 	}
 
-	if p.FeeRate < 0 || math.IsNaN(float64(p.FeeRate)) || math.IsInf(float64(p.FeeRate), 0) {
-		return fmt.Errorf("invalid fee rate %v", float64(p.FeeRate))
+	if p.FeeRate < 0 || math.IsNaN(float64(p.FeeRate)) || p.MaxFeeRate < 0 || math.IsNaN(float64(p.MaxFeeRate)) {
+		return fmt.Errorf("invalid fee rate %v (maximum %v)", float64(p.FeeRate), float64(p.MaxFeeRate))
+	}
+
+	maxRate := p.MaxFeeRate
+	if maxRate == 0 {
+		maxRate = provider.DefaultMaxFeeRate
+	}
+
+	if p.FeeRate > maxRate {
+		return fmt.Errorf("%w: %v sat/vB, maximum %v", ErrFeeRateTooHigh, float64(p.FeeRate), float64(maxRate))
 	}
 
 	if len(p.Outputs) > MaxStandardVSize/OutputVSize(nil) {
