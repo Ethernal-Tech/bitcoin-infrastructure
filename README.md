@@ -11,8 +11,8 @@ Module: `github.com/Ethernal-Tech/bitcoin-infrastructure`, Go 1.27.3.
 | Package | Content |
 |---|---|
 | `common/` | Shared helpers: network parameters for mainnet, testnet4, signet and regtest (`ParseNetwork`, `Network.Params`); `ExecuteWithRetry` from `cardano-infrastructure`; rate limiting for third-party HTTP APIs (`NewRateLimitedHTTPClient`, per-method limits with 429 cool-down in `MutexRPCClient` / `WithRPCLimits`). |
-| `indexer/` | Follows the chain over bitcoind JSON-RPC: confirmation queue with reorg handling, UTXO set of the addresses of interest, per-block feerate statistics, outbox of confirmed transactions. |
-| `indexer/db/bbolt` | bbolt storage for the indexer. |
+| `indexer/` | Follows the chain over bitcoind JSON-RPC: `BlockSyncer` (polls `getbestblockhash`, optional ZMQ `hashblock` trigger) feeds `BlockIndexer`, which keeps a confirmation queue (a block is stored at `ConfirmationBlockCount` confirmations, default 6), reorg handling (a reorg inside the queue only trims it; a deeper one is fatal by default or reverts the confirmed view), the UTXO set of the addresses of interest (queryable as of any confirmed height), and an outbox of confirmed transactions. Per-block feerate statistics and the head view come later. |
+| `indexer/db/bbolt` | bbolt storage for the indexer (`NewDatabase`); the bucket layout and the read API (`indexer.StorageHandler`) are documented in the package. |
 | `wallet/` | BIP340 keys and the two-key `Wallet` (payment and fee) kept in a `secrets` manager, k-of-n `multi_a` Taproot scripts with the NUMS internal key, bech32m addresses for every network, BIP341 script-path sighash and signing, proof of possession. Witness batches and assembly come later. |
 | `sendtx/` | User transactions (deposits with OP_RETURN metadata) and generic transfers. |
 | `provider/` | `ITxProvider` (UTXOs, tip, fee estimate in sat/vB, broadcast, transaction, transaction status) with two backends: `BitcoindClient` (JSON-RPC to an own node or hosted provider: the indexer and relayer calls incl. `getblock` verbosity 3, `testmempoolaccept` and `submitpackage`; UTXOs through `scantxoutset`) and `EsploraClient` (Esplora/mempool REST for the website). Retries through `common.ExecuteWithRetry`; typed errors (`ErrAlreadyKnown`, `ErrAlreadyInChain`, `ErrMissingInputs`, ...). |
@@ -22,7 +22,7 @@ Module: `github.com/Ethernal-Tech/bitcoin-infrastructure`, Go 1.27.3.
 | `testutil/regtest` | Integration test helper: start, attach to and stop a regtest bitcoind, mine blocks, fund addresses. |
 | `gorules/` | ruleguard rules run by the linter (no `0777` file modes, no `panic`, `time.Now()` must be UTC). |
 
-`indexer`, `sendtx`, `txbuilder`, `runes` and `cmd` hold only their package
+`sendtx`, `txbuilder`, `runes` and `cmd` hold only their package
 documentation so far; their code is added by later tasks.
 
 ### Provider configuration notes
@@ -36,6 +36,35 @@ documentation so far; their code is added by later tasks.
   `allowInsecureHttp` to opt in. Prefer `https`, with `tls.caFile` for a private CA.
 - Redirects are not followed; configure the final URL.
 - `GetTx` and `GetTxStatus` of `BitcoindClient` need the node to run with `-txindex=1`.
+
+### Indexer notes
+
+```go
+db, _ := indexerbbolt.NewDatabase("indexer.db")
+idx, _ := indexer.NewBlockIndexer(indexer.BlockIndexerConfig{
+	Network:             common.NetworkMainnet,
+	StartHeight:         900_000,
+	AddressesOfInterest: []string{bridgingAddress, feeAddress},
+}, db, nil, logger)
+syncer := indexer.NewBlockSyncer(client, idx, indexer.BlockSyncerConfig{}, nil, logger)
+_ = syncer.Sync()          // fatal errors arrive on syncer.ErrorCh()
+txs, _ := db.GetUnprocessedConfirmedTxs(0)
+```
+
+| Field | Default | Meaning |
+|---|---|---|
+| `network` | required | `mainnet`, `testnet4`, `signet` or `regtest`; decides how addresses are decoded. |
+| `startHeight` | 0 | First block to index on an empty database. Start at or before the first block that can pay an address of interest: earlier coins are not in the UTXO set. |
+| `confirmationBlockCount` | 6 | Depth at which a block is confirmed (the tip has 1 confirmation). |
+| `addressesOfInterest` | required | Bridging and fee addresses. The database remembers them and the network, and refuses to open under another set (`ErrStoreMismatch`). |
+| `deepReorgPolicy` | `fatal` | `fatal` stops with `ErrBlockIndexerFatal` when the node replaces a confirmed block; `revert` removes the replaced blocks from the confirmed view and records their transactions (`GetRevertedTxs`). |
+| `pollInterval` (syncer) | 5s | Time between polls of `getbestblockhash`. `NewZMQHashBlockTrigger("tcp://host:28332", logger)` (node started with `-zmqpubhashblock`) only cuts the wait short; polling stays the source of truth. |
+
+- A block is stored only with the prevout of every input (`getblock` verbosity 3). When the node cannot
+  provide them (a pruned block without undo data) nothing is stored and the pass is retried.
+- Two indexers on the same chain hold identical records for every block they both cover.
+- The store is read directly through `indexer.StorageHandler`: latest confirmed point, block by height or
+  hash, height-hash lookup, UTXOs as of a confirmed height (sorted by txid, vout), transaction by txid.
 
 ## Make targets
 
