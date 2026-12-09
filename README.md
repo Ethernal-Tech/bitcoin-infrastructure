@@ -14,16 +14,41 @@ Module: `github.com/Ethernal-Tech/bitcoin-infrastructure`, Go 1.27.3.
 | `indexer/` | Follows the chain over bitcoind JSON-RPC: `BlockSyncer` (polls `getbestblockhash`, optional ZMQ `hashblock` trigger) feeds `BlockIndexer`, which keeps a confirmation queue (a block is stored at `ConfirmationBlockCount` confirmations, default 6), reorg handling (a reorg inside the queue only trims it; a deeper one is fatal by default or reverts the confirmed view), the UTXO set of the addresses of interest (queryable as of any confirmed height), and an outbox of confirmed transactions. Per-block feerate statistics and the head view come later. |
 | `indexer/db/bbolt` | bbolt storage for the indexer (`NewDatabase`); the bucket layout and the read API (`indexer.StorageHandler`) are documented in the package. |
 | `wallet/` | BIP340 keys and the two-key `Wallet` (payment and fee) kept in a `secrets` manager, k-of-n `multi_a` Taproot scripts with the NUMS internal key, bech32m addresses for every network, BIP341 script-path sighash and signing, proof of possession. Witness batches and assembly come later. |
-| `sendtx/` | User transactions (deposits with OP_RETURN metadata) and generic transfers. |
+| `sendtx/` | The SKY v1 deposit note (`OP_RETURN` with destination chain, receiver and fees) and its strict codec, `ParseDeposit` (the oracle's deposit validation: one bridge output, one SKY output, bridged amount, refund script), `CreateBridgingTx` / `CreateFundTx` (unsigned PSBT for the user's wallet) and `CreateSendTx` (generic transfer for e2e funding). |
 | `provider/` | `ITxProvider` (UTXOs, tip, fee estimate in sat/vB, broadcast, transaction, transaction status) with two backends: `BitcoindClient` (JSON-RPC to an own node or hosted provider: the indexer and relayer calls incl. `getblock` verbosity 3, `testmempoolaccept` and `submitpackage`; UTXOs through `scantxoutset`) and `EsploraClient` (Esplora/mempool REST for the website). Retries through `common.ExecuteWithRetry`; typed errors (`ErrAlreadyKnown`, `ErrAlreadyInChain`, `ErrMissingInputs`, ...). |
-| `txbuilder/` | Unsigned transaction construction: input selection, outputs, change and fee. |
+| `txbuilder/` | Unsigned transaction construction: input selection (largest first), outputs, change with explicit dust handling, fee from the estimated signed size and a sat/vB rate. |
 | `runes/` | Runes protocol data in OP_RETURN outputs. |
 | `cmd/` | Command-line tools. |
 | `testutil/regtest` | Integration test helper: start, attach to and stop a regtest bitcoind, mine blocks, fund addresses. |
 | `gorules/` | ruleguard rules run by the linter (no `0777` file modes, no `panic`, `time.Now()` must be UTC). |
 
-`sendtx`, `txbuilder`, `runes` and `cmd` hold only their package
-documentation so far; their code is added by later tasks.
+`runes` and `cmd` hold only their package documentation so far; their code is added by later
+tasks.
+
+### SKY deposit note (v1)
+
+The note is one `OP_RETURN <minimal push>` output: a direct push up to 75 bytes, `OP_PUSHDATA1`
+for 76 to 80. Fields in this order, no padding:
+
+| Size | Field |
+|---|---|
+| 3 | magic `0x534B59` ("SKY") |
+| 1 | version, 1 |
+| 1 | type: 1 bridge, 2 fund (hot wallet increment) |
+| 1 | destination chain id (uint8, the numbering of the bridge contracts) |
+| 1 | receiver encoding: 0 raw 20 B (EVM), 1 raw 32 B (Solana), 2 Cardano raw address |
+| 1 (encoding 2 only) | receiver length, 1..57 |
+| 20, 32 or n | receiver bytes |
+| 1-5 | bridging fee in satoshis, CompactSize |
+| 1-5 | operation fee in satoshis, CompactSize |
+
+Each fee is at most 2^32-1 sats, so a fee takes at most 5 bytes and the longest note (Cardano base
+address) is 75 bytes. The decoder rejects trailing bytes, unknown version, type or encoding, wrong
+receiver lengths, non-canonical CompactSize, fees above the cap, and any script that is not exactly
+`OP_RETURN` plus one minimal push. A deposit with several SKY outputs, or none, is rejected by `ParseDeposit`; every
+`OP_RETURN` that contains the magic anywhere counts as a SKY output, and fees that leave nothing to
+bridge are refused. The bridged amount is `V - bridgingFee - operationFee`, `V` being the
+value of the one output to the bridge address.
 
 ### Provider configuration notes
 
