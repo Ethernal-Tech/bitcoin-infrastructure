@@ -11,8 +11,8 @@ Module: `github.com/Ethernal-Tech/bitcoin-infrastructure`, Go 1.27.3.
 | Package | Content |
 |---|---|
 | `common/` | Shared helpers: network parameters for mainnet, testnet4, signet and regtest (`ParseNetwork`, `Network.Params`); `ExecuteWithRetry` from `cardano-infrastructure`; rate limiting for third-party HTTP APIs (`NewRateLimitedHTTPClient`, per-method limits with 429 cool-down in `MutexRPCClient` / `WithRPCLimits`). |
-| `indexer/` | Follows the chain over bitcoind JSON-RPC: confirmation queue with reorg handling, UTXO set of the addresses of interest, per-block feerate statistics, outbox of confirmed transactions. |
-| `indexer/db/bbolt` | bbolt storage for the indexer. |
+| `indexer/` | Follows the chain over bitcoind JSON-RPC: `BlockSyncer` (polls `getbestblockhash`, optional ZMQ `hashblock` trigger) feeds `BlockIndexer`, which keeps a confirmation queue (a block is stored at `ConfirmationBlockCount` confirmations, default 6), reorg handling (a reorg inside the queue only trims it; a deeper one is fatal by default or reverts the confirmed view), the UTXO set of the addresses of interest (queryable as of any confirmed height), and an outbox of confirmed transactions. Per-block feerate statistics and the head view come later. |
+| `indexer/db/bbolt` | bbolt storage for the indexer (`NewDatabase`); the bucket layout and the read API (`indexer.StorageHandler`) are documented in the package. |
 | `wallet/` | BIP340 keys and the two-key `Wallet` (payment and fee) kept in a `secrets` manager, k-of-n `multi_a` Taproot scripts with the NUMS internal key, bech32m addresses for every network, BIP341 script-path sighash and signing, proof of possession. Witness batches and assembly come later. |
 | `sendtx/` | The SKY v1 deposit note (`OP_RETURN` with destination chain, receiver and fees) and its strict codec, `ParseDeposit` (the oracle's deposit validation: one bridge output, one SKY output, bridged amount, refund script), `CreateBridgingTx` / `CreateFundTx` (unsigned PSBT for the user's wallet) and `CreateSendTx` (generic transfer for e2e funding). |
 | `provider/` | `ITxProvider` (UTXOs, tip, fee estimate in sat/vB, broadcast, transaction, transaction status) with two backends: `BitcoindClient` (JSON-RPC to an own node or hosted provider: the indexer and relayer calls incl. `getblock` verbosity 3, `testmempoolaccept` and `submitpackage`; UTXOs through `scantxoutset`) and `EsploraClient` (Esplora/mempool REST for the website). Retries through `common.ExecuteWithRetry`; typed errors (`ErrAlreadyKnown`, `ErrAlreadyInChain`, `ErrMissingInputs`, ...). |
@@ -22,8 +22,8 @@ Module: `github.com/Ethernal-Tech/bitcoin-infrastructure`, Go 1.27.3.
 | `testutil/regtest` | Integration test helper: start, attach to and stop a regtest bitcoind, mine blocks, fund addresses. |
 | `gorules/` | ruleguard rules run by the linter (no `0777` file modes, no `panic`, `time.Now()` must be UTC). |
 
-`indexer`, `runes` and `cmd` hold only their package documentation so far; their code is added by
-later tasks.
+`runes` and `cmd` hold only their package documentation so far; their code is added by later
+tasks.
 
 ### SKY deposit note (v1)
 
@@ -61,6 +61,62 @@ value of the one output to the bridge address.
   `allowInsecureHttp` to opt in. Prefer `https`, with `tls.caFile` for a private CA.
 - Redirects are not followed; configure the final URL.
 - `GetTx` and `GetTxStatus` of `BitcoindClient` need the node to run with `-txindex=1`.
+
+### Indexer notes
+
+```go
+db, _ := indexerbbolt.NewDatabase("indexer.db")
+idx, _ := indexer.NewBlockIndexer(indexer.BlockIndexerConfig{
+	Network:             common.NetworkMainnet,
+	StartHeight:         900_000,
+	AddressesOfInterest: []string{bridgingAddress, feeAddress},
+}, db, nil, logger)
+syncer := indexer.NewBlockSyncer(client, idx, indexer.BlockSyncerConfig{}, nil, logger)
+_ = syncer.Sync()          // fatal errors arrive on syncer.ErrorCh(), alerts on syncer.AlertCh()
+txs, _ := db.GetUnprocessedConfirmedTxs(0)
+```
+
+| Field | Default | Meaning |
+|---|---|---|
+| `network` | required | `mainnet`, `testnet4`, `signet` or `regtest`; decides how addresses are decoded. |
+| `startHeight` | 0 | First block to index on an empty database. Start at or before the first block that can pay an address of interest: earlier coins are not in the UTXO set. |
+| `startHash` | unset | Optional hash of the block at `startHeight` (name a block already buried deeper than `confirmationBlockCount`, so it cannot be reorged away); a node with another block there stops the indexer (fatal). Guards against a node on the wrong chain; it is not proof-of-work verification. |
+| `confirmationBlockCount` | 6 | Depth at which a block is confirmed (the tip has 1 confirmation). Accepted range 1..1000; on mainnet at least 6 unless `allowLowConfirmationsOnMainnet` is set. |
+| `addressesOfInterest` | required | Bridging and fee addresses. The database remembers them together with the network, `startHeight`, `startHash` and `confirmationBlockCount`, and refuses to open under other values (`ErrStoreMismatch`). |
+| `deepReorgPolicy` | `fatal` | `fatal` stops with `ErrBlockIndexerFatal` when the node replaces a confirmed block; `revert` removes the replaced blocks from the confirmed view and records their transactions (`GetRevertedTxs`). |
+| `pollInterval` (syncer) | 5s | Time between polls of `getbestblockhash`. `NewZMQHashBlockTrigger("tcp://host:28332", logger)` (node started with `-zmqpubhashblock`) only cuts the wait short; polling stays the source of truth. |
+| `minTriggerInterval` (syncer) | 1s | Least time between the starts of two passes that a trigger starts. |
+| `prevoutFailureThreshold` (syncer) | 5 | Failed passes for want of prevouts at the same position (other errors in between do not reset the count) before `ErrPersistentPrevoutsUnavailable` is sent once on `syncer.AlertCh()` (not fatal: the syncer keeps retrying; `ErrorCh()` carries fatal errors only). |
+
+- A block is stored only with the prevout of every input (`getblock` verbosity 3). When the node cannot
+  provide them (a pruned block without undo data) nothing is stored and the pass is retried.
+- Two indexers on the same chain agree on the consensus-relevant records of every block they both cover
+  (blocks, txids, outpoints, outputs, prevouts, fees, UTXO set, outbox order). Fields that depend on
+  witness data (`vsize`) are taken from the node and are not part of that guarantee.
+- The store is read directly through `indexer.StorageHandler`: latest confirmed point, block by height or
+  hash, height-hash lookup, UTXOs as of a confirmed height (sorted by txid in display-hex order, then
+  vout), transaction by txid. bbolt takes an exclusive lock on the file, so apex-bridge reads through the
+  same in-process `*bbolt.BBoltDatabase` as the indexer; a second process cannot open the file.
+- Trust: each validator runs its own fully validating node. Heights, proof of work, retargeting and witness
+  data come from it unchecked (the provider verifies only that blocks hash to their header, the Merkle root
+  and the fees). Spends are found in the indexer's own UTXO set, not from the prevout scripts the node
+  reports. Proof-of-work verification is a follow-up.
+- Start height: an input that spends a coin of interest the indexer never saw created stops the indexer
+  with `ErrStartHeightTooHigh`, on every restart. Either `startHeight` is above that coin (lower it and reindex
+  into a new file) or the node lies about a prevout script (replace or check the node); a false script halts
+  the indexer, no worse than a faked deep reorg. The check catches spends only, not receipts, so all
+  validators must share `startHeight` and `startHash` (bridge-wide configuration).
+- With `startHash` set, a reorg that replaces the block below `startHeight` or the pinned block itself is fatal and
+  nothing is reverted, whatever the deep reorg policy: the pin would otherwise be bypassed. It stops at once when the
+  indexer knows the anchor's hash, otherwise (nothing stored yet) when the node serves the new start block. Without it the indexer
+  re-anchors (nothing confirmed yet) or follows the deep reorg policy.
+- Reindexing (also after `ErrSchemaMismatch`) offers every past transaction again as unprocessed: the consumer
+  must deduplicate by txid:vout before acting.
+- `MarkConfirmedTxsProcessed`: retrying is safe but reports the same unknown txids again; drop them from the batch.
+- A reorg below the start height before the first confirmation makes the indexer re-anchor on the new chain;
+  after confirmations it is a deep reorg (fatal by default, reverted with `deepReorgPolicy: revert`).
+- Operators: with the default `fatal` policy a deep reorg stops the indexer, and it stops again on every
+  restart until the operator switches `deepReorgPolicy` to `revert` or wipes the database and reindexes.
 
 ## Make targets
 
