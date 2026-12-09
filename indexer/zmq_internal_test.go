@@ -32,22 +32,30 @@ func readyFrame() []byte {
 }
 
 // allocated returns the bytes allocated while f runs.
+// allocated returns the fewest bytes f allocated over several runs: allocations of other goroutines
+// (the runtime, other tests) only add to a sample, so the minimum is the cost of f itself.
 func allocated(f func()) uint64 {
-	var before, after runtime.MemStats
+	const samples = 5
 
-	runtime.GC()
-	runtime.ReadMemStats(&before)
-	f()
-	runtime.ReadMemStats(&after)
+	least := ^uint64(0)
 
-	return after.TotalAlloc - before.TotalAlloc
+	for range samples {
+		var before, after runtime.MemStats
+
+		runtime.GC()
+		runtime.ReadMemStats(&before)
+		f()
+		runtime.ReadMemStats(&after)
+
+		least = min(least, after.TotalAlloc-before.TotalAlloc)
+	}
+
+	return least
 }
 
 const allocationSlack = 512 << 10 // far below the sizes the crafted frames claim (up to 2^64)
 
 func TestReadFrame_RejectsWhatIsTooBigWithoutAllocatingIt(t *testing.T) {
-	t.Parallel()
-
 	for name, input := range map[string][]byte{
 		"long frame at the limit plus one": longHeader(0, zmqMaxFrameSize+1),
 		"long frame of a gigabyte":         longHeader(0, 1<<30),
@@ -81,8 +89,6 @@ func TestReadFrame_RejectsWhatIsTooBigWithoutAllocatingIt(t *testing.T) {
 }
 
 func TestHandshake_RejectsBadPeers(t *testing.T) {
-	t.Parallel()
-
 	with := func(mutate func(g []byte)) []byte {
 		g := validGreeting()
 		mutate(g)
@@ -126,8 +132,6 @@ func newTestTrigger() *ZMQHashBlockTrigger {
 }
 
 func TestReadMessages_RejectsBadStreams(t *testing.T) {
-	t.Parallel()
-
 	big := bytes.Repeat([]byte{1}, zmqMaxFrameSize/2+1)
 
 	tooMany := make([]byte, 0, 4*(zmqMaxFrames+1))
