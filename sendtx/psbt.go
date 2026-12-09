@@ -1,0 +1,224 @@
+package sendtx
+
+import (
+	"bytes"
+	"context"
+	"errors"
+	"fmt"
+
+	"github.com/btcsuite/btcd/chainhash/v2"
+	"github.com/btcsuite/btcd/psbt/v2"
+	"github.com/btcsuite/btcd/txscript/v2"
+	"github.com/btcsuite/btcd/wire/v2"
+
+	"github.com/Ethernal-Tech/bitcoin-infrastructure/common"
+	"github.com/Ethernal-Tech/bitcoin-infrastructure/provider"
+	"github.com/Ethernal-Tech/bitcoin-infrastructure/txbuilder"
+	"github.com/Ethernal-Tech/bitcoin-infrastructure/wallet"
+)
+
+const (
+	// DefaultConfTarget is the number of blocks the fee estimate aims at when a request does
+	// not give one.
+	DefaultConfTarget = 6
+
+	// txVersion is the version of the transactions built here.
+	txVersion = 2
+	// rbfSequence signals replaceability (BIP125) without disabling the locktime, so the
+	// user's wallet can fee-bump a deposit that is stuck.
+	rbfSequence = wire.MaxTxInSequenceNum - 2
+
+	taprootKeyLen = 32
+)
+
+// Tx is an unsigned transaction as a PSBT, ready for a wallet to sign.
+type Tx struct {
+	// Packet is the PSBT. Every input carries its UTXO (witness or full previous transaction),
+	// so a wallet can show the fee.
+	Packet *psbt.Packet
+	// Fee is what the transaction pays in satoshis. It already includes dust change given up.
+	Fee int64
+	// FeeRate is the rate in sat/vB the fee was computed from.
+	FeeRate provider.FeeRate
+	// VSize is the estimated virtual size of the signed transaction.
+	VSize int
+	// ChangeIndex is the index of the change output, or -1 when there is none.
+	ChangeIndex int
+}
+
+// Base64 returns the PSBT in the base64 form wallets take.
+func (t *Tx) Base64() (string, error) {
+	return t.Packet.B64Encode()
+}
+
+// sender is the address that pays a transaction.
+type sender struct {
+	addr   string
+	script []byte
+	// tapKey is the optional x-only internal key of a P2TR sender, added to the PSBT inputs
+	// because some wallets need it to find the key.
+	tapKey []byte
+}
+
+func newSender(network common.Network, addr string, tapKey []byte) (*sender, error) {
+	script, err := wallet.PkScriptFromAddress(addr, network)
+	if err != nil {
+		return nil, fmt.Errorf("sender: %w", err)
+	}
+
+	if len(tapKey) != 0 && (len(tapKey) != taprootKeyLen || !txscript.IsPayToTaproot(script)) {
+		return nil, errors.New("sender: taproot internal key must be 32 bytes and the sender a P2TR address")
+	}
+
+	return &sender{addr: addr, script: script, tapKey: tapKey}, nil
+}
+
+// feeParams are the fee settings of a request.
+type feeParams struct {
+	rate             provider.FeeRate
+	confTarget       int
+	allowUnconfirmed bool
+}
+
+// buildPSBT chooses inputs from the UTXOs of the sender for the outputs, and returns the PSBT.
+func buildPSBT(
+	ctx context.Context, p provider.ITxProvider, from *sender, outputs []txbuilder.Output, fp feeParams,
+) (*Tx, error) {
+	rate := fp.rate
+
+	if rate == 0 {
+		target := fp.confTarget
+		if target == 0 {
+			target = DefaultConfTarget
+		}
+
+		var err error
+		if rate, err = p.EstimateFeeRate(ctx, target); err != nil {
+			return nil, fmt.Errorf("estimate fee rate: %w", err)
+		}
+	}
+
+	utxos, err := p.GetUtxos(ctx, from.addr)
+	if err != nil {
+		return nil, fmt.Errorf("get UTXOs of %s: %w", from.addr, err)
+	}
+
+	candidates := make([]txbuilder.Input, len(utxos))
+	for i, u := range utxos {
+		candidates[i] = txbuilder.Input{Utxo: u, PkScript: from.script}
+	}
+
+	plan, err := txbuilder.Build(txbuilder.Params{
+		Candidates:       candidates,
+		AllowUnconfirmed: fp.allowUnconfirmed,
+		Outputs:          outputs,
+		ChangeScript:     from.script,
+		FeeRate:          rate,
+	})
+	if err != nil {
+		return nil, err
+	}
+
+	packet, err := newPacket(ctx, p, from, plan)
+	if err != nil {
+		return nil, err
+	}
+
+	return &Tx{
+		Packet:      packet,
+		Fee:         plan.Fee,
+		FeeRate:     max(rate, txbuilder.MinFeeRate),
+		VSize:       plan.VSize,
+		ChangeIndex: plan.ChangeIndex,
+	}, nil
+}
+
+// newPacket turns a plan into a PSBT with the UTXO data of every input.
+func newPacket(
+	ctx context.Context, p provider.ITxProvider, from *sender, plan *txbuilder.Result,
+) (*psbt.Packet, error) {
+	outPoints := make([]*wire.OutPoint, len(plan.Inputs))
+	sequences := make([]uint32, len(plan.Inputs))
+
+	for i := range plan.Inputs {
+		op := plan.Inputs[i].Utxo.OutPoint
+		outPoints[i] = &op
+		sequences[i] = rbfSequence
+	}
+
+	txOuts := make([]*wire.TxOut, len(plan.Outputs))
+	for i, o := range plan.Outputs {
+		txOuts[i] = wire.NewTxOut(o.Value, o.PkScript)
+	}
+
+	packet, err := psbt.New(outPoints, txOuts, txVersion, 0, sequences)
+	if err != nil {
+		return nil, fmt.Errorf("create PSBT: %w", err)
+	}
+
+	updater, err := psbt.NewUpdater(packet)
+	if err != nil {
+		return nil, fmt.Errorf("create PSBT updater: %w", err)
+	}
+
+	// Legacy and nested-segwit inputs need the whole previous transaction. All inputs share
+	// the sender's script, so one kind applies to all of them.
+	needFullTx := txscript.IsPayToPubKeyHash(from.script) || txscript.IsPayToScriptHash(from.script)
+	prevTxs := make(map[chainhash.Hash]*wire.MsgTx)
+
+	for i, in := range plan.Inputs {
+		if !needFullTx {
+			if err := updater.AddInWitnessUtxo(wire.NewTxOut(in.Utxo.Value, in.PkScript), i); err != nil {
+				return nil, fmt.Errorf("input %d: witness UTXO: %w", i, err)
+			}
+
+			packet.Inputs[i].TaprootInternalKey = bytes.Clone(from.tapKey)
+
+			continue
+		}
+
+		prev, err := fetchPrevTx(ctx, p, prevTxs, in)
+		if err != nil {
+			return nil, fmt.Errorf("input %d: %w", i, err)
+		}
+
+		if err := updater.AddInNonWitnessUtxo(prev, i); err != nil {
+			return nil, fmt.Errorf("input %d: previous transaction: %w", i, err)
+		}
+	}
+
+	return packet, nil
+}
+
+// fetchPrevTx gets the transaction an input spends and checks that it is the one the provider
+// named: the txid, the output index, the value and the script must all match.
+func fetchPrevTx(
+	ctx context.Context, p provider.ITxProvider, cache map[chainhash.Hash]*wire.MsgTx, in txbuilder.Input,
+) (*wire.MsgTx, error) {
+	op := in.Utxo.OutPoint
+
+	prev, ok := cache[op.Hash]
+	if !ok {
+		var err error
+		if prev, err = p.GetTx(ctx, op.Hash); err != nil {
+			return nil, fmt.Errorf("get transaction %s: %w", op.Hash, err)
+		}
+
+		if prev.TxHash() != op.Hash {
+			return nil, fmt.Errorf("provider returned a different transaction for %s", op.Hash)
+		}
+
+		cache[op.Hash] = prev
+	}
+
+	if int(op.Index) >= len(prev.TxOut) {
+		return nil, fmt.Errorf("transaction %s has no output %d", op.Hash, op.Index)
+	}
+
+	out := prev.TxOut[op.Index]
+	if out.Value != in.Utxo.Value || !bytes.Equal(out.PkScript, in.PkScript) {
+		return nil, fmt.Errorf("output %s does not match the UTXO the provider listed", op)
+	}
+
+	return prev, nil
+}
