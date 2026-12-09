@@ -82,7 +82,8 @@ txs, _ := db.GetUnprocessedConfirmedTxs(0)
   the indexer, no worse than a faked deep reorg. The check catches spends only, not receipts, so all
   validators must share `startHeight` and `startHash` (bridge-wide configuration).
 - With `startHash` set, a reorg that replaces the block below `startHeight` or the pinned block itself is fatal and
-  nothing is reverted, whatever the deep reorg policy: the pin would otherwise be bypassed. Without it the indexer
+  nothing is reverted, whatever the deep reorg policy: the pin would otherwise be bypassed. It stops at once when the
+  indexer knows the anchor's hash, otherwise (nothing stored yet) when the node serves the new start block. Without it the indexer
   re-anchors (nothing confirmed yet) or follows the deep reorg policy.
 - Reindexing (also after `ErrSchemaMismatch`) offers every past transaction again as unprocessed: the consumer
   must deduplicate by txid:vout before acting.

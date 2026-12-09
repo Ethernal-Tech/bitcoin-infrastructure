@@ -31,7 +31,6 @@ func readyFrame() []byte {
 	return frame(zmtpFlagCommand, []byte("\x05READY\x0bSocket-Type\x00\x00\x00\x03PUB"))
 }
 
-// allocated returns the bytes allocated while f runs.
 // allocated returns the fewest bytes f allocated over several runs: allocations of other goroutines
 // (the runtime, other tests) only add to a sample, so the minimum is the cost of f itself.
 func allocated(f func()) uint64 {
