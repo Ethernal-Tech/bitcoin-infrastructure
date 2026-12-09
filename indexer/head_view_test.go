@@ -39,7 +39,7 @@ func mineFees(t *testing.T, chain *fakeChain, fees ...int64) {
 	}
 }
 
-func waitFeeTip(t *testing.T, db indexer.StorageHandler, height int64) {
+func waitFeeTip(t *testing.T, db indexer.FeeStatsStorage, height int64) {
 	t.Helper()
 
 	require.Eventually(t, func() bool {
@@ -49,7 +49,7 @@ func waitFeeTip(t *testing.T, db indexer.StorageHandler, height int64) {
 	}, 30*time.Second, 5*time.Millisecond, "the fee tip never reached height %d", height)
 }
 
-func feeStatsAt(t *testing.T, db indexer.StorageHandler, height int64) *indexer.BlockFeeStats {
+func feeStatsAt(t *testing.T, db indexer.FeeStatsStorage, height int64) *indexer.BlockFeeStats {
 	t.Helper()
 
 	stats, err := db.GetFeeStats(height)
@@ -230,17 +230,17 @@ func TestHeadView_IndexersStartedAtDifferentHeightsAgreeOnTheBaseRate(t *testing
 
 		waitFeeTip(t, h.db, 15)
 
-		src, err := indexer.NewFeeRateSource(h.db, indexer.FeeRateConfig{})
+		src, err := indexer.NewFeeRateSource(h.db, nil, indexer.FeeRateConfig{MaxFeeRate: maxRate})
 		require.NoError(t, err)
 
-		ref, err := src.Reference()
+		ref, err := src.Reference(t.Context())
 		require.NoError(t, err, r.name)
 
 		refs = append(refs, ref)
 	}
 
 	want := &indexer.FeeReference{
-		Tip: refs[0].Tip, Height: 11, Hash: refs[0].Hash, P75: rateOf(2100), BaseRate: rateOf(2100),
+		Tip: refs[0].Tip, Height: 11, Hash: refs[0].Hash, Window: 1, RawP75: rateOf(2100), BaseRate: rateOf(2100),
 	}
 
 	wantHash, err := chain.GetBlockHash(t.Context(), 11)
@@ -249,7 +249,12 @@ func TestHeadView_IndexersStartedAtDifferentHeightsAgreeOnTheBaseRate(t *testing
 	want.Hash = wantHash
 	want.Tip.Height = 15
 
+	// Whether H_fee is a confirmed block depends on the depth only: 11 is confirmed at depth 3 (tip
+	// 15 confirms 13) and a head block at depth 6 (confirms 10).
 	for i, ref := range refs {
+		require.Equal(t, runs[i].depth == 3, ref.Confirmed, runs[i].name)
+
+		ref.Confirmed = false
 		require.Equal(t, want, ref, runs[i].name)
 	}
 
@@ -260,10 +265,10 @@ func TestHeadView_IndexersStartedAtDifferentHeightsAgreeOnTheBaseRate(t *testing
 	late := start(t, chain, cfg, dbPath(t))
 	waitFeeTip(t, late.db, 15)
 
-	src, err := indexer.NewFeeRateSource(late.db, indexer.FeeRateConfig{})
+	src, err := indexer.NewFeeRateSource(late.db, nil, indexer.FeeRateConfig{MaxFeeRate: maxRate})
 	require.NoError(t, err)
 
-	ref, err := src.Reference()
+	ref, err := src.Reference(t.Context())
 	require.ErrorIs(t, err, indexer.ErrHeightNotIndexed)
 	require.Nil(t, ref)
 }

@@ -1,6 +1,8 @@
 package indexer_test
 
 import (
+	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"testing"
@@ -8,6 +10,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/Ethernal-Tech/bitcoin-infrastructure/indexer"
+	"github.com/Ethernal-Tech/bitcoin-infrastructure/provider"
 )
 
 func TestFeeHeightForTip(t *testing.T) {
@@ -93,30 +96,46 @@ func TestClampFeeRate(t *testing.T) {
 	require.EqualValues(t, 5000, indexer.ClampFeeRate(5001, 1000, 5000), "above the maximum")
 }
 
+// maxRate is a MaxFeeRate for the tests: the config has none by default.
+const maxRate = 10_000_000
+
 func TestFeeRateConfig_DefaultsAndValidation(t *testing.T) {
 	t.Parallel()
 
-	got := indexer.FeeRateConfig{}.WithDefaults()
+	got := indexer.FeeRateConfig{MaxFeeRate: maxRate}.WithDefaults()
 	require.Equal(t, indexer.FeeRateConfig{
-		HeightRoundingThreshold: 6, TipOffset: 1, NoBatchPeriodPercent: 0.2, MinFeeRate: 1000, MaxFeeRate: 10_000_000,
+		HeightRoundingThreshold: 6, TipOffset: 1, NoBatchPeriodPercent: 0.2, Window: 1, MaxTipLag: 2,
+		MinFeeRate: 1000, MaxFeeRate: maxRate,
 	}, got)
 	require.NoError(t, got.Validate())
 
+	require.Zero(t, indexer.FeeRateConfig{}.WithDefaults().MaxFeeRate, "the maximum is never defaulted")
+
 	keep := indexer.FeeRateConfig{
-		HeightRoundingThreshold: 10, TipOffset: 2, NoBatchPeriodPercent: 0.1, MinFeeRate: 2000, MaxFeeRate: 3000,
+		HeightRoundingThreshold: 10, TipOffset: 2, NoBatchPeriodPercent: 0.1, Window: 3, MaxTipLag: 4,
+		MinFeeRate: 2000, MaxFeeRate: 3000,
 	}
 	require.Equal(t, keep, keep.WithDefaults(), "set values are kept")
 
+	raw, err := json.Marshal(keep)
+	require.NoError(t, err)
+	require.JSONEq(t, `{"heightRoundingThreshold":10,"tipOffset":2,"noBatchPeriodPercent":0.1,"window":3,
+		"maxTipLag":4,"minFeeRateSatPerKvB":2000,"maxFeeRateSatPerKvB":3000}`, string(raw))
+
 	invalid := map[string]func(c *indexer.FeeRateConfig){
-		"zero threshold":     func(c *indexer.FeeRateConfig) { c.HeightRoundingThreshold = 0 },
-		"zero offset":        func(c *indexer.FeeRateConfig) { c.TipOffset = 0 },
-		"percent too high":   func(c *indexer.FeeRateConfig) { c.NoBatchPeriodPercent = 0.5 },
-		"negative percent":   func(c *indexer.FeeRateConfig) { c.NoBatchPeriodPercent = -0.1 },
-		"nan percent":        func(c *indexer.FeeRateConfig) { c.NoBatchPeriodPercent = nan() },
-		"min not positive":   func(c *indexer.FeeRateConfig) { c.MinFeeRate = -1 },
-		"max below the min":  func(c *indexer.FeeRateConfig) { c.MaxFeeRate = c.MinFeeRate - 1 },
-		"max below default":  func(c *indexer.FeeRateConfig) { c.MaxFeeRate = 500 },
-		"max below the min2": func(c *indexer.FeeRateConfig) { c.MinFeeRate, c.MaxFeeRate = 5000, 4000 },
+		"zero threshold":    func(c *indexer.FeeRateConfig) { c.HeightRoundingThreshold = 0 },
+		"zero offset":       func(c *indexer.FeeRateConfig) { c.TipOffset = 0 },
+		"zero percent":      func(c *indexer.FeeRateConfig) { c.NoBatchPeriodPercent = 0 },
+		"percent too high":  func(c *indexer.FeeRateConfig) { c.NoBatchPeriodPercent = 0.5 },
+		"negative percent":  func(c *indexer.FeeRateConfig) { c.NoBatchPeriodPercent = -0.1 },
+		"nan percent":       func(c *indexer.FeeRateConfig) { c.NoBatchPeriodPercent = nan() },
+		"zero window":       func(c *indexer.FeeRateConfig) { c.Window = 0 },
+		"window too large":  func(c *indexer.FeeRateConfig) { c.Window = indexer.MaxFeeWindow + 1 },
+		"zero lag":          func(c *indexer.FeeRateConfig) { c.MaxTipLag = 0 },
+		"min not positive":  func(c *indexer.FeeRateConfig) { c.MinFeeRate = -1 },
+		"max not set":       func(c *indexer.FeeRateConfig) { c.MaxFeeRate = 0 },
+		"max above ceiling": func(c *indexer.FeeRateConfig) { c.MaxFeeRate = maxRate + 1 },
+		"max below the min": func(c *indexer.FeeRateConfig) { c.MinFeeRate, c.MaxFeeRate = 5000, 4000 },
 	}
 
 	for name, mutate := range invalid {
@@ -126,16 +145,15 @@ func TestFeeRateConfig_DefaultsAndValidation(t *testing.T) {
 			c := got
 			mutate(&c)
 			require.ErrorIs(t, c.Validate(), indexer.ErrInvalidFeeConfig)
-
-			// NewFeeRateSource fills zero values with the defaults, so these two are valid there.
-			if c.HeightRoundingThreshold == 0 || c.TipOffset == 0 {
-				return
-			}
-
-			_, err := indexer.NewFeeRateSource(&stubFeeStats{}, c)
-			require.ErrorIs(t, err, indexer.ErrInvalidFeeConfig)
 		})
 	}
+
+	// NewFeeRateSource fills zero values with the defaults, except the maximum.
+	_, err = indexer.NewFeeRateSource(&stubFeeStats{}, nil, indexer.FeeRateConfig{})
+	require.ErrorIs(t, err, indexer.ErrInvalidFeeConfig, "no maximum")
+
+	_, err = indexer.NewFeeRateSource(&stubFeeStats{}, nil, indexer.FeeRateConfig{MaxFeeRate: maxRate + 1})
+	require.ErrorIs(t, err, indexer.ErrInvalidFeeConfig, "a maximum above the sanity ceiling")
 }
 
 func nan() float64 {
@@ -144,13 +162,14 @@ func nan() float64 {
 	return zero / zero
 }
 
-// stubFeeStats is a FeeStatsReader over a fixed map.
+// stubFeeStats is a FeeStatsStorage over a fixed map; the snapshot is taken as the database does.
 type stubFeeStats struct {
-	tip     *indexer.BlockPoint
-	tipErr  error
-	stats   map[int64]*indexer.BlockFeeStats
-	lowest  int64
-	statErr error
+	tip       *indexer.BlockPoint
+	confirmed *indexer.BlockPoint
+	tipErr    error
+	stats     map[int64]*indexer.BlockFeeStats
+	lowest    int64
+	statErr   error
 }
 
 func (s *stubFeeStats) GetFeeTip() (*indexer.BlockPoint, error) { return s.tip, s.tipErr }
@@ -172,10 +191,73 @@ func (s *stubFeeStats) GetFeeStats(height int64) (*indexer.BlockFeeStats, error)
 	return st, nil
 }
 
+func (s *stubFeeStats) GetFeeSnapshot(
+	feeHeight func(indexer.BlockPoint) (int64, error), window uint,
+) (*indexer.FeeSnapshot, error) {
+	if s.tipErr != nil {
+		return nil, s.tipErr
+	}
+
+	if s.tip == nil {
+		return nil, indexer.ErrFeeStatsUnavailable
+	}
+
+	last, err := feeHeight(*s.tip)
+	if err != nil {
+		return nil, err
+	}
+
+	snap := &indexer.FeeSnapshot{Tip: *s.tip, Confirmed: s.confirmed}
+
+	for i := range int64(window) {
+		st, err := s.GetFeeStats(last - int64(window) + 1 + i)
+		if err != nil {
+			return nil, err
+		}
+
+		snap.Stats = append(snap.Stats, st)
+	}
+
+	return snap, nil
+}
+
+// stubChain is a FeeChainSource: the node's best chain by height.
+type stubChain struct {
+	tip    int64
+	hashes map[int64]indexer.Hash
+}
+
+func (c *stubChain) GetBestBlockHash(context.Context) (indexer.Hash, error) {
+	return indexer.Hash{0xEE, byte(c.tip)}, nil
+}
+
+func (c *stubChain) GetBlockHeader(_ context.Context, hash indexer.Hash) (provider.BlockHeader, error) {
+	return provider.BlockHeader{Hash: hash, Height: c.tip}, nil
+}
+
+func (c *stubChain) GetBlockHash(_ context.Context, height int64) (indexer.Hash, error) {
+	hash, ok := c.hashes[height]
+	if !ok {
+		return indexer.Hash{}, provider.ErrNotFound
+	}
+
+	return hash, nil
+}
+
 func statsAt(height int64, p75 indexer.FeeRateSatPerKvB) *indexer.BlockFeeStats {
 	return &indexer.BlockFeeStats{
 		Height: height, Hash: indexer.Hash{byte(height)}, FeeRatePercentiles: percentiles(0, 0, 0, int64(p75), 0),
 	}
+}
+
+// nodeAgreeing is the chain of a node that has the blocks of stats.
+func nodeAgreeing(tip int64, stats map[int64]*indexer.BlockFeeStats) *stubChain {
+	c := &stubChain{tip: tip, hashes: map[int64]indexer.Hash{}}
+	for h, st := range stats {
+		c.hashes[h] = st.Hash
+	}
+
+	return c
 }
 
 func TestFeeRateSource_ReferenceClampsTheP75(t *testing.T) {
@@ -201,21 +283,144 @@ func TestFeeRateSource_ReferenceClampsTheP75(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			t.Parallel()
 
-			// Tip 99: rounded to 96, H_fee 95.
+			// Tip 99: rounded to 96, H_fee 95. H_fee is above the confirmed block 90.
+			stats := map[int64]*indexer.BlockFeeStats{95: statsAt(95, tt.p75)}
 			src, err := indexer.NewFeeRateSource(&stubFeeStats{
-				tip:   &indexer.BlockPoint{Height: 99, Hash: indexer.Hash{99}},
-				stats: map[int64]*indexer.BlockFeeStats{95: statsAt(95, tt.p75)},
-			}, cfg)
+				tip: &indexer.BlockPoint{Height: 99, Hash: indexer.Hash{99}}, stats: stats,
+				confirmed: &indexer.BlockPoint{Height: 90},
+			}, nodeAgreeing(99, stats), cfg)
 			require.NoError(t, err)
 
-			ref, err := src.Reference()
+			ref, err := src.Reference(t.Context())
 			require.NoError(t, err)
 
 			require.Equal(t, &indexer.FeeReference{
 				Tip: indexer.BlockPoint{Height: 99, Hash: indexer.Hash{99}}, Height: 95, Hash: indexer.Hash{95},
-				P75: tt.p75, BaseRate: tt.wantBase,
+				Window: 1, RawP75: tt.p75, BaseRate: tt.wantBase, Confirmed: false,
 			}, ref)
 		})
+	}
+}
+
+// An empty block, or one with a single cheap transaction, at H_fee gives the minimum rate with the
+// default window; a window of 3 ignores it.
+func TestFeeRateSource_EmptyAndNearEmptyBlocks(t *testing.T) {
+	t.Parallel()
+
+	stats := map[int64]*indexer.BlockFeeStats{
+		93: statsAt(93, 8000), 94: statsAt(94, 9000), 95: statsAt(95, 0),
+	}
+	reader := &stubFeeStats{tip: &indexer.BlockPoint{Height: 99}, stats: stats}
+
+	src, err := indexer.NewFeeRateSource(reader, nodeAgreeing(99, stats), indexer.FeeRateConfig{MaxFeeRate: maxRate})
+	require.NoError(t, err)
+
+	ref, err := src.Reference(t.Context())
+	require.NoError(t, err)
+	require.EqualValues(t, 0, ref.RawP75)
+	require.EqualValues(t, 1000, ref.BaseRate, "the empty block is raised to MinFeeRate")
+
+	stats[95] = &indexer.BlockFeeStats{Height: 95, Hash: indexer.Hash{95}, TxCount: 1, TotalWeight: 400,
+		FeeRatePercentiles: percentiles(1000, 1000, 1000, 1000, 1000)}
+
+	ref, err = src.Reference(t.Context())
+	require.NoError(t, err)
+	require.EqualValues(t, 1000, ref.BaseRate, "one transaction at 1 sat/vB")
+
+	wide, err := indexer.NewFeeRateSource(reader, nodeAgreeing(99, stats),
+		indexer.FeeRateConfig{MaxFeeRate: maxRate, Window: 3})
+	require.NoError(t, err)
+
+	stats[95] = statsAt(95, 0)
+
+	ref, err = wide.Reference(t.Context())
+	require.NoError(t, err)
+	require.EqualValues(t, 8000, ref.BaseRate, "the median of 8000, 9000 and 0 ignores the empty block")
+}
+
+func TestFeeRateSource_WindowMedian(t *testing.T) {
+	t.Parallel()
+
+	// H_fee 95. P75 of blocks 91..95.
+	p75 := map[int64]indexer.FeeRateSatPerKvB{91: 3000, 92: 4000, 93: 1_000_000, 94: 5000, 95: 2000}
+	stats := map[int64]*indexer.BlockFeeStats{}
+
+	for h, v := range p75 {
+		stats[h] = statsAt(h, v)
+	}
+
+	tests := []struct {
+		window uint
+		want   indexer.FeeRateSatPerKvB
+	}{
+		{1, 2000}, // block 95 alone: the current behaviour
+		{2, 2000}, // 5000, 2000: the lower median
+		{3, 5000}, // 1000000, 5000, 2000 sorted 2000 5000 1000000
+		{4, 4000}, // 4000, 1000000, 5000, 2000 -> 2000 4000 5000 1000000: lower median 4000
+		{5, 4000}, // 2000 3000 4000 5000 1000000: median 4000
+	}
+
+	for _, tt := range tests {
+		src, err := indexer.NewFeeRateSource(&stubFeeStats{tip: &indexer.BlockPoint{Height: 99}, stats: stats}, nil,
+			indexer.FeeRateConfig{MaxFeeRate: maxRate, Window: tt.window})
+		require.NoError(t, err)
+
+		ref, err := src.Reference(t.Context())
+		require.NoError(t, err, "window %d", tt.window)
+		require.Equal(t, tt.want, ref.RawP75, "window %d", tt.window)
+		require.Equal(t, tt.window, ref.Window)
+		require.EqualValues(t, 95, ref.Height)
+	}
+
+	// One manipulated block (a miner stuffing its own block) moves a window of 1 and not of 3.
+	stats[93] = statsAt(93, 3000)
+	stats[95] = statsAt(95, 9_000_000)
+
+	one, err := indexer.NewFeeRateSource(&stubFeeStats{tip: &indexer.BlockPoint{Height: 99}, stats: stats}, nil,
+		indexer.FeeRateConfig{MaxFeeRate: maxRate, Window: 1})
+	require.NoError(t, err)
+
+	ref, err := one.Reference(t.Context())
+	require.NoError(t, err)
+	require.EqualValues(t, 9_000_000, ref.BaseRate)
+
+	three, err := indexer.NewFeeRateSource(&stubFeeStats{tip: &indexer.BlockPoint{Height: 99}, stats: stats}, nil,
+		indexer.FeeRateConfig{MaxFeeRate: maxRate, Window: 3})
+	require.NoError(t, err)
+
+	ref, err = three.Reference(t.Context())
+	require.NoError(t, err)
+	require.EqualValues(t, 5000, ref.BaseRate, "the manipulated block is ignored")
+
+	// All blocks of the window must be there.
+	delete(stats, 94)
+
+	_, err = three.Reference(t.Context())
+	require.ErrorIs(t, err, indexer.ErrFeeStatsUnavailable)
+
+	// The window may not reach below the first block.
+	low, err := indexer.NewFeeRateSource(&stubFeeStats{tip: &indexer.BlockPoint{Height: 8}, stats: stats}, nil,
+		indexer.FeeRateConfig{MaxFeeRate: maxRate, Window: 12})
+	require.NoError(t, err)
+
+	_, err = low.Reference(t.Context())
+	require.ErrorIs(t, err, indexer.ErrFeeHeightNotAvailable)
+}
+
+func TestFeeRateSource_ConfirmedFlag(t *testing.T) {
+	t.Parallel()
+
+	stats := map[int64]*indexer.BlockFeeStats{95: statsAt(95, 5000)}
+
+	for confirmed, want := range map[int64]bool{94: false, 95: true, 99: true} {
+		src, err := indexer.NewFeeRateSource(&stubFeeStats{
+			tip: &indexer.BlockPoint{Height: 99}, stats: stats, confirmed: &indexer.BlockPoint{Height: confirmed},
+		}, nil, indexer.FeeRateConfig{MaxFeeRate: maxRate})
+		require.NoError(t, err)
+
+		ref, err := src.Reference(t.Context())
+		require.NoError(t, err)
+		require.Equal(t, want, ref.Confirmed, "confirmed up to %d", confirmed)
 	}
 }
 
@@ -229,16 +434,8 @@ func TestFeeRateSource_FailsClosed(t *testing.T) {
 		reader  *stubFeeStats
 		wantErr error
 	}{
-		{
-			name:    "no blocks yet",
-			reader:  &stubFeeStats{},
-			wantErr: indexer.ErrFeeStatsUnavailable,
-		},
-		{
-			name:    "tip read fails",
-			reader:  &stubFeeStats{tipErr: boom},
-			wantErr: boom,
-		},
+		{name: "no blocks yet", reader: &stubFeeStats{}, wantErr: indexer.ErrFeeStatsUnavailable},
+		{name: "tip read fails", reader: &stubFeeStats{tipErr: boom}, wantErr: boom},
 		{
 			name:    "near the rounding boundary (tip 96 is the first block of the window)",
 			reader:  &stubFeeStats{tip: &indexer.BlockPoint{Height: 96}, stats: map[int64]*indexer.BlockFeeStats{95: statsAt(95, 1)}},
@@ -265,13 +462,6 @@ func TestFeeRateSource_FailsClosed(t *testing.T) {
 			wantErr: indexer.ErrHeightNotIndexed,
 		},
 		{
-			name: "the store answers for another height",
-			reader: &stubFeeStats{
-				tip: &indexer.BlockPoint{Height: 99}, stats: map[int64]*indexer.BlockFeeStats{95: statsAt(94, 1)},
-			},
-			wantErr: indexer.ErrFeeStatsUnavailable,
-		},
-		{
 			name:    "reading the statistics fails",
 			reader:  &stubFeeStats{tip: &indexer.BlockPoint{Height: 99}, statErr: boom},
 			wantErr: boom,
@@ -282,75 +472,68 @@ func TestFeeRateSource_FailsClosed(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			t.Parallel()
 
-			src, err := indexer.NewFeeRateSource(tt.reader, indexer.FeeRateConfig{})
+			src, err := indexer.NewFeeRateSource(tt.reader, nil, indexer.FeeRateConfig{MaxFeeRate: maxRate})
 			require.NoError(t, err)
 
-			ref, err := src.Reference()
+			ref, err := src.Reference(t.Context())
 			require.ErrorIs(t, err, tt.wantErr)
 			require.Nil(t, ref, "never a default rate")
 		})
 	}
 }
 
-// Every tip of one rounding window gives the same reference block, except the tips near its
-// boundaries, which give no rate.
-func TestFeeRateSource_TipsOfAWindow(t *testing.T) {
+func TestFeeRateSource_ChecksTheNodeChain(t *testing.T) {
 	t.Parallel()
 
-	stats := map[int64]*indexer.BlockFeeStats{
-		89: statsAt(89, 1000), 95: statsAt(95, 7000), 101: statsAt(101, 9000),
-	}
+	stats := map[int64]*indexer.BlockFeeStats{93: statsAt(93, 3000), 94: statsAt(94, 4000), 95: statsAt(95, 5000)}
+	reader := &stubFeeStats{tip: &indexer.BlockPoint{Height: 99}, stats: stats}
+	cfg := indexer.FeeRateConfig{MaxFeeRate: maxRate, Window: 3}
 
-	var heights []int64
+	good := nodeAgreeing(101, stats) // the node is 2 blocks ahead: within MaxTipLag
+	src, err := indexer.NewFeeRateSource(reader, good, cfg)
+	require.NoError(t, err)
 
-	for tip := int64(96); tip <= 101; tip++ {
-		src, err := indexer.NewFeeRateSource(&stubFeeStats{tip: &indexer.BlockPoint{Height: tip}, stats: stats},
-			indexer.FeeRateConfig{})
+	ref, err := src.Reference(t.Context())
+	require.NoError(t, err)
+	require.EqualValues(t, 4000, ref.BaseRate)
+
+	// A stale tip: the node is 3 blocks ahead.
+	stale := nodeAgreeing(102, stats)
+	src, err = indexer.NewFeeRateSource(reader, stale, cfg)
+	require.NoError(t, err)
+
+	ref, err = src.Reference(t.Context())
+	require.ErrorIs(t, err, indexer.ErrFeeTipStale)
+	require.Nil(t, ref)
+
+	// A larger lag is accepted when configured.
+	cfg.MaxTipLag = 3
+	src, err = indexer.NewFeeRateSource(reader, stale, cfg)
+	require.NoError(t, err)
+
+	_, err = src.Reference(t.Context())
+	require.NoError(t, err)
+
+	// The node has another block at one height of the window (any of them, not only H_fee).
+	for _, height := range []int64{93, 94, 95} {
+		other := nodeAgreeing(99, stats)
+		other.hashes[height] = indexer.Hash{0xFF}
+
+		src, err = indexer.NewFeeRateSource(reader, other, cfg)
 		require.NoError(t, err)
 
-		ref, err := src.Reference()
-		if err != nil {
-			require.ErrorIs(t, err, indexer.ErrNonActiveFeePeriod, "tip %d", tip)
-
-			continue
-		}
-
-		heights = append(heights, tip)
-
-		require.EqualValues(t, 95, ref.Height, "tip %d", tip)
-		require.EqualValues(t, 7000, ref.BaseRate)
+		ref, err = src.Reference(t.Context())
+		require.ErrorIs(t, err, indexer.ErrFeeBlockNotOnNodeChain, "height %d", height)
+		require.Nil(t, ref)
 	}
 
-	require.Equal(t, []int64{97, 98, 99, 100}, heights)
-}
+	// The node does not know the height at all.
+	missing := nodeAgreeing(99, stats)
+	delete(missing.hashes, 94)
 
-func TestFeeRateSource_ReferenceAtAndConfig(t *testing.T) {
-	t.Parallel()
-
-	reader := &stubFeeStats{
-		tip:   &indexer.BlockPoint{Height: 99, Hash: indexer.Hash{99}},
-		stats: map[int64]*indexer.BlockFeeStats{90: statsAt(90, 500)},
-	}
-
-	src, err := indexer.NewFeeRateSource(reader, indexer.FeeRateConfig{TipOffset: 3})
+	src, err = indexer.NewFeeRateSource(reader, missing, cfg)
 	require.NoError(t, err)
-	require.EqualValues(t, 3, src.Config().TipOffset)
-	require.EqualValues(t, indexer.DefaultFeeHeightRoundingThreshold, src.Config().HeightRoundingThreshold)
 
-	ref, err := src.ReferenceAt(90)
-	require.NoError(t, err)
-	require.EqualValues(t, 500, ref.P75)
-	require.EqualValues(t, 1000, ref.BaseRate, "raised to the default minimum")
-	require.Equal(t, indexer.Hash{90}, ref.Hash)
-
-	_, err = src.ReferenceAt(91)
-	require.ErrorIs(t, err, indexer.ErrFeeStatsUnavailable)
-
-	reader.tip = nil
-	_, err = src.ReferenceAt(90)
-	require.ErrorIs(t, err, indexer.ErrFeeStatsUnavailable)
-
-	reader.tipErr = errors.New("boom")
-	_, err = src.ReferenceAt(90)
-	require.ErrorContains(t, err, "boom")
+	_, err = src.Reference(t.Context())
+	require.ErrorIs(t, err, provider.ErrNotFound)
 }

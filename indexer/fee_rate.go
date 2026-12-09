@@ -1,8 +1,12 @@
 package indexer
 
 import (
+	"context"
 	"errors"
 	"fmt"
+	"slices"
+
+	"github.com/btcsuite/btcd/chainhash/v2"
 
 	"github.com/Ethernal-Tech/bitcoin-infrastructure/provider"
 	"github.com/Ethernal-Tech/bitcoin-infrastructure/txbuilder"
@@ -18,6 +22,14 @@ const (
 	DefaultFeeTipOffset uint64 = 1
 	// DefaultNoBatchPeriodPercent is the default FeeRateConfig.NoBatchPeriodPercent.
 	DefaultNoBatchPeriodPercent = 0.2
+	// DefaultFeeWindow is the default FeeRateConfig.Window: the latest block alone.
+	DefaultFeeWindow uint = 1
+	// MaxFeeWindow is the largest FeeRateConfig.Window.
+	MaxFeeWindow uint = 12
+	// DefaultMaxTipLag is the default FeeRateConfig.MaxTipLag.
+	DefaultMaxTipLag uint64 = 2
+	// DefaultFeeStatsRetention is the number of confirmed blocks whose fee statistics are kept.
+	DefaultFeeStatsRetention uint64 = 2016
 )
 
 var (
@@ -25,13 +37,24 @@ var (
 	// validators to agree on the reference block: no fee rate can be given now. Retry on a later tip.
 	ErrNonActiveFeePeriod = errors.New("non active fee period")
 	// ErrFeeHeightNotAvailable is returned when the reference height cannot be derived from the
-	// tip (it would be below the first block).
+	// tip (the window would reach below the first block).
 	ErrFeeHeightNotAvailable = errors.New("fee reference height is not available")
 	// ErrInvalidFeeConfig is returned for a fee rate configuration that is refused.
 	ErrInvalidFeeConfig = errors.New("invalid fee rate config")
+	// ErrFeeTipStale is returned when the indexer's fee tip is more than MaxTipLag blocks below the
+	// node's best block: the indexer lags, and so would the fee rate.
+	ErrFeeTipStale = errors.New("fee tip lags behind the node")
+	// ErrFeeBlockNotOnNodeChain is returned when the node's block at a window height is not the one
+	// the fee statistics were computed from: the statistics are of an orphaned block.
+	ErrFeeBlockNotOnNodeChain = errors.New("fee statistics block is not on the node's best chain")
 )
 
 // FeeRateConfig configures the deterministic fee rate. Every validator must use the same values.
+//
+// A zero value of HeightRoundingThreshold, TipOffset, NoBatchPeriodPercent, Window, MaxTipLag and
+// MinFeeRate means "use the default" (WithDefaults), so none of them can be set to zero; the
+// no-batch period cannot be switched off and the offset is at least 1. MaxFeeRate has no default
+// and must be set.
 type FeeRateConfig struct {
 	// HeightRoundingThreshold is the multiple the tip is rounded down to. Default
 	// DefaultFeeHeightRoundingThreshold.
@@ -40,16 +63,27 @@ type FeeRateConfig struct {
 	// default DefaultFeeTipOffset.
 	TipOffset uint64 `json:"tipOffset"`
 	// NoBatchPeriodPercent is the share of the rounding threshold at each end of the window in
-	// which no fee rate is given (ErrNonActiveFeePeriod). In [0, 0.5). Default
+	// which no fee rate is given (ErrNonActiveFeePeriod). In (0, 0.5). Default
 	// DefaultNoBatchPeriodPercent.
 	NoBatchPeriodPercent float64 `json:"noBatchPeriodPercent"`
-	// MinFeeRate and MaxFeeRate bound the base rate, in sat/kvB. Defaults: the txbuilder minimum
-	// (1 sat/vB) and provider.DefaultMaxFeeRate (10,000 sat/vB).
-	MinFeeRate FeeRateSatPerKvB `json:"minFeeRate"`
-	MaxFeeRate FeeRateSatPerKvB `json:"maxFeeRate"`
+	// Window is the number of blocks H_fee-Window+1 .. H_fee whose P75 the base rate takes the
+	// median of (the lower of the two middle values for an even Window). 1 .. MaxFeeWindow; default 1
+	// (the block at H_fee alone). A larger window ignores a manipulated or empty block; all of the
+	// blocks must be available.
+	Window uint `json:"window"`
+	// MaxTipLag is the number of blocks the fee tip may be below the node's best block (checked
+	// when the source has a chain source). Default DefaultMaxTipLag.
+	MaxTipLag uint64 `json:"maxTipLag"`
+	// MinFeeRate bounds the base rate from below, in sat/kvB. Default 1000 (1 sat/vB, the txbuilder
+	// minimum). A block with no transaction besides the coinbase has P75 0 and is raised to it.
+	MinFeeRate FeeRateSatPerKvB `json:"minFeeRateSatPerKvB"`
+	// MaxFeeRate bounds the base rate from above, in sat/kvB. There is no default: it is the
+	// spending cap and must be chosen. At most provider.DefaultMaxFeeRate (the sanity ceiling).
+	MaxFeeRate FeeRateSatPerKvB `json:"maxFeeRateSatPerKvB"`
 }
 
-// WithDefaults returns the config with the defaults filled in for the unset fields.
+// WithDefaults returns the config with the defaults filled in for the unset fields. MaxFeeRate is
+// never defaulted.
 func (c FeeRateConfig) WithDefaults() FeeRateConfig {
 	if c.HeightRoundingThreshold == 0 {
 		c.HeightRoundingThreshold = DefaultFeeHeightRoundingThreshold
@@ -63,12 +97,16 @@ func (c FeeRateConfig) WithDefaults() FeeRateConfig {
 		c.NoBatchPeriodPercent = DefaultNoBatchPeriodPercent
 	}
 
-	if c.MinFeeRate == 0 {
-		c.MinFeeRate = FeeRateSatPerKvB(txbuilder.MinFeeRate.SatPerKvB())
+	if c.Window == 0 {
+		c.Window = DefaultFeeWindow
 	}
 
-	if c.MaxFeeRate == 0 {
-		c.MaxFeeRate = FeeRateSatPerKvB(provider.DefaultMaxFeeRate.SatPerKvB())
+	if c.MaxTipLag == 0 {
+		c.MaxTipLag = DefaultMaxTipLag
+	}
+
+	if c.MinFeeRate == 0 {
+		c.MinFeeRate = FeeRateSatPerKvB(txbuilder.MinFeeRate.SatPerKvB())
 	}
 
 	return c
@@ -76,16 +114,26 @@ func (c FeeRateConfig) WithDefaults() FeeRateConfig {
 
 // Validate checks a config with the defaults applied.
 func (c FeeRateConfig) Validate() error {
+	ceiling := FeeRateSatPerKvB(provider.DefaultMaxFeeRate.SatPerKvB())
+
 	switch {
 	case c.HeightRoundingThreshold == 0:
 		return fmt.Errorf("%w: zero rounding threshold", ErrInvalidFeeConfig)
 	case c.TipOffset == 0:
 		return fmt.Errorf("%w: the tip offset must be at least 1", ErrInvalidFeeConfig)
-	case !(c.NoBatchPeriodPercent >= 0 && c.NoBatchPeriodPercent < 0.5):
-		return fmt.Errorf("%w: no batch period percent %v is not in [0, 0.5)", ErrInvalidFeeConfig,
+	case !(c.NoBatchPeriodPercent > 0 && c.NoBatchPeriodPercent < 0.5):
+		return fmt.Errorf("%w: no batch period percent %v is not in (0, 0.5)", ErrInvalidFeeConfig,
 			c.NoBatchPeriodPercent)
+	case c.Window < 1 || c.Window > MaxFeeWindow:
+		return fmt.Errorf("%w: window %d is not in [1, %d]", ErrInvalidFeeConfig, c.Window, MaxFeeWindow)
+	case c.MaxTipLag == 0:
+		return fmt.Errorf("%w: zero max tip lag", ErrInvalidFeeConfig)
 	case c.MinFeeRate <= 0:
 		return fmt.Errorf("%w: min fee rate %d is not positive", ErrInvalidFeeConfig, c.MinFeeRate)
+	case c.MaxFeeRate <= 0:
+		return fmt.Errorf("%w: the max fee rate must be set", ErrInvalidFeeConfig)
+	case c.MaxFeeRate > ceiling:
+		return fmt.Errorf("%w: max fee rate %d is above the ceiling %d", ErrInvalidFeeConfig, c.MaxFeeRate, ceiling)
 	case c.MaxFeeRate < c.MinFeeRate:
 		return fmt.Errorf("%w: max fee rate %d is below the min %d", ErrInvalidFeeConfig, c.MaxFeeRate, c.MinFeeRate)
 	}
@@ -134,15 +182,30 @@ func ClampFeeRate(rate, minRate, maxRate FeeRateSatPerKvB) FeeRateSatPerKvB {
 type FeeReference struct {
 	// Tip is the newest block the indexer has fee statistics for.
 	Tip BlockPoint
-	// Height and Hash identify the reference block H_fee. The batcher must check that Hash is the
-	// block at Height in its own best chain: if validators saw different blocks there (a reorg),
-	// their signatures differ and no quorum forms, which only costs liveness.
+	// Height and Hash identify the reference block H_fee, the last block of the window. The batcher
+	// must check that Hash is the block at Height in its own best chain (Reference does it when the
+	// source has a chain source): if validators saw different blocks there (a reorg), their
+	// signatures differ and no quorum forms, which only costs liveness.
 	Height int64
 	Hash   Hash
-	// P75 is the 75th percentile of the block's fee rate, unclamped.
-	P75 FeeRateSatPerKvB
-	// BaseRate is P75 clamped to the configured bounds, in sat/kvB.
+	// Window is the number of blocks the rate is taken from.
+	Window uint
+	// RawP75 is the median of the window's 75th percentiles before the clamp. Never use it for fees;
+	// use BaseRate.
+	RawP75 FeeRateSatPerKvB
+	// BaseRate is RawP75 clamped to the configured bounds, in sat/kvB.
 	BaseRate FeeRateSatPerKvB
+	// Confirmed is true when H_fee is at or below the latest confirmed block, so the statistics are
+	// from the confirmed view and not from a head block.
+	Confirmed bool
+}
+
+// FeeChainSource is the node the fee tip is checked against; ChainSource and *provider.BitcoindClient
+// satisfy it.
+type FeeChainSource interface {
+	GetBestBlockHash(ctx context.Context) (chainhash.Hash, error)
+	GetBlockHash(ctx context.Context, height int64) (chainhash.Hash, error)
+	GetBlockHeader(ctx context.Context, hash chainhash.Hash) (provider.BlockHeader, error)
 }
 
 // FeeRateSource gives the deterministic base fee rate from the fee statistics of the indexer: the
@@ -150,24 +213,22 @@ type FeeReference struct {
 // reference whichever height they started at, as the statistics of a block depend on that block
 // only.
 type FeeRateSource struct {
-	stats  FeeStatsReader
+	stats  FeeStatsStorage
+	chain  FeeChainSource
 	config FeeRateConfig
 }
 
-// FeeStatsReader is the part of StorageHandler the fee rate needs.
-type FeeStatsReader interface {
-	GetFeeStats(height int64) (*BlockFeeStats, error)
-	GetFeeTip() (*BlockPoint, error)
-}
-
 // NewFeeRateSource validates the config (defaults applied to unset fields) and returns the source.
-func NewFeeRateSource(stats FeeStatsReader, config FeeRateConfig) (*FeeRateSource, error) {
+// chain is the node the indexer follows. When it is not nil, Reference checks the freshness of
+// the fee tip and that the window blocks are on the node's best chain. It may be nil when the
+// caller does both checks itself (compare FeeReference.Hash and Tip with its own node).
+func NewFeeRateSource(stats FeeStatsStorage, chain FeeChainSource, config FeeRateConfig) (*FeeRateSource, error) {
 	config = config.WithDefaults()
 	if err := config.Validate(); err != nil {
 		return nil, err
 	}
 
-	return &FeeRateSource{stats: stats, config: config}, nil
+	return &FeeRateSource{stats: stats, chain: chain, config: config}, nil
 }
 
 // Config returns the configuration with the defaults applied.
@@ -175,62 +236,102 @@ func (s *FeeRateSource) Config() FeeRateConfig {
 	return s.config
 }
 
-// Reference returns the fee reference of the current tip. It fails closed: with
-// ErrNonActiveFeePeriod near a rounding boundary, ErrFeeHeightNotAvailable when the tip is too
-// low, ErrHeightNotIndexed when H_fee is below the first indexed block, ErrFeeStatsUnavailable when
-// the store has no statistics for H_fee. It never returns a default rate.
-func (s *FeeRateSource) Reference() (*FeeReference, error) {
-	tip, err := s.stats.GetFeeTip()
-	if err != nil {
-		return nil, fmt.Errorf("get fee tip: %w", err)
-	}
-
-	if tip == nil {
-		return nil, fmt.Errorf("%w: the indexer has no blocks yet", ErrFeeStatsUnavailable)
-	}
-
-	if IsNearRoundingBoundary(tip.Height, s.config.HeightRoundingThreshold, s.config.NoBatchPeriodPercent) {
-		return nil, fmt.Errorf("%w: tip %d", ErrNonActiveFeePeriod, tip.Height)
-	}
-
-	height, err := FeeHeightForTip(tip.Height, s.config.HeightRoundingThreshold, s.config.TipOffset)
+// Reference returns the fee reference of the current tip, read from one database snapshot. It fails
+// closed, never with a default rate: ErrNonActiveFeePeriod near a rounding boundary,
+// ErrFeeHeightNotAvailable when the tip is too low, ErrHeightNotIndexed when the window reaches
+// below the first indexed block, ErrFeeStatsUnavailable when the store lacks a block of the window,
+// and with a chain source ErrFeeTipStale and ErrFeeBlockNotOnNodeChain.
+//
+// A block with no transaction besides the coinbase has P75 0 and the base rate is then MinFeeRate:
+// an empty or near-empty block at H_fee does not raise the fee (the relayer's boost covers a
+// sudden spike). A Window above 1 takes the median and so ignores one such block.
+func (s *FeeRateSource) Reference(ctx context.Context) (*FeeReference, error) {
+	snap, err := s.stats.GetFeeSnapshot(s.feeHeight, s.config.Window)
 	if err != nil {
 		return nil, err
 	}
 
-	return s.referenceAt(*tip, height)
-}
+	last := snap.Stats[len(snap.Stats)-1]
 
-// ReferenceAt returns the fee reference of the block at height (H_fee), for a caller that
-// derived the height itself.
-func (s *FeeRateSource) ReferenceAt(height int64) (*FeeReference, error) {
-	tip, err := s.stats.GetFeeTip()
-	if err != nil {
-		return nil, fmt.Errorf("get fee tip: %w", err)
+	if s.chain != nil {
+		if err := s.checkNode(ctx, snap); err != nil {
+			return nil, err
+		}
 	}
 
-	if tip == nil {
-		return nil, fmt.Errorf("%w: the indexer has no blocks yet", ErrFeeStatsUnavailable)
-	}
-
-	return s.referenceAt(*tip, height)
-}
-
-func (s *FeeRateSource) referenceAt(tip BlockPoint, height int64) (*FeeReference, error) {
-	stats, err := s.stats.GetFeeStats(height)
-	if err != nil {
-		return nil, fmt.Errorf("fee statistics at height %d: %w", height, err)
-	}
-
-	if stats.Height != height {
-		return nil, fmt.Errorf("%w: asked for height %d, got %d", ErrFeeStatsUnavailable, height, stats.Height)
-	}
+	raw := medianP75(snap.Stats)
 
 	return &FeeReference{
-		Tip:      tip,
-		Height:   height,
-		Hash:     stats.Hash,
-		P75:      stats.P75(),
-		BaseRate: ClampFeeRate(stats.P75(), s.config.MinFeeRate, s.config.MaxFeeRate),
+		Tip:       snap.Tip,
+		Height:    last.Height,
+		Hash:      last.Hash,
+		Window:    s.config.Window,
+		RawP75:    raw,
+		BaseRate:  ClampFeeRate(raw, s.config.MinFeeRate, s.config.MaxFeeRate),
+		Confirmed: snap.Confirmed != nil && last.Height <= snap.Confirmed.Height,
 	}, nil
+}
+
+// feeHeight derives H_fee from the tip and checks the rounding period and the window.
+func (s *FeeRateSource) feeHeight(tip BlockPoint) (int64, error) {
+	if IsNearRoundingBoundary(tip.Height, s.config.HeightRoundingThreshold, s.config.NoBatchPeriodPercent) {
+		return 0, fmt.Errorf("%w: tip %d", ErrNonActiveFeePeriod, tip.Height)
+	}
+
+	height, err := FeeHeightForTip(tip.Height, s.config.HeightRoundingThreshold, s.config.TipOffset)
+	if err != nil {
+		return 0, err
+	}
+
+	if height-int64(s.config.Window)+1 < 0 { //nolint:gosec // Window is at most MaxFeeWindow
+		return 0, fmt.Errorf("%w: window of %d blocks ending at %d", ErrFeeHeightNotAvailable, s.config.Window, height)
+	}
+
+	return height, nil
+}
+
+// checkNode compares the snapshot with the node: the fee tip must not lag, and every block of the
+// window must be the node's block at its height.
+func (s *FeeRateSource) checkNode(ctx context.Context, snap *FeeSnapshot) error {
+	best, err := s.chain.GetBestBlockHash(ctx)
+	if err != nil {
+		return fmt.Errorf("get best block hash: %w", err)
+	}
+
+	header, err := s.chain.GetBlockHeader(ctx, best)
+	if err != nil {
+		return fmt.Errorf("get best block header: %w", err)
+	}
+
+	if lag := header.Height - snap.Tip.Height; lag > 0 && uint64(lag) > s.config.MaxTipLag {
+		return fmt.Errorf("%w: fee tip %d, node tip %d, at most %d blocks may lag", ErrFeeTipStale,
+			snap.Tip.Height, header.Height, s.config.MaxTipLag)
+	}
+
+	for _, stats := range snap.Stats {
+		hash, err := s.chain.GetBlockHash(ctx, stats.Height)
+		if err != nil {
+			return fmt.Errorf("get block hash at %d: %w", stats.Height, err)
+		}
+
+		if hash != stats.Hash {
+			return fmt.Errorf("%w: height %d, statistics of %s, node has %s", ErrFeeBlockNotOnNodeChain,
+				stats.Height, stats.Hash, hash)
+		}
+	}
+
+	return nil
+}
+
+// medianP75 is the median of the P75 of the blocks: the lower of the two middle values for an even
+// count, an integer, so every validator gets the same value.
+func medianP75(stats []*BlockFeeStats) FeeRateSatPerKvB {
+	values := make([]FeeRateSatPerKvB, len(stats))
+	for i, st := range stats {
+		values[i] = st.P75()
+	}
+
+	slices.Sort(values)
+
+	return values[(len(values)-1)/2]
 }

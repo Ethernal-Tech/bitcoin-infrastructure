@@ -1,6 +1,9 @@
 package bbolt_test
 
 import (
+	"encoding/binary"
+	"encoding/json"
+	"errors"
 	"path/filepath"
 	"testing"
 
@@ -236,4 +239,128 @@ func TestDatabase_OpensADatabaseWithoutTheFeeStatsBuckets(t *testing.T) {
 	got, err := db.GetFeeStats(8)
 	require.NoError(t, err)
 	require.EqualValues(t, 8000, got.P75())
+}
+
+func TestDatabase_ConfirmedFeeStatsOlderThanTheRetentionArePruned(t *testing.T) {
+	t.Parallel()
+
+	db := openDB(t, filepath.Join(t.TempDir(), "db"))
+
+	for height := int64(5); height <= 12; height++ {
+		up := updateWithStats(height, indexer.FeeRateSatPerKvB(1000*height))
+		up.FeeStatsRetention = 3
+
+		applyOK(t, db, up)
+	}
+
+	for height := int64(5); height <= 8; height++ {
+		_, err := db.GetFeeStats(height)
+		require.ErrorIs(t, err, indexer.ErrFeeStatsUnavailable, "height %d", height)
+	}
+
+	for height := int64(9); height <= 12; height++ {
+		_, err := db.GetFeeStats(height)
+		require.NoError(t, err, "height %d", height)
+	}
+
+	// The blocks themselves are kept.
+	_, err := db.GetConfirmedBlockByHeight(5)
+	require.NoError(t, err)
+
+	// Without a retention the default (2016 blocks) keeps everything here.
+	other := openDB(t, filepath.Join(t.TempDir(), "other"))
+	fill(t, other, 5, 7)
+	applyOK(t, other, updateWithStats(8, 8000))
+	require.EqualValues(t, 2016, indexer.DefaultFeeStatsRetention)
+
+	_, err = other.GetFeeStats(8)
+	require.NoError(t, err)
+}
+
+// Statistics whose hash is not the one of the confirmed block at their height are not served.
+func TestDatabase_ConfirmedStatsOfAnotherBlockAreNotServed(t *testing.T) {
+	t.Parallel()
+
+	path := filepath.Join(t.TempDir(), "db")
+
+	db, err := indexerbbolt.NewDatabase(path)
+	require.NoError(t, err)
+
+	applyOK(t, db, updateWithStats(5, 5000))
+	applyOK(t, db, updateWithStats(6, 6000))
+	require.NoError(t, db.Close())
+
+	raw, err := bolt.Open(path, 0o600, nil)
+	require.NoError(t, err)
+	require.NoError(t, raw.Update(func(tx *bolt.Tx) error {
+		other := feeStats(5, h(99), 5000)
+
+		data, err := json.Marshal(other)
+		require.NoError(t, err)
+
+		return tx.Bucket([]byte("ConfirmedFeeStats")).Put(heightKeyForTest(5), data)
+	}))
+	require.NoError(t, raw.Close())
+
+	db = openDB(t, path)
+
+	_, err = db.GetFeeStats(5)
+	require.ErrorIs(t, err, indexer.ErrFeeStatsUnavailable)
+
+	_, err = db.GetFeeSnapshot(func(indexer.BlockPoint) (int64, error) { return 6, nil }, 2)
+	require.ErrorIs(t, err, indexer.ErrFeeStatsUnavailable)
+
+	got, err := db.GetFeeStats(6)
+	require.NoError(t, err)
+	require.EqualValues(t, 6000, got.P75())
+}
+
+func heightKeyForTest(height int64) []byte {
+	key := make([]byte, 8)
+	binary.BigEndian.PutUint64(key, uint64(height))
+
+	return key
+}
+
+func TestDatabase_FeeSnapshotReadsTipAndWindowTogether(t *testing.T) {
+	t.Parallel()
+
+	db := openDB(t, filepath.Join(t.TempDir(), "db"))
+
+	_, err := db.GetFeeSnapshot(func(indexer.BlockPoint) (int64, error) { return 5, nil }, 1)
+	require.ErrorIs(t, err, indexer.ErrFeeStatsUnavailable, "an empty store")
+
+	for height := int64(5); height <= 7; height++ {
+		applyOK(t, db, updateWithStats(height, indexer.FeeRateSatPerKvB(1000*height)))
+	}
+
+	require.NoError(t, db.SaveHeadFeeStats(feeStats(8, h(9), 8000)))
+	require.NoError(t, db.SaveHeadFeeStats(feeStats(9, h(10), 9000)))
+
+	var seenTip indexer.BlockPoint
+
+	snap, err := db.GetFeeSnapshot(func(tip indexer.BlockPoint) (int64, error) {
+		seenTip = tip
+
+		return tip.Height - 1, nil
+	}, 3)
+	require.NoError(t, err)
+
+	require.Equal(t, indexer.BlockPoint{Height: 9, Hash: h(10)}, seenTip, "the callback gets the head tip")
+	require.Equal(t, seenTip, snap.Tip)
+	require.Equal(t, &indexer.BlockPoint{Height: 7, Hash: h(8)}, snap.Confirmed)
+	require.Len(t, snap.Stats, 3)
+
+	for i, want := range []int64{6, 7, 8} {
+		require.Equal(t, want, snap.Stats[i].Height, "ascending, across the confirmed and the head view")
+		require.EqualValues(t, 1000*want, snap.Stats[i].P75())
+	}
+
+	boom := errors.New("boom")
+
+	_, err = db.GetFeeSnapshot(func(indexer.BlockPoint) (int64, error) { return 0, boom }, 1)
+	require.ErrorIs(t, err, boom)
+
+	_, err = db.GetFeeSnapshot(func(indexer.BlockPoint) (int64, error) { return 9, nil }, 6)
+	require.ErrorIs(t, err, indexer.ErrFeeStatsUnavailable, "the window is not complete")
 }

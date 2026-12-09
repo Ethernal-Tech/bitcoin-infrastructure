@@ -63,7 +63,7 @@ func sendAtRate(t *testing.T, node *regtest.Node, rate float64, outputs int) str
 
 // requireStatsMatchNode checks the statistics of the block at height against getblockstats: the
 // transaction count, the weight and every percentile, as sat/vB rounded down.
-func requireStatsMatchNode(t *testing.T, node *regtest.Node, db indexer.StorageHandler, height int64) {
+func requireStatsMatchNode(t *testing.T, node *regtest.Node, db indexer.FeeStatsStorage, height int64) {
 	t.Helper()
 
 	want := getBlockStats(t, node, height)
@@ -222,10 +222,10 @@ func TestIntegrationBaseRateAgreesAcrossStartHeightsAndRestarts(t *testing.T) {
 		h := start(t, newClient(t, node), cfg, dbPath(t))
 		waitFeeTip(t, h.db, tip)
 
-		src, err := indexer.NewFeeRateSource(h.db, indexer.FeeRateConfig{})
+		src, err := indexer.NewFeeRateSource(h.db, newClient(t, node), indexer.FeeRateConfig{MaxFeeRate: maxRate})
 		require.NoError(t, err)
 
-		ref, err := src.Reference()
+		ref, err := src.Reference(t.Context())
 		require.NoError(t, err, r.name)
 
 		refs = append(refs, ref)
@@ -239,10 +239,10 @@ func TestIntegrationBaseRateAgreesAcrossStartHeightsAndRestarts(t *testing.T) {
 		h2 = start(t, newClient(t, node), cfg, path)
 		waitFeeTip(t, h2.db, tip)
 
-		src2, err := indexer.NewFeeRateSource(h2.db, indexer.FeeRateConfig{})
+		src2, err := indexer.NewFeeRateSource(h2.db, newClient(t, node), indexer.FeeRateConfig{MaxFeeRate: maxRate})
 		require.NoError(t, err)
 
-		again, err := src2.Reference()
+		again, err := src2.Reference(t.Context())
 		require.NoError(t, err, r.name)
 		require.Equal(t, ref, again, "%s: after a restart", r.name)
 	}
@@ -255,6 +255,10 @@ func TestIntegrationBaseRateAgreesAcrossStartHeightsAndRestarts(t *testing.T) {
 	require.Positive(t, stats.FeeratePercentiles[indexer.FeePercentileP75Index], "H_fee holds transactions")
 
 	for i, ref := range refs {
+		// H_fee is a confirmed block when the depth is small enough, a head block otherwise.
+		require.Equal(t, feeHeight <= tip-int64(runs[i].depth)+1, ref.Confirmed, runs[i].name)
+
+		ref.Confirmed = refs[0].Confirmed
 		require.Equal(t, refs[0], ref, runs[i].name)
 	}
 
@@ -265,7 +269,7 @@ func TestIntegrationBaseRateAgreesAcrossStartHeightsAndRestarts(t *testing.T) {
 	// The base rate is the node's P75 in sat/vB, taken as sat/kvB with the extra digits of the
 	// stored percentile, clamped (the default bounds are 1 and 10,000 sat/vB).
 	require.Equal(t, stats.FeeratePercentiles[indexer.FeePercentileP75Index], refs[0].BaseRate.SatPerVByte())
-	require.Equal(t, refs[0].P75, refs[0].BaseRate)
+	require.Equal(t, refs[0].RawP75, refs[0].BaseRate)
 
 	// A tip near the rounding boundary gives no rate. Mine up to tip % 6 == 5.
 	for node.BlockCount(t)%6 != 5 {
@@ -276,10 +280,10 @@ func TestIntegrationBaseRateAgreesAcrossStartHeightsAndRestarts(t *testing.T) {
 	h := start(t, newClient(t, node), cfg, dbPath(t))
 	waitFeeTip(t, h.db, node.BlockCount(t))
 
-	src, err := indexer.NewFeeRateSource(h.db, indexer.FeeRateConfig{})
+	src, err := indexer.NewFeeRateSource(h.db, newClient(t, node), indexer.FeeRateConfig{MaxFeeRate: maxRate})
 	require.NoError(t, err)
 
-	_, err = src.Reference()
+	_, err = src.Reference(t.Context())
 	require.ErrorIs(t, err, indexer.ErrNonActiveFeePeriod)
 }
 

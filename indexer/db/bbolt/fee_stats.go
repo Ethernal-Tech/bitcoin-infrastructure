@@ -35,43 +35,16 @@ func (bd *BBoltDatabase) DeleteHeadFeeStatsAbove(height int64) error {
 	})
 }
 
-// GetFeeStats implements indexer.StorageHandler.
+var _ indexer.FeeStatsDatabase = (*BBoltDatabase)(nil)
+
+// GetFeeStats implements indexer.FeeStatsStorage.
 func (bd *BBoltDatabase) GetFeeStats(height int64) (*indexer.BlockFeeStats, error) {
 	var stats *indexer.BlockFeeStats
 
-	err := bd.db.View(func(tx *bolt.Tx) error {
-		if data := tx.Bucket(metaBucket).Get(configKey); data != nil {
-			var meta indexer.Meta
-			if err := json.Unmarshal(data, &meta); err != nil {
-				return fmt.Errorf("decode stored config: %w", err)
-			}
+	err := bd.db.View(func(tx *bolt.Tx) (err error) {
+		stats, err = feeStatsAt(tx, height)
 
-			if height < meta.StartHeight {
-				return fmt.Errorf("%w: fee statistics at height %d, the first indexed block is %d",
-					indexer.ErrHeightNotIndexed, height, meta.StartHeight)
-			}
-		}
-
-		latest, err := latestPoint(tx)
-		if err != nil {
-			return err
-		}
-
-		var data []byte
-
-		if latest != nil && height <= latest.Height {
-			data = tx.Bucket(confirmedFeeBucket).Get(heightKey(height))
-		} else {
-			_, data = headFeeEntry(tx, height)
-		}
-
-		if data == nil {
-			return fmt.Errorf("%w: height %d", indexer.ErrFeeStatsUnavailable, height)
-		}
-
-		stats = new(indexer.BlockFeeStats)
-
-		return decodeFeeStats(data, stats)
+		return err
 	})
 	if err != nil {
 		return nil, err
@@ -80,31 +53,140 @@ func (bd *BBoltDatabase) GetFeeStats(height int64) (*indexer.BlockFeeStats, erro
 	return stats, nil
 }
 
-// GetFeeTip implements indexer.StorageHandler.
-func (bd *BBoltDatabase) GetFeeTip() (*indexer.BlockPoint, error) {
-	var tip *indexer.BlockPoint
+// GetFeeSnapshot implements indexer.FeeStatsStorage.
+func (bd *BBoltDatabase) GetFeeSnapshot(
+	feeHeight func(tip indexer.BlockPoint) (int64, error), window uint,
+) (*indexer.FeeSnapshot, error) {
+	var snap *indexer.FeeSnapshot
 
 	err := bd.db.View(func(tx *bolt.Tx) error {
-		if key, data := tx.Bucket(headFeeBucket).Cursor().Last(); key != nil {
-			var stats indexer.BlockFeeStats
-			if err := decodeFeeStats(data, &stats); err != nil {
+		tip, err := feeTip(tx)
+		if err != nil {
+			return err
+		}
+
+		if tip == nil {
+			return fmt.Errorf("%w: the store has no blocks", indexer.ErrFeeStatsUnavailable)
+		}
+
+		last, err := feeHeight(*tip)
+		if err != nil {
+			return err
+		}
+
+		confirmed, err := latestPoint(tx)
+		if err != nil {
+			return err
+		}
+
+		snap = &indexer.FeeSnapshot{Tip: *tip, Confirmed: confirmed}
+
+		n := int64(window) //nolint:gosec // bounded by indexer.MaxFeeWindow
+
+		for i := range n {
+			height := last - n + 1 + i
+
+			stats, err := feeStatsAt(tx, height)
+			if err != nil {
 				return err
 			}
 
-			point := stats.Point()
-			tip = &point
-
-			return nil
+			snap.Stats = append(snap.Stats, stats)
 		}
 
-		var err error
+		return nil
+	})
+	if err != nil {
+		return nil, err
+	}
 
-		tip, err = latestPoint(tx)
+	return snap, nil
+}
+
+// feeStatsAt reads the statistics of the confirmed block or the head block at height. Confirmed
+// statistics count only when they are those of the block stored at that height.
+func feeStatsAt(tx *bolt.Tx, height int64) (*indexer.BlockFeeStats, error) {
+	if data := tx.Bucket(metaBucket).Get(configKey); data != nil {
+		var meta indexer.Meta
+		if err := json.Unmarshal(data, &meta); err != nil {
+			return nil, fmt.Errorf("decode stored config: %w", err)
+		}
+
+		if height < meta.StartHeight {
+			return nil, fmt.Errorf("%w: fee statistics at height %d, the first indexed block is %d",
+				indexer.ErrHeightNotIndexed, height, meta.StartHeight)
+		}
+	}
+
+	latest, err := latestPoint(tx)
+	if err != nil {
+		return nil, err
+	}
+
+	confirmed := latest != nil && height <= latest.Height
+
+	var data []byte
+
+	if confirmed {
+		data = tx.Bucket(confirmedFeeBucket).Get(heightKey(height))
+	} else {
+		_, data = headFeeEntry(tx, height)
+	}
+
+	if data == nil {
+		return nil, fmt.Errorf("%w: height %d", indexer.ErrFeeStatsUnavailable, height)
+	}
+
+	var stats indexer.BlockFeeStats
+	if err := decodeFeeStats(data, &stats); err != nil {
+		return nil, err
+	}
+
+	if stats.Height != height {
+		return nil, fmt.Errorf("%w: row of height %d holds height %d", indexer.ErrFeeStatsUnavailable, height, stats.Height)
+	}
+
+	if confirmed {
+		block, err := blockAt(tx, height)
+		if err != nil {
+			return nil, err
+		}
+
+		if block.Hash != stats.Hash {
+			return nil, fmt.Errorf("%w: statistics of block %s, the confirmed block at %d is %s",
+				indexer.ErrFeeStatsUnavailable, stats.Hash, height, block.Hash)
+		}
+	}
+
+	return &stats, nil
+}
+
+// GetFeeTip implements indexer.FeeStatsStorage.
+func (bd *BBoltDatabase) GetFeeTip() (*indexer.BlockPoint, error) {
+	var tip *indexer.BlockPoint
+
+	err := bd.db.View(func(tx *bolt.Tx) (err error) {
+		tip, err = feeTip(tx)
 
 		return err
 	})
 
 	return tip, err
+}
+
+func feeTip(tx *bolt.Tx) (*indexer.BlockPoint, error) {
+	if key, data := tx.Bucket(headFeeBucket).Cursor().Last(); key != nil {
+		var stats indexer.BlockFeeStats
+		if err := decodeFeeStats(data, &stats); err != nil {
+			return nil, err
+		}
+
+		point := stats.Point()
+
+		return &point, nil
+	}
+
+	return latestPoint(tx)
 }
 
 func decodeFeeStats(data []byte, stats *indexer.BlockFeeStats) error {
@@ -182,6 +264,10 @@ func storeFeeStats(tx *bolt.Tx, update *indexer.ConfirmedBlockUpdate) error {
 		}
 	}
 
+	if err := pruneConfirmedFeeStats(tx, block.Height, update.FeeStatsRetention); err != nil {
+		return err
+	}
+
 	headBucket := tx.Bucket(headFeeBucket)
 	cursor := headBucket.Cursor()
 
@@ -204,6 +290,31 @@ func storeFeeStats(tx *bolt.Tx, update *indexer.ConfirmedBlockUpdate) error {
 		}
 
 		return putHeadFeeStats(tx, head)
+	}
+
+	return nil
+}
+
+// pruneConfirmedFeeStats deletes the confirmed statistics more than retention blocks below height.
+func pruneConfirmedFeeStats(tx *bolt.Tx, height int64, retention uint64) error {
+	if retention == 0 {
+		retention = indexer.DefaultFeeStatsRetention
+	}
+
+	bucket := tx.Bucket(confirmedFeeBucket)
+	limit := height - int64(retention)
+
+	var doomed [][]byte
+
+	cursor := bucket.Cursor()
+	for k, _ := cursor.First(); k != nil && keyHeight(k) < limit; k, _ = cursor.Next() {
+		doomed = append(doomed, bytes.Clone(k))
+	}
+
+	for _, key := range doomed {
+		if err := bucket.Delete(key); err != nil {
+			return fmt.Errorf("fee statistics prune error: %w", err)
+		}
 	}
 
 	return nil

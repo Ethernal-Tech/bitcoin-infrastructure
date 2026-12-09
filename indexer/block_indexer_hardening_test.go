@@ -2,6 +2,7 @@ package indexer_test
 
 import (
 	"context"
+	"errors"
 	"testing"
 	"time"
 
@@ -339,26 +340,40 @@ func TestBlockIndexer_HandlerRunsOutsideTheLock(t *testing.T) {
 	}
 }
 
+// nextPersistentAlert returns the next alert that is not about the fee statistics of a block (those
+// have their own tests): the missing prevouts that fail these chains raise both kinds.
+func nextPersistentAlert(t *testing.T, h *harness, wait time.Duration) error {
+	t.Helper()
+
+	deadline := time.After(wait)
+
+	for {
+		select {
+		case err := <-h.syncer.AlertCh():
+			if !errors.Is(err, indexer.ErrHeadFeeStatsUnavailable) {
+				return err
+			}
+		case <-deadline:
+			return nil
+		}
+	}
+}
+
 func expectAlert(t *testing.T, h *harness) {
 	t.Helper()
 
-	select {
-	case err := <-h.syncer.AlertCh():
-		require.ErrorIs(t, err, indexer.ErrPersistentPrevoutsUnavailable)
-		require.ErrorIs(t, err, provider.ErrPrevoutsUnavailable)
-		require.NotErrorIs(t, err, indexer.ErrBlockIndexerFatal, "an alert, not a stop")
-	case <-time.After(10 * time.Second):
-		require.FailNow(t, "no escalation")
-	}
+	err := nextPersistentAlert(t, h, 10*time.Second)
+	require.Error(t, err, "no escalation")
+	require.ErrorIs(t, err, indexer.ErrPersistentPrevoutsUnavailable)
+	require.ErrorIs(t, err, provider.ErrPrevoutsUnavailable)
+	require.NotErrorIs(t, err, indexer.ErrBlockIndexerFatal, "an alert, not a stop")
 }
 
 func requireNoAlert(t *testing.T, h *harness) {
 	t.Helper()
 
-	select {
-	case err := <-h.syncer.AlertCh():
+	if err := nextPersistentAlert(t, h, 20*time.Millisecond); err != nil {
 		require.FailNow(t, "unexpected alert", "%v", err)
-	default:
 	}
 }
 
@@ -554,14 +569,10 @@ func TestBlockSyncer_AlertChKeepsTheNewestAlertWhenNobodyReads(t *testing.T) {
 
 	require.Eventually(t, func() bool { return chain.blockFetches() >= fetches+6 }, 10*time.Second, time.Millisecond)
 
-	select {
-	case err := <-h.syncer.AlertCh():
-		require.ErrorIs(t, err, indexer.ErrPersistentPrevoutsUnavailable)
-		require.Contains(t, err.Error(), "(5, ", "the newest alert is about block 5, the new head block")
-		require.NotContains(t, err.Error(), "(0, ", "the oldest was dropped")
-	default:
-		require.FailNow(t, "no alert")
-	}
+	err := nextPersistentAlert(t, h, 10*time.Second)
+	require.ErrorIs(t, err, indexer.ErrPersistentPrevoutsUnavailable)
+	require.Contains(t, err.Error(), "(3, ", "the newest alert is about block 3")
+	require.NotContains(t, err.Error(), "(0, ", "the oldest was dropped")
 
 	require.Empty(t, h.syncer.AlertCh(), "only the newest alert was kept")
 }

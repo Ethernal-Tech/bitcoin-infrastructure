@@ -265,4 +265,7 @@ type ConfirmedBlockUpdate struct {
 	// the newest block above Block. The head statistics of Block and of the blocks below it are
 	// removed: they are confirmed now.
 	HeadFeeStats *BlockFeeStats
+	// FeeStatsRetention is the number of blocks below Block whose confirmed fee statistics are
+	// kept; older ones are deleted in the same transaction. Zero means DefaultFeeStatsRetention.
+	FeeStatsRetention uint64
 }

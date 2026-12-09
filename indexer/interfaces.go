@@ -78,7 +78,7 @@ type HeadTrigger interface {
 // database object (*bbolt.BBoltDatabase), of the indexer.
 //
 // Every method sees a consistent snapshot. Heights are those of the Bitcoin chain. Only
-// confirmed blocks are stored (the fee statistics of head blocks apart, see GetFeeStats): a block
+// confirmed blocks are stored (fee statistics of head blocks apart, see FeeStatsStorage): a block
 // is in the store once it has ConfirmationBlockCount confirmations, and a deep reorg (which only
 // happens with DeepReorgRevert) removes blocks from it.
 type StorageHandler interface {
@@ -106,16 +106,6 @@ type StorageHandler interface {
 	// GetRevertedTxs returns the transactions that deep reorgs removed and that are currently out
 	// of the chain, ordered by txid. An entry is deleted when its transaction confirms again.
 	GetRevertedTxs() ([]*RevertedTx, error)
-	// GetFeeStats returns the fee statistics of the block at height: of the confirmed block, or of
-	// the head block above it. ErrHeightNotIndexed is returned for a height below the first
-	// indexed block and ErrFeeStatsUnavailable when none are stored for the height. The head
-	// statistics are for the fee rate only; the confirmed view stays the only source of UTXOs,
-	// deposits and batch confirmations.
-	GetFeeStats(height int64) (*BlockFeeStats, error)
-	// GetFeeTip returns the newest block the fee statistics cover: the highest head block, or the
-	// latest confirmed block when there is no head block. It is nil when the store holds no
-	// statistics at all.
-	GetFeeTip() (*BlockPoint, error)
 }
 
 // Database is the storage of the indexer: the read API plus the writes of the indexer and the
@@ -145,12 +135,6 @@ type Database interface {
 	// nothing changes. The caller decides whether replacing an anchor is acceptable (the
 	// BlockIndexer refuses it under a pinned start hash before it calls RevertTo).
 	RevertTo(point BlockPoint) error
-	// SaveHeadFeeStats stores the fee statistics of a head block (a block above the latest
-	// confirmed one), replacing any statistics stored for the same height.
-	SaveHeadFeeStats(stats *BlockFeeStats) error
-	// DeleteHeadFeeStatsAbove removes the head statistics above height (all of them for a height
-	// at or below the latest confirmed block).
-	DeleteHeadFeeStatsAbove(height int64) error
 	// GetUnprocessedConfirmedTxs returns up to maxCnt confirmed transactions the consumer has not
 	// marked processed, oldest first (all of them when maxCnt is 0).
 	GetUnprocessedConfirmedTxs(maxCnt int) ([]*Tx, error)
@@ -171,3 +155,60 @@ type Database interface {
 // reliable way to consume transactions: an error returned here is only logged, as the block is
 // already stored.
 type ConfirmedBlockHandler func(block *Block, relevantTxs []*Tx) error
+
+// FeeStatsStorage is the read API of the per-block fee statistics: of the confirmed blocks and of
+// the head blocks above them. The batcher reads the fee rate through FeeRateSource over it. A
+// database that implements it also implements FeeStatsDatabase for the BlockIndexer.
+type FeeStatsStorage interface {
+	// GetFeeStats returns the fee statistics of the block at height: of the confirmed block, or of
+	// the head block above it. ErrHeightNotIndexed is returned for a height below the first indexed
+	// block and ErrFeeStatsUnavailable when none are stored for the height, or when the stored
+	// statistics are of another block than the confirmed one at that height.
+	GetFeeStats(height int64) (*BlockFeeStats, error)
+	// GetFeeTip returns the newest block the fee statistics cover: the highest head block, or the
+	// latest confirmed block when there is no head block. It is nil when the store holds nothing.
+	GetFeeTip() (*BlockPoint, error)
+	// GetFeeSnapshot reads, in one database snapshot, the fee tip, the latest confirmed block and
+	// the statistics of the window blocks that end at the block feeHeight(tip) returns (ascending
+	// by height). An error of feeHeight is returned as it is. ErrFeeStatsUnavailable is returned
+	// when the store has no tip or lacks a block of the window.
+	GetFeeSnapshot(feeHeight func(tip BlockPoint) (int64, error), window uint) (*FeeSnapshot, error)
+}
+
+// FeeSnapshot is a consistent read of the fee statistics.
+type FeeSnapshot struct {
+	// Tip is the fee tip, Confirmed the latest confirmed block (nil when none is stored).
+	Tip       BlockPoint
+	Confirmed *BlockPoint
+	// Stats are the statistics of the window, ascending by height.
+	Stats []*BlockFeeStats
+}
+
+// FeeStatsDatabase is the write API of the fee statistics, implemented by the same database that
+// implements Database. When the database given to NewBlockIndexer does not implement it, the
+// indexer keeps no fee statistics.
+type FeeStatsDatabase interface {
+	FeeStatsStorage
+
+	// SaveHeadFeeStats stores the fee statistics of a head block (a block above the latest
+	// confirmed one), replacing any statistics stored for the same height.
+	SaveHeadFeeStats(stats *BlockFeeStats) error
+	// DeleteHeadFeeStatsAbove removes the head statistics above height (all of them for a height
+	// at or below the latest confirmed block).
+	DeleteHeadFeeStatsAbove(height int64) error
+}
+
+// TipHinter is optionally implemented by the BlockRetriever the syncer hands to the handler.
+// NodeTipHeight is the height of the node's best block as of the current pass, or a negative value
+// when it is not known. The indexer keeps fee statistics only for the blocks near it, so catching
+// up from far below does not fetch every block twice.
+type TipHinter interface {
+	NodeTipHeight() int64
+}
+
+// AlertReceiver is optionally implemented by a BlockSyncerHandler that reports non-fatal problems
+// (a head block whose fee statistics could not be computed). NewBlockSyncer gives it the function
+// that puts an alert on the syncer's AlertCh.
+type AlertReceiver interface {
+	SetAlertFunc(alert func(error))
+}

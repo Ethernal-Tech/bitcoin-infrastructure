@@ -89,7 +89,10 @@
 // head view exists for the fee rate only: head blocks are never used for UTXOs, deposits, the
 // outbox or batch confirmation, and nothing but BlockFeeStats is stored for them. A head block is
 // fetched once when it joins the queue (getblock with verbosity 3) and once more when it is
-// confirmed. The statistics of a confirmed block are stored with the block, in the same database
+// confirmed, but only within FeeStatsLookback blocks of the node's tip: catching up from far below
+// fetches each block once. A head block whose statistics cannot be computed is alerted on AlertCh
+// (ErrHeadFeeStatsUnavailable), has no row and does not stop the indexing. Confirmed statistics
+// older than FeeStatsRetention blocks are pruned. The statistics of a confirmed block are stored with the block, in the same database
 // transaction, and the head row of that block is dropped. RollBackward deletes the head statistics
 // above the common ancestor, and they are computed again for the blocks of the new branch; a start
 // of the indexer drops them all and the replay of the unconfirmed blocks recomputes them. A deep
@@ -109,7 +112,10 @@
 // TipOffset, where tip is the newest block with statistics (GetFeeTip); the base rate is the
 // 75th percentile of the block at H_fee clamped to [MinFeeRate, MaxFeeRate], all integers in
 // sat/kvB, so validators that see the same block at H_fee compute the same rate whatever height
-// they started at or whether they restarted. FeeRateSource.Reference also returns the hash of the
+// they started at or whether they restarted. The base rate is the median P75 of Window blocks
+// (default 1) ending at H_fee; Reference reads the tip and the window in one database snapshot and,
+// with a chain source, fails when the fee tip lags the node by more than MaxTipLag or a window
+// block is not the node's block at its height. MaxFeeRate has no default. FeeRateSource.Reference also returns the hash of the
 // block at H_fee: the batcher must check that it is on its own best chain. IsNearRoundingBoundary
 // is the no-batch-period rule (the pattern of getNumberWithRoundingThresholdRoundDown): near a
 // boundary Reference fails with ErrNonActiveFeePeriod. A missing block, missing statistics or an
