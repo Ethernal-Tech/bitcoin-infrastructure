@@ -177,7 +177,7 @@ func newMeta(config BlockIndexerConfig, scripts map[string]struct{}) Meta {
 	slices.Sort(encoded)
 
 	return Meta{
-		Network: config.Network.String(), Scripts: encoded, StartHeight: config.StartHeight,
+		SchemaVersion: SchemaVersion, Network: config.Network.String(), Scripts: encoded, StartHeight: config.StartHeight,
 		ConfirmationBlockCount: config.ConfirmationBlockCount, StartHash: config.StartHash,
 	}
 }
@@ -369,7 +369,7 @@ func (bi *BlockIndexer) confirm(header BlockHeader, retriever BlockRetriever) (*
 
 	relevant, err := bi.db.ApplyConfirmedBlock(update)
 	if err != nil {
-		if errors.Is(err, ErrNotContiguous) {
+		if errors.Is(err, ErrNotContiguous) || errors.Is(err, ErrStartHeightTooHigh) {
 			return nil, nil, errors.Join(ErrBlockIndexerFatal, err)
 		}
 
@@ -392,6 +392,12 @@ func (bi *BlockIndexer) buildUpdate(header BlockHeader, allTxs []*Tx) *Confirmed
 	}
 
 	for _, tx := range allTxs {
+		for _, in := range tx.Inputs {
+			if in.Prevout != nil && bi.isOfInterest(in.Prevout.PkScript) {
+				update.ClaimedInputs = append(update.ClaimedInputs, Outpoint{TxID: in.TxID, Vout: in.Vout})
+			}
+		}
+
 		for vout, out := range tx.Outputs {
 			if !bi.isOfInterest(out.PkScript) {
 				continue

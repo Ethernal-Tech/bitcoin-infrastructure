@@ -1,7 +1,9 @@
 package bbolt_test
 
 import (
+	"fmt"
 	"path/filepath"
+	"sort"
 	"testing"
 
 	"github.com/stretchr/testify/require"
@@ -590,4 +592,298 @@ func TestDatabase_RefusesToOpenALockedFile(t *testing.T) {
 
 	_, err := indexerbbolt.NewDatabase(path)
 	require.Error(t, err, "two processes must not write the same file")
+}
+
+// reapplied returns the update of block height as update does, but with the tx of the block
+// being txid at the given index of the block, and the block hash changed (a new branch).
+func reapplied(height int64, txid indexer.Hash, index uint32, blockHash indexer.Hash) *indexer.ConfirmedBlockUpdate {
+	up := update(height)
+	up.Block.Hash = blockHash
+	up.Txs[1].TxID, up.Txs[1].Index, up.Txs[1].BlockHash = txid, index, blockHash
+	up.Created[0].TxID = txid
+
+	return up
+}
+
+// queuedPositions closes db and returns the txids in the two outbox queues, read with raw bbolt.
+func queuedPositions(t *testing.T, db *indexerbbolt.BBoltDatabase, path string) (unprocessed, processed map[string]indexer.Hash) {
+	t.Helper()
+
+	require.NoError(t, db.Close())
+
+	raw, err := bolt.Open(path, 0o600, nil)
+	require.NoError(t, err)
+
+	defer raw.Close()
+
+	read := func(tx *bolt.Tx, name string) map[string]indexer.Hash {
+		out := map[string]indexer.Hash{}
+
+		require.NoError(t, tx.Bucket([]byte(name)).ForEach(func(k, v []byte) error {
+			var id indexer.Hash
+
+			for i := range v {
+				id[31-i] = v[i]
+			}
+
+			out[fmt.Sprintf("%x", k)] = id
+
+			return nil
+		}))
+
+		return out
+	}
+
+	require.NoError(t, raw.View(func(tx *bolt.Tx) error {
+		unprocessed, processed = read(tx, "UnprocessedTxs"), read(tx, "ProcessedTxs")
+
+		return nil
+	}))
+
+	return unprocessed, processed
+}
+
+func positionKey(height int64, index uint32) string {
+	return fmt.Sprintf("%016x%08x", height, index)
+}
+
+// The consumer reads a batch; a deep reorg removes a tx of it and the new chain mines the same tx
+// at another height and index; then the consumer reports the old batch. The tx is found by its
+// txid, so it lands in the processed queue at its new position, and is not offered again.
+func TestDatabase_BatchReadBeforeARevertIsMarkedAtTheNewPosition(t *testing.T) {
+	t.Parallel()
+
+	path := filepath.Join(t.TempDir(), "db")
+	db, err := indexerbbolt.NewDatabase(path)
+	require.NoError(t, err)
+
+	fill(t, db, 1, 3)
+
+	batch, err := db.GetUnprocessedConfirmedTxs(0)
+	require.NoError(t, err)
+	require.Len(t, batch, 3)
+
+	require.NoError(t, db.RevertTo(indexer.BlockPoint{Height: 2, Hash: h(3)}))
+
+	// The same tx (h(103)) is now at height 3, index 5, in another block.
+	applyOK(t, db, reapplied(3, h(103), 5, h(33)))
+
+	require.NoError(t, db.MarkConfirmedTxsProcessed(batch))
+
+	outbox, err := db.GetUnprocessedConfirmedTxs(0)
+	require.NoError(t, err)
+	require.Empty(t, outbox, "acted on once, not offered again at its new position")
+
+	reverted, err := db.GetRevertedTxs()
+	require.NoError(t, err)
+	require.Empty(t, reverted, "the record is gone once the tx is confirmed again")
+
+	moved, err := db.GetTx(h(103))
+	require.NoError(t, err)
+	require.EqualValues(t, 5, moved.Index)
+
+	unprocessed, processed := queuedPositions(t, db, path)
+	require.Empty(t, unprocessed)
+	require.Equal(t, h(103), processed[positionKey(3, 5)], "in the processed queue at the new position")
+	require.NotContains(t, processed, positionKey(3, 1), "and not at the old one")
+}
+
+// A processed tx stays processed through any number of reverts and re-confirmations.
+func TestDatabase_ProcessedTxStaysProcessedThroughRepeatedReverts(t *testing.T) {
+	t.Parallel()
+
+	path := filepath.Join(t.TempDir(), "db")
+	db, err := indexerbbolt.NewDatabase(path)
+	require.NoError(t, err)
+
+	fill(t, db, 1, 3)
+
+	last, err := db.GetTx(h(103))
+	require.NoError(t, err)
+	require.NoError(t, db.MarkConfirmedTxsProcessed([]*indexer.Tx{last}))
+
+	for round, blockHash := range []indexer.Hash{h(33), h(34)} {
+		require.NoError(t, db.RevertTo(indexer.BlockPoint{Height: 2, Hash: h(3)}))
+
+		reverted, err := db.GetRevertedTxs()
+		require.NoError(t, err)
+		require.Len(t, reverted, 1, "round %d", round)
+		require.True(t, reverted[0].Processed, "round %d: the revert remembers it was processed", round)
+
+		applyOK(t, db, reapplied(3, h(103), uint32(2+round), blockHash))
+
+		outbox, err := db.GetUnprocessedConfirmedTxs(0)
+		require.NoError(t, err)
+		require.Len(t, outbox, 2, "round %d: heights 1 and 2 are still unprocessed, the tx of 3 is not", round)
+
+		reverted, err = db.GetRevertedTxs()
+		require.NoError(t, err)
+		require.Empty(t, reverted, "round %d", round)
+	}
+
+	unprocessed, processed := queuedPositions(t, db, path)
+	require.Len(t, unprocessed, 2)
+	require.Equal(t, h(103), processed[positionKey(3, 3)])
+	require.Len(t, processed, 1)
+}
+
+func TestDatabase_MarkProcessedReportsSkippedTxsWithATypedError(t *testing.T) {
+	t.Parallel()
+
+	db := openDB(t, filepath.Join(t.TempDir(), "db"))
+	fill(t, db, 1, 2)
+
+	all, err := db.GetUnprocessedConfirmedTxs(0)
+	require.NoError(t, err)
+
+	ghost := &indexer.Tx{TxID: h(240)}
+
+	err = db.MarkConfirmedTxsProcessed([]*indexer.Tx{ghost, all[0], {TxID: h(241)}})
+	require.ErrorIs(t, err, indexer.ErrNotFound)
+
+	var unknown *indexer.UnknownTxsError
+
+	require.ErrorAs(t, err, &unknown)
+	require.Equal(t, []indexer.Hash{h(240), h(241)}, unknown.TxIDs)
+
+	// What could be marked is marked, so the whole batch must not be retried.
+	left, err := db.GetUnprocessedConfirmedTxs(0)
+	require.NoError(t, err)
+	require.Equal(t, all[1:], left)
+
+	// Retrying the same batch is harmless (idempotent).
+	require.ErrorAs(t, db.MarkConfirmedTxsProcessed([]*indexer.Tx{ghost, all[0]}), &unknown)
+	require.NoError(t, db.MarkConfirmedTxsProcessed(all))
+}
+
+func TestDatabase_ClaimedInputOfAnUnknownCoinFailsTheBlock(t *testing.T) {
+	t.Parallel()
+
+	db := openDB(t, filepath.Join(t.TempDir(), "db"))
+	applyOK(t, db, update(1))
+
+	// An input the node says is ours, which the indexer never saw created: the coin predates the start.
+	up := update(2)
+	up.ClaimedInputs = []indexer.Outpoint{{TxID: h(77), Vout: 1}}
+
+	_, err := db.ApplyConfirmedBlock(up)
+	require.ErrorIs(t, err, indexer.ErrStartHeightTooHigh)
+
+	point, err := db.GetLatestConfirmedPoint()
+	require.NoError(t, err)
+	require.EqualValues(t, 1, point.Height, "nothing of the block is stored")
+
+	// Known coins, and coins created earlier in the same block, are fine.
+	up = update(2)
+	up.ClaimedInputs = []indexer.Outpoint{outpointOf(1), outpointOf(2)}
+	up.Txs[1].Inputs = []indexer.TxInput{{TxID: outpointOf(1).TxID}}
+
+	applyOK(t, db, up)
+}
+
+func TestDatabase_RefusesAnotherSchemaVersion(t *testing.T) {
+	t.Parallel()
+
+	db := openDB(t, filepath.Join(t.TempDir(), "db"))
+
+	require.NoError(t, db.CheckMeta(indexer.Meta{SchemaVersion: 1, Network: "regtest"}))
+
+	err := db.CheckMeta(indexer.Meta{SchemaVersion: 2, Network: "regtest"})
+	require.ErrorIs(t, err, indexer.ErrSchemaMismatch)
+	require.Contains(t, err.Error(), "reindex")
+}
+
+// The exact result of a query is the live set and the spent rows above the height, merged in
+// (txid, vout) order.
+func TestDatabase_UTXOQueryMergesLiveAndSpentInOrder(t *testing.T) {
+	t.Parallel()
+
+	db := openDB(t, filepath.Join(t.TempDir(), "db"))
+
+	// Block 1 creates five outputs (ids chosen so that the order of the hex strings is 1..5, with
+	// ids 2 and 4 spent at 2 and id 5 spent at 3), so live and spent rows interleave.
+	ids := []indexer.Hash{h(1), h(2), h(3), h(4), h(5)}
+
+	first := update(1)
+	first.Created = nil
+
+	for _, id := range ids {
+		first.Created = append(first.Created, &indexer.UTXO{TxID: id, Value: 1, Height: 1, PkScript: indexer.HexBytes{1}})
+	}
+
+	applyOK(t, db, first)
+
+	second := update(2, indexer.Outpoint{TxID: ids[3]}, indexer.Outpoint{TxID: ids[1]})
+	second.Created = nil
+	applyOK(t, db, second)
+
+	third := update(3, indexer.Outpoint{TxID: ids[4]})
+	third.Created = nil
+	applyOK(t, db, third)
+
+	want := func(ops ...indexer.Hash) []indexer.Outpoint {
+		out := make([]indexer.Outpoint, len(ops))
+		for i, id := range ops {
+			out[i] = indexer.Outpoint{TxID: id}
+		}
+
+		return out
+	}
+
+	for height, expected := range map[int64][]indexer.Outpoint{
+		1: want(h(1), h(2), h(3), h(4), h(5)),
+		2: want(h(1), h(3), h(5)),
+		3: want(h(1), h(3)),
+	} {
+		utxos, err := db.GetUTXOs(height)
+		require.NoError(t, err)
+
+		got := make([]indexer.Outpoint, len(utxos))
+		for i, u := range utxos {
+			got[i] = u.Outpoint()
+		}
+
+		// h(n) has n in its first byte, which is the last byte of the hex string: sort as the hex strings do.
+		sort.Slice(expected, func(a, b int) bool { return expected[a].TxID.String() < expected[b].TxID.String() })
+		require.Equal(t, expected, got, "as of %d", height)
+	}
+}
+
+// An output created and spent in the same block, above the revert target, leaves no trace
+// after the revert and is not in the set as of the height below.
+func TestDatabase_CreateAndSpendInOneBlockAboveTheRevertTarget(t *testing.T) {
+	t.Parallel()
+
+	db := openDB(t, filepath.Join(t.TempDir(), "db"))
+	applyOK(t, db, update(1))
+
+	// Block 2: tx 102 creates an output and a later tx of the same block spends it.
+	up := update(2)
+	up.Txs = append(up.Txs, &indexer.Tx{
+		TxID: h(150), Height: 2, BlockHash: up.Block.Hash, Index: 2,
+		Inputs: []indexer.TxInput{{TxID: h(102), Vout: 0}},
+	})
+	applyOK(t, db, up)
+
+	utxos, err := db.GetUTXOs(1)
+	require.NoError(t, err)
+	require.Len(t, utxos, 1)
+	require.Equal(t, outpointOf(1), utxos[0].Outpoint())
+
+	utxos, err = db.GetUTXOs(2)
+	require.NoError(t, err)
+	require.Len(t, utxos, 1, "the output of 1 only: the one created in block 2 was spent in it")
+	require.Equal(t, outpointOf(1), utxos[0].Outpoint())
+
+	require.NoError(t, db.RevertTo(indexer.BlockPoint{Height: 1, Hash: h(2)}))
+
+	utxos, err = db.GetUTXOs(1)
+	require.NoError(t, err)
+	require.Len(t, utxos, 1)
+	require.Equal(t, outpointOf(1), utxos[0].Outpoint())
+
+	// Nothing of block 2 is left in the buckets.
+	reverted, err := db.GetRevertedTxs()
+	require.NoError(t, err)
+	require.Len(t, reverted, 2)
 }

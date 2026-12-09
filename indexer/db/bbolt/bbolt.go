@@ -8,7 +8,6 @@ import (
 	"fmt"
 	"reflect"
 	"sort"
-	"strings"
 	"time"
 
 	bolt "go.etcd.io/bbolt"
@@ -87,6 +86,11 @@ func (bd *BBoltDatabase) CheckMeta(meta indexer.Meta) error {
 			var stored indexer.Meta
 			if err := json.Unmarshal(data, &stored); err != nil {
 				return fmt.Errorf("decode stored config: %w", err)
+			}
+
+			if stored.SchemaVersion != meta.SchemaVersion {
+				return fmt.Errorf("%w: stored schema %d, this version writes %d", indexer.ErrSchemaMismatch,
+					stored.SchemaVersion, meta.SchemaVersion)
 			}
 
 			if !reflect.DeepEqual(stored, meta) {
@@ -321,7 +325,7 @@ func (bd *BBoltDatabase) GetUnprocessedConfirmedTxs(maxCnt int) ([]*indexer.Tx, 
 
 // MarkConfirmedTxsProcessed implements indexer.Database.
 func (bd *BBoltDatabase) MarkConfirmedTxsProcessed(txs []*indexer.Tx) error {
-	var skipped []string
+	var skipped []indexer.Hash
 
 	err := bd.db.Update(func(tx *bolt.Tx) error {
 		for _, t := range txs {
@@ -333,7 +337,7 @@ func (bd *BBoltDatabase) MarkConfirmedTxsProcessed(txs []*indexer.Tx) error {
 				}
 
 				if !known {
-					skipped = append(skipped, t.TxID.String())
+					skipped = append(skipped, t.TxID)
 				}
 
 				continue
@@ -368,7 +372,7 @@ func (bd *BBoltDatabase) MarkConfirmedTxsProcessed(txs []*indexer.Tx) error {
 	}
 
 	if len(skipped) > 0 {
-		return fmt.Errorf("%w: not marked processed, unknown txs: %s", indexer.ErrNotFound, strings.Join(skipped, ", "))
+		return &indexer.UnknownTxsError{TxIDs: skipped}
 	}
 
 	return nil
@@ -414,16 +418,32 @@ func (bd *BBoltDatabase) ApplyConfirmedBlock(update *indexer.ConfirmedBlockUpdat
 
 		// Outputs first, so an output spent later in the same block is stored and then spent.
 		creators := make(map[indexer.Hash]struct{}, len(update.Created))
+		created := make(map[indexer.Outpoint]struct{}, len(update.Created))
 
 		for _, utxo := range update.Created {
 			creators[utxo.TxID] = struct{}{}
+			created[utxo.Outpoint()] = struct{}{}
 
 			if err := put(tx.Bucket(utxosBucket), outpointKey(utxo.Outpoint()), utxo); err != nil {
 				return err
 			}
 
-			if err := tx.Bucket(createdUTXOsBucket).Put(createdKey(block.Height, utxo.Outpoint()), []byte{1}); err != nil {
+			createdKey := heightOutpointKey(block.Height, utxo.Outpoint())
+			if err := tx.Bucket(createdUTXOsBucket).Put(createdKey, []byte{1}); err != nil {
 				return fmt.Errorf("created utxo index write error: %w", err)
+			}
+		}
+
+		// A coin the node says is ours but the indexer never saw created predates the start height.
+		// It decides nothing about credits; it only stops the indexer rather than run on a UTXO set
+		// with a hole.
+		for _, op := range update.ClaimedInputs {
+			if _, inBlock := created[op]; inBlock {
+				continue
+			}
+
+			if tx.Bucket(utxosBucket).Get(outpointKey(op)) == nil {
+				return fmt.Errorf("%w: input %s of block %d", indexer.ErrStartHeightTooHigh, op, block.Height)
 			}
 		}
 
@@ -497,7 +517,7 @@ func spendUTXO(tx *bolt.Tx, op indexer.Outpoint, by indexer.Hash, height int64) 
 		return false, fmt.Errorf("delete utxo error: %w", err)
 	}
 
-	return true, put(tx.Bucket(spentUTXOsBucket), spentKey(height, op), &utxo)
+	return true, put(tx.Bucket(spentUTXOsBucket), heightOutpointKey(height, op), &utxo)
 }
 
 // storeTx writes a confirmed transaction and queues it in the outbox. A transaction that was
@@ -684,7 +704,7 @@ func revertUTXOs(tx *bolt.Tx, height int64) error {
 	}
 
 	for _, k := range createdKeys {
-		if err := live.Delete(k[8:]); err != nil { // the key is height+outpoint
+		if err := live.Delete(k[heightKeySize:]); err != nil { // the key is height+outpoint
 			return err
 		}
 
@@ -780,8 +800,11 @@ func keyHeight(key []byte) int64 {
 	return int64(binary.BigEndian.Uint64(key)) //nolint:gosec // written from an int64
 }
 
+// heightKeySize is the size of an encoded height, the prefix of the keys of heightOutpointKey.
+const heightKeySize = 8
+
 func heightKey(height int64) []byte {
-	key := make([]byte, 8)
+	key := make([]byte, heightKeySize)
 	binary.BigEndian.PutUint64(key, uint64(height)) //nolint:gosec // heights are not negative
 
 	return key
@@ -800,11 +823,9 @@ func hashKey(hash indexer.Hash) []byte {
 	return reverse(hash[:])
 }
 
-func createdKey(height int64, o indexer.Outpoint) []byte {
-	return append(heightKey(height), outpointKey(o)...)
-}
-
-func spentKey(height int64, o indexer.Outpoint) []byte {
+// heightOutpointKey is the key of the rows ordered by height first (SpentUTXOs by spent height,
+// CreatedUTXOs by creation height): the height, then the outpoint key.
+func heightOutpointKey(height int64, o indexer.Outpoint) []byte {
 	return append(heightKey(height), outpointKey(o)...)
 }
 

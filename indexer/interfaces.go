@@ -93,7 +93,8 @@ type StorageHandler interface {
 	// GetTx returns the confirmed transaction with the txid, or ErrNotFound. Only the
 	// transactions that touch an address of interest are stored.
 	GetTx(txid Hash) (*Tx, error)
-	// GetRevertedTxs returns the transactions removed by deep reorgs, ordered by txid.
+	// GetRevertedTxs returns the transactions that deep reorgs removed and that are currently out
+	// of the chain, ordered by txid. An entry is deleted when its transaction confirms again.
 	GetRevertedTxs() ([]*RevertedTx, error)
 }
 
@@ -109,8 +110,9 @@ type Database interface {
 	// ApplyConfirmedBlock stores a confirmed block with its relevant transactions and UTXO changes
 	// in one atomic transaction and returns the relevant transactions (those that create an
 	// output at an address of interest or spend an output of the database's own UTXO set). The
-	// block must extend the latest stored one (ErrNotContiguous otherwise); on any error nothing
-	// is stored.
+	// block must extend the latest stored one (ErrNotContiguous otherwise), and an input in
+	// update.ClaimedInputs must be an output of the UTXO set or created in the block
+	// (ErrStartHeightTooHigh otherwise); on any error nothing is stored.
 	ApplyConfirmedBlock(update *ConfirmedBlockUpdate) ([]*Tx, error)
 	// RevertTo removes every confirmed block above point (point must be a stored block, or the
 	// parent of the first stored block, which empties the store) with its transactions and
@@ -120,11 +122,12 @@ type Database interface {
 	// marked processed, oldest first (all of them when maxCnt is 0).
 	GetUnprocessedConfirmedTxs(maxCnt int) ([]*Tx, error)
 	// MarkConfirmedTxsProcessed moves transactions out of the unprocessed queue, found by txid.
-	// Marking one that is already processed is a no-op. A transaction that a deep reorg removed
-	// between the consumer's read and this call is remembered as processed, so it lands in the
-	// processed queue if it confirms again. The others of the batch are marked either way; a
-	// transaction that is neither stored nor reverted is skipped and reported as ErrNotFound after
-	// the rest has been committed.
+	// It is idempotent: marking one that is already processed is a no-op. A transaction that a
+	// deep reorg removed between the consumer's read and this call is remembered as processed, so
+	// it lands in the processed queue if it confirms again. The known transactions of the batch
+	// are always committed; one that is neither stored nor reverted is skipped, and the error
+	// returned for that is an *UnknownTxsError (errors.As; it wraps ErrNotFound) that lists the
+	// skipped txids. Callers must not retry the whole batch on it: what could be marked is marked.
 	MarkConfirmedTxsProcessed(txs []*Tx) error
 }
 

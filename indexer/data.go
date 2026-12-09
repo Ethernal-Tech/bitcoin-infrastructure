@@ -30,9 +30,29 @@ var (
 	// ErrStoreMismatch is returned when the database was created for another network or another
 	// set of addresses of interest than the one configured: its UTXO set would be incomplete.
 	ErrStoreMismatch = errors.New("database was created with a different configuration")
+	// ErrStartHeightTooHigh is the cause of a fatal error when an input spends an output the node
+	// says is at an address of interest, but the indexer never saw that output created: the coin
+	// predates StartHeight (or the node lies). The UTXO set would be incomplete.
+	ErrStartHeightTooHigh = errors.New("a coin of interest predates the start height")
+	// ErrSchemaMismatch is returned when the database was written with another storage layout
+	// (Meta.SchemaVersion). Its data cannot be read by this version: reindex into a new file.
+	ErrSchemaMismatch = errors.New("database has another storage schema: delete it and reindex")
 	// ErrInvalidConfig is returned for a configuration the indexer refuses to start with.
 	ErrInvalidConfig = errors.New("invalid indexer config")
 )
+
+// UnknownTxsError is returned by MarkConfirmedTxsProcessed for transactions that are neither
+// stored nor reverted. The rest of the batch has been marked.
+type UnknownTxsError struct {
+	TxIDs []Hash
+}
+
+func (e *UnknownTxsError) Error() string {
+	return fmt.Sprintf("%d transactions not marked processed: unknown to the store", len(e.TxIDs))
+}
+
+// Unwrap makes errors.Is(err, ErrNotFound) true.
+func (e *UnknownTxsError) Unwrap() error { return ErrNotFound }
 
 // Hash is a block hash or a txid, serialized in JSON as the usual byte-reversed hex string.
 type Hash = chainhash.Hash
@@ -57,6 +77,9 @@ func (h *HexBytes) UnmarshalText(text []byte) error {
 
 	return nil
 }
+
+// SchemaVersion is the version of the storage layout; it is bumped by every change of it.
+const SchemaVersion = 2
 
 // BeforeGenesisHeight is the height of the point before the genesis block.
 const BeforeGenesisHeight = -1
@@ -202,7 +225,9 @@ type RevertedTx struct {
 
 // Meta is what a database remembers about the configuration it was filled under.
 type Meta struct {
-	Network string `json:"network"`
+	// SchemaVersion is the storage layout version (SchemaVersion constant).
+	SchemaVersion int    `json:"schemaVersion"`
+	Network       string `json:"network"`
 	// Scripts are the scriptPubKeys of the addresses of interest, sorted and hex encoded.
 	Scripts []string `json:"scripts"`
 	// StartHeight, ConfirmationBlockCount and StartHash are pinned too: another value would change
@@ -223,4 +248,9 @@ type ConfirmedBlockUpdate struct {
 	Txs []*Tx
 	// Created are the outputs of the block at addresses of interest.
 	Created []*UTXO
+	// ClaimedInputs are the outpoints of inputs whose prevout, as the node reported it, has a
+	// script of interest. They never decide what is credited or spent (the own UTXO set does);
+	// the database fails the block with ErrStartHeightTooHigh for one that is neither in its
+	// UTXO set nor created in the block.
+	ClaimedInputs []Outpoint
 }
