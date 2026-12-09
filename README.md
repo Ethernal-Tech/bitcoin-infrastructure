@@ -84,6 +84,8 @@ txs, _ := db.GetUnprocessedConfirmedTxs(0)
 - Reindexing (also after `ErrSchemaMismatch`) offers every past transaction again as unprocessed: the consumer
   must deduplicate by txid:vout before acting.
 - `MarkConfirmedTxsProcessed`: retrying is safe but reports the same unknown txids again; drop them from the batch.
+- A reorg below the start height before the first confirmation makes the indexer re-anchor on the new chain;
+  after confirmations it is a deep reorg (fatal by default, reverted with `deepReorgPolicy: revert`).
 - Operators: with the default `fatal` policy a deep reorg stops the indexer, and it stops again on every
   restart until the operator switches `deepReorgPolicy` to `revert` or wipes the database and reindexes.
 

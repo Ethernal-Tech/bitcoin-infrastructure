@@ -16,6 +16,9 @@
 //
 // # Reorgs
 //
+// A reorg that replaces the block before the start height (the anchor) while nothing is confirmed
+// makes the indexer re-anchor on the new chain; once blocks are confirmed it is a deep reorg.
+//
 // A reorg that replaces fewer than ConfirmationBlockCount blocks only trims the unconfirmed
 // queue; nothing stored changes, and a transaction in an orphaned block never reaches the outbox.
 // A reorg that replaces a confirmed block is a deep reorg. With DeepReorgFatal (the default) the
