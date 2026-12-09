@@ -183,6 +183,7 @@ func launch(tb testing.TB, binary string) (*Node, error) {
 		"-listen=0",
 		"-fallbackfee=0.0002",
 		"-acceptnonstdtxn=0",
+		"-txindex=1", // lets getrawtransaction find confirmed transactions by txid
 		"-printtoconsole=0",
 	)
 
@@ -349,6 +350,10 @@ func (n *Node) MineTo(tb testing.TB, address string, blocks int) []string {
 	n.Call(tb, "generatetoaddress", &hashes, blocks, address)
 	require.Len(tb, hashes, blocks)
 
+	// Wallets learn of a new block asynchronously; wait until they have, so that a wallet call
+	// right after Mine (gettransaction, listunspent) sees the block's transactions as confirmed.
+	n.Call(tb, "syncwithvalidationinterfacequeue", nil)
+
 	return hashes
 }
 
@@ -370,15 +375,40 @@ func (n *Node) Send(tb testing.TB, address string, sats int64) string {
 	return txid
 }
 
-// Fund pays sats to address and mines one block so the payment is confirmed. It returns the
-// txid.
+// Fund pays sats to address and mines until the payment is confirmed. It returns the txid.
+//
+// One block is not always enough on a node that other tests share: when another test mines at
+// the same moment, its block (built before the payment reached the mempool) can connect first,
+// and the block mined here, on the same parent, is left on a side branch. Fund therefore checks
+// the confirmation and mines again when needed.
 func (n *Node) Fund(tb testing.TB, address string, sats int64) string {
 	tb.Helper()
 
-	txid := n.Send(tb, address, sats)
-	n.Mine(tb, 1)
+	const maxBlocks = 10
 
-	return txid
+	txid := n.Send(tb, address, sats)
+
+	for range maxBlocks {
+		n.Mine(tb, 1)
+
+		var tx struct {
+			Confirmations int64 `json:"confirmations"`
+		}
+
+		ctx, cancel := n.callContext(tb)
+		err := n.funder.Call(ctx, "gettransaction", &tx, txid)
+
+		cancel()
+		require.NoError(tb, err)
+
+		if tx.Confirmations > 0 {
+			return txid
+		}
+	}
+
+	require.FailNow(tb, "payment not confirmed", "txid %s after %d blocks", txid, maxBlocks)
+
+	return ""
 }
 
 // ensureSpendable mines to the funder until its trusted balance covers sats plus a fee margin.

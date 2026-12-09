@@ -1,7 +1,11 @@
 package common
 
 import (
+	"context"
+	"crypto/tls"
 	"encoding/json"
+	"errors"
+	"fmt"
 	"io"
 	"net"
 	"net/http"
@@ -20,6 +24,10 @@ import (
 // RateLimitLoggingTransport is an http.RoundTripper that logs the rate-limit response headers
 // whenever the server responds with 429 Too Many Requests. RPC and REST clients usually reduce a
 // 429 to an error that has lost the headers, so they are captured here, at the transport level.
+//
+// The report names the request without its URL path or query, which can carry an API key: the
+// JSON-RPC method(s), else the route label set with WithRouteLabel, else only the HTTP method (a
+// GET without a label logs just "GET").
 type RateLimitLoggingTransport struct {
 	// Base is the underlying transport. http.DefaultTransport is used when nil.
 	Base http.RoundTripper
@@ -45,7 +53,7 @@ func (t *RateLimitLoggingTransport) RoundTrip(req *http.Request) (*http.Response
 
 	h := resp.Header
 	logger.Warn("request rate limited (429)",
-		"method", RequestMethodName(req),
+		"method", requestLogName(req),
 		"host", req.URL.Host,
 		"limit", h.Get("X-Ratelimit-Limit"),
 		"remaining", h.Get("X-Ratelimit-Remaining"),
@@ -56,16 +64,30 @@ func (t *RateLimitLoggingTransport) RoundTrip(req *http.Request) (*http.Response
 	return resp, nil
 }
 
-// RequestMethodName names the call a request makes, for logs and per-method limits: the
-// JSON-RPC method(s) for a JSON-RPC POST, otherwise "<HTTP method> <URL path>" (REST).
-func RequestMethodName(req *http.Request) string {
+type routeLabelKey struct{}
+
+// WithRouteLabel returns a context that names the route of the requests made with it, such as
+// "GET /address/:addr/utxo". The 429 report logs the label instead of the URL path: the path of
+// a hosted API usually carries the API key.
+func WithRouteLabel(ctx context.Context, label string) context.Context {
+	return context.WithValue(ctx, routeLabelKey{}, label)
+}
+
+// requestLogName names a request for the 429 report without ever including the URL path or
+// query, which can hold credentials: the JSON-RPC method(s), else the route label the caller
+// set with WithRouteLabel, else only the HTTP method.
+func requestLogName(req *http.Request) string {
 	if req.Method == http.MethodPost {
 		if method := jsonRPCMethodFromRequest(req); method != "" {
 			return method
 		}
 	}
 
-	return req.Method + " " + req.URL.Path
+	if label, ok := req.Context().Value(routeLabelKey{}).(string); ok && label != "" {
+		return label
+	}
+
+	return req.Method
 }
 
 // jsonRPCMethodFromRequest extracts the JSON-RPC method name(s) from the request body without
@@ -131,9 +153,20 @@ func NewRateLimitedTransport(base http.RoundTripper, rps int) *RateLimitedTransp
 	}
 }
 
+// ErrRateLimitWait is wrapped by the error of a request that the rate limiter could not let
+// through before the request's context deadline: the wait would have been longer than the time
+// left. It is a client-side condition and nothing was sent; a retry with a fresh deadline can
+// succeed. A context that ends while waiting returns the context's error instead.
+var ErrRateLimitWait = errors.New("rate limiter wait exceeds the context deadline")
+
 func (t *RateLimitedTransport) RoundTrip(req *http.Request) (*http.Response, error) {
 	if err := t.limiter.Wait(req.Context()); err != nil {
-		return nil, err
+		if req.Context().Err() != nil {
+			return nil, err
+		}
+
+		// rate.Limiter.Wait gives a plain error when the wait cannot fit into the deadline.
+		return nil, fmt.Errorf("%w: %w", ErrRateLimitWait, err)
 	}
 
 	return t.base.RoundTrip(req)
@@ -141,14 +174,16 @@ func (t *RateLimitedTransport) RoundTrip(req *http.Request) (*http.Response, err
 
 const (
 	// Fail fast so indexer routines do not block for long when a node goes dark.
-	defaultHTTPTimeout         = 15 * time.Second
-	defaultHTTPKeepAlive       = 30 * time.Second
-	defaultMaxIdleConnsPerHost = 100
+	defaultHTTPTimeout           = 15 * time.Second
+	defaultHTTPKeepAlive         = 30 * time.Second
+	defaultMaxIdleConnsPerHost   = 100
+	defaultResponseHeaderTimeout = 10 * time.Second
 )
 
 // newRPCHTTPTransport builds the HTTP transport every third-party client uses.
-func newRPCHTTPTransport() *http.Transport {
+func newRPCHTTPTransport(tlsCfg *tls.Config, responseHeaderTimeout time.Duration) *http.Transport {
 	return &http.Transport{
+		TLSClientConfig:     tlsCfg,
 		IdleConnTimeout:     defaultHTTPTimeout,
 		MaxIdleConns:        defaultMaxIdleConnsPerHost,
 		MaxConnsPerHost:     defaultMaxIdleConnsPerHost,
@@ -160,7 +195,7 @@ func newRPCHTTPTransport() *http.Transport {
 		}).DialContext,
 		ForceAttemptHTTP2:     true,
 		TLSHandshakeTimeout:   10 * time.Second,
-		ResponseHeaderTimeout: 10 * time.Second,
+		ResponseHeaderTimeout: responseHeaderTimeout,
 	}
 }
 
@@ -171,8 +206,26 @@ func NewRateLimitedHTTPClient(rps int, logger hclog.Logger) *http.Client {
 	return &http.Client{
 		Timeout: defaultHTTPTimeout,
 		Transport: &RateLimitLoggingTransport{
-			Base:   NewRateLimitedTransport(newRPCHTTPTransport(), rps),
+			Base:   NewRateLimitedTransport(newRPCHTTPTransport(nil, defaultResponseHeaderTimeout), rps),
 			Logger: logger,
 		},
+	}
+}
+
+// NewHTTPClient is NewRateLimitedHTTPClient with the settings a backend that sets its own
+// per-attempt timeouts needs: tlsCfg for the connection (nil for the defaults), a client-wide
+// timeout (0 for none, the caller's contexts then bound every request) and no limit when
+// rps <= 0. Redirects are not followed: the 3xx response is returned, so credentials are never
+// sent to another host. Every 429 is logged without the URL path.
+func NewHTTPClient(rps int, tlsCfg *tls.Config, timeout time.Duration, logger hclog.Logger) *http.Client {
+	var base http.RoundTripper = newRPCHTTPTransport(tlsCfg, timeout)
+	if rps > 0 {
+		base = NewRateLimitedTransport(base, rps)
+	}
+
+	return &http.Client{
+		Timeout:       timeout,
+		Transport:     &RateLimitLoggingTransport{Base: base, Logger: logger},
+		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
 	}
 }

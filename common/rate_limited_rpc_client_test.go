@@ -2,6 +2,8 @@ package common
 
 import (
 	"bytes"
+	"context"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -13,36 +15,6 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
-
-func TestRequestMethodName(t *testing.T) {
-	t.Parallel()
-
-	newPost := func(body string) *http.Request {
-		req, err := http.NewRequest(http.MethodPost, "http://node/wallet/w", strings.NewReader(body))
-		require.NoError(t, err)
-
-		return req
-	}
-
-	assert.Equal(t, "getblock", RequestMethodName(newPost(`{"jsonrpc":"1.0","method":"getblock","params":[]}`)))
-	assert.Equal(t, "getblockhash,getblock",
-		RequestMethodName(newPost(`[{"method":"getblockhash"},{"method":"getblock"}]`)))
-	assert.Equal(t, "POST /wallet/w", RequestMethodName(newPost(`not json`)))
-
-	get, err := http.NewRequest(http.MethodGet, "https://mempool.space/api/blocks/tip/height", nil)
-	require.NoError(t, err)
-	assert.Equal(t, "GET /api/blocks/tip/height", RequestMethodName(get))
-
-	// The body must still be readable after the method name was taken from it.
-	req := newPost(`{"method":"getblock"}`)
-	_ = RequestMethodName(req)
-
-	var buf bytes.Buffer
-
-	_, err = buf.ReadFrom(req.Body)
-	require.NoError(t, err)
-	assert.JSONEq(t, `{"method":"getblock"}`, buf.String())
-}
 
 func TestRateLimitLoggingTransportLogs429(t *testing.T) {
 	t.Parallel()
@@ -108,4 +80,79 @@ func TestNewRateLimitedHTTPClient(t *testing.T) {
 	// 20 rps: one request every 50ms, so five requests take at least 4 intervals.
 	assert.GreaterOrEqual(t, time.Since(start), 190*time.Millisecond)
 	assert.Equal(t, int32(5), requests.Load())
+}
+
+func TestRequestLogNameNeverHasThePath(t *testing.T) {
+	t.Parallel()
+
+	get, err := http.NewRequest(http.MethodGet, "https://host.example/v1/SECRETKEY/api/blocks/tip/height?k=SECRETKEY", nil)
+	require.NoError(t, err)
+	assert.Equal(t, "GET", requestLogName(get))
+
+	labelled := get.WithContext(WithRouteLabel(get.Context(), "GET /blocks/tip/height"))
+	assert.Equal(t, "GET /blocks/tip/height", requestLogName(labelled))
+
+	badPost, err := http.NewRequest(http.MethodPost, "http://node/wallet/SECRETKEY", strings.NewReader("not json"))
+	require.NoError(t, err)
+	assert.Equal(t, "POST", requestLogName(badPost))
+
+	rpc, err := http.NewRequest(http.MethodPost, "http://node/SECRETKEY", strings.NewReader(`{"method":"getblock"}`))
+	require.NoError(t, err)
+
+	rpc.GetBody = func() (io.ReadCloser, error) { return io.NopCloser(strings.NewReader(`{"method":"getblock"}`)), nil }
+	assert.Equal(t, "getblock", requestLogName(rpc))
+
+	batch, err := http.NewRequest(http.MethodPost, "http://node/SECRETKEY", strings.NewReader(`[{"method":"getblockhash"},{"method":"getblock"}]`))
+	require.NoError(t, err)
+
+	batch.GetBody = func() (io.ReadCloser, error) {
+		return io.NopCloser(strings.NewReader(`[{"method":"getblockhash"},{"method":"getblock"}]`)), nil
+	}
+	assert.Equal(t, "getblockhash,getblock", requestLogName(batch))
+
+	// The body must still be readable after the method name was taken from it.
+	var buf bytes.Buffer
+
+	_, err = buf.ReadFrom(rpc.Body)
+	require.NoError(t, err)
+	assert.JSONEq(t, `{"method":"getblock"}`, buf.String())
+}
+
+func TestRateLimitedTransportWaitError(t *testing.T) {
+	t.Parallel()
+
+	server := httptest.NewServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {}))
+	defer server.Close()
+
+	client := &http.Client{Transport: NewRateLimitedTransport(nil, 1)} // one request per second
+
+	do := func(ctx context.Context) error {
+		req, err := http.NewRequestWithContext(ctx, http.MethodGet, server.URL, nil)
+		require.NoError(t, err)
+
+		resp, err := client.Do(req)
+		if err == nil {
+			resp.Body.Close()
+		}
+
+		return err
+	}
+
+	require.NoError(t, do(context.Background())) // takes the only token
+
+	// The next request needs about a second; with 50ms left the limiter refuses at once.
+	short, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
+	defer cancel()
+
+	err := do(short)
+	require.ErrorIs(t, err, ErrRateLimitWait)
+	require.NotErrorIs(t, err, context.DeadlineExceeded)
+
+	// A context that is cancelled while waiting is the context's error, not a limiter condition.
+	cancelled, cancel2 := context.WithCancel(context.Background())
+	cancel2()
+
+	err = do(cancelled)
+	require.ErrorIs(t, err, context.Canceled)
+	require.NotErrorIs(t, err, ErrRateLimitWait)
 }
