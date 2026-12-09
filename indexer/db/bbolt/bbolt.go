@@ -1,11 +1,14 @@
 package bbolt
 
 import (
+	"bytes"
 	"encoding/binary"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"reflect"
+	"sort"
+	"strings"
 	"time"
 
 	bolt "go.etcd.io/bbolt"
@@ -23,6 +26,8 @@ var (
 	unprocessedTxsBucket   = []byte("UnprocessedTxs")
 	processedTxsBucket     = []byte("ProcessedTxs")
 	utxosBucket            = []byte("UTXOs")
+	spentUTXOsBucket       = []byte("SpentUTXOs")
+	createdUTXOsBucket     = []byte("CreatedUTXOs")
 	revertedTxsBucket      = []byte("RevertedTxs")
 
 	defaultKey = []byte("default")
@@ -30,7 +35,7 @@ var (
 
 	allBuckets = [][]byte{
 		metaBucket, latestBlockPointBucket, confirmedBlocksBucket, blockHeightsBucket, txsBucket,
-		unprocessedTxsBucket, processedTxsBucket, utxosBucket, revertedTxsBucket,
+		unprocessedTxsBucket, processedTxsBucket, utxosBucket, spentUTXOsBucket, createdUTXOsBucket, revertedTxsBucket,
 	}
 )
 
@@ -191,23 +196,48 @@ func (bd *BBoltDatabase) getUTXOs(address string, asOfHeight int64) ([]*indexer.
 			return fmt.Errorf("%w: %d", indexer.ErrHeightNotIndexed, asOfHeight)
 		}
 
-		// The keys are (txid, vout) in big-endian, so the cursor order is the result order.
-		cursor := tx.Bucket(utxosBucket).Cursor()
+		type keyed struct {
+			key  []byte
+			utxo *indexer.UTXO
+		}
 
-		for k, v := cursor.First(); k != nil; k, v = cursor.Next() {
+		var found []keyed
+
+		keep := func(k, v []byte) error {
 			var utxo indexer.UTXO
 			if err := json.Unmarshal(v, &utxo); err != nil {
 				return fmt.Errorf("decode utxo: %w", err)
 			}
 
-			if !unspentAt(&utxo, asOfHeight) || (address != "" && utxo.Address != address) {
-				continue
+			if utxo.Height > asOfHeight || (address != "" && utxo.Address != address) {
+				return nil
 			}
 
 			// Unspent as of asOfHeight, whatever happened to it later.
 			utxo.SpentHeight, utxo.SpentBy = 0, nil
 
-			result = append(result, &utxo)
+			found = append(found, keyed{key: outpointKey(utxo.Outpoint()), utxo: &utxo})
+
+			return nil
+		}
+
+		// The live set, plus what was spent after asOfHeight: only the rows of the spent history
+		// above it are read.
+		if err := tx.Bucket(utxosBucket).ForEach(keep); err != nil {
+			return err
+		}
+
+		spent := tx.Bucket(spentUTXOsBucket).Cursor()
+		for k, v := spent.Seek(heightKey(asOfHeight + 1)); k != nil; k, v = spent.Next() {
+			if err := keep(k, v); err != nil {
+				return err
+			}
+		}
+
+		sort.Slice(found, func(a, b int) bool { return bytes.Compare(found[a].key, found[b].key) < 0 })
+
+		for _, f := range found {
+			result = append(result, f.utxo)
 		}
 
 		return nil
@@ -217,10 +247,6 @@ func (bd *BBoltDatabase) getUTXOs(address string, asOfHeight int64) ([]*indexer.
 	}
 
 	return result, nil
-}
-
-func unspentAt(u *indexer.UTXO, height int64) bool {
-	return u.Height <= height && (u.SpentHeight == 0 || u.SpentHeight > height)
 }
 
 // GetTx implements indexer.StorageHandler.
@@ -295,18 +321,30 @@ func (bd *BBoltDatabase) GetUnprocessedConfirmedTxs(maxCnt int) ([]*indexer.Tx, 
 
 // MarkConfirmedTxsProcessed implements indexer.Database.
 func (bd *BBoltDatabase) MarkConfirmedTxsProcessed(txs []*indexer.Tx) error {
-	return bd.db.Update(func(tx *bolt.Tx) error {
+	var skipped []string
+
+	err := bd.db.Update(func(tx *bolt.Tx) error {
 		for _, t := range txs {
 			stored, err := txByID(tx, t.TxID)
+			if errors.Is(err, indexer.ErrNotFound) {
+				known, err := rememberProcessed(tx, t.TxID)
+				if err != nil {
+					return err
+				}
+
+				if !known {
+					skipped = append(skipped, t.TxID.String())
+				}
+
+				continue
+			}
+
 			if err != nil {
-				return fmt.Errorf("mark %s processed: %w", t.TxID, err)
+				return err
 			}
 
-			if stored.Height != t.Height || stored.BlockHash != t.BlockHash || stored.Index != t.Index {
-				return fmt.Errorf("mark %s processed: %w: stored at (%d, %s), not (%d, %s)", t.TxID,
-					indexer.ErrNotFound, stored.Height, stored.BlockHash, t.Height, t.BlockHash)
-			}
-
+			// Found by txid: a transaction that confirmed again elsewhere after a reorg was acted
+			// on already, wherever it sits now.
 			pos := txPosition(stored.Height, stored.Index)
 			unprocessed := tx.Bucket(unprocessedTxsBucket)
 
@@ -325,11 +363,43 @@ func (bd *BBoltDatabase) MarkConfirmedTxsProcessed(txs []*indexer.Tx) error {
 
 		return nil
 	})
+	if err != nil {
+		return err
+	}
+
+	if len(skipped) > 0 {
+		return fmt.Errorf("%w: not marked processed, unknown txs: %s", indexer.ErrNotFound, strings.Join(skipped, ", "))
+	}
+
+	return nil
+}
+
+// rememberProcessed records that the consumer acted on a transaction that a deep reorg removed,
+// so it is not offered again when it confirms again. It reports whether the txid is reverted.
+func rememberProcessed(tx *bolt.Tx, txid indexer.Hash) (bool, error) {
+	bucket := tx.Bucket(revertedTxsBucket)
+
+	data := bucket.Get(hashKey(txid))
+	if data == nil {
+		return false, nil
+	}
+
+	var reverted indexer.RevertedTx
+	if err := json.Unmarshal(data, &reverted); err != nil {
+		return false, fmt.Errorf("decode reverted tx: %w", err)
+	}
+
+	reverted.Processed = true
+
+	return true, put(bucket, hashKey(txid), &reverted)
 }
 
 // ApplyConfirmedBlock implements indexer.Database.
-func (bd *BBoltDatabase) ApplyConfirmedBlock(update *indexer.ConfirmedBlockUpdate) error {
-	return bd.db.Update(func(tx *bolt.Tx) error {
+func (bd *BBoltDatabase) ApplyConfirmedBlock(update *indexer.ConfirmedBlockUpdate) ([]*indexer.Tx, error) {
+	var relevant []*indexer.Tx
+
+	err := bd.db.Update(func(tx *bolt.Tx) error {
+		relevant = nil
 		block := update.Block
 
 		latest, err := latestPoint(tx)
@@ -342,6 +412,51 @@ func (bd *BBoltDatabase) ApplyConfirmedBlock(update *indexer.ConfirmedBlockUpdat
 				block.Height, block.Hash, latest.Height, latest.Hash)
 		}
 
+		// Outputs first, so an output spent later in the same block is stored and then spent.
+		creators := make(map[indexer.Hash]struct{}, len(update.Created))
+
+		for _, utxo := range update.Created {
+			creators[utxo.TxID] = struct{}{}
+
+			if err := put(tx.Bucket(utxosBucket), outpointKey(utxo.Outpoint()), utxo); err != nil {
+				return err
+			}
+
+			if err := tx.Bucket(createdUTXOsBucket).Put(createdKey(block.Height, utxo.Outpoint()), []byte{1}); err != nil {
+				return fmt.Errorf("created utxo index write error: %w", err)
+			}
+		}
+
+		// A transaction is relevant when it pays an address of interest or spends an output of our
+		// own set; the prevouts the node reported are not consulted.
+		block.TxIDs = []indexer.Hash{}
+
+		for _, t := range update.Txs {
+			_, isRelevant := creators[t.TxID]
+
+			if !t.Coinbase {
+				for _, in := range t.Inputs {
+					spent, err := spendUTXO(tx, indexer.Outpoint{TxID: in.TxID, Vout: in.Vout}, t.TxID, block.Height)
+					if err != nil {
+						return err
+					}
+
+					isRelevant = isRelevant || spent
+				}
+			}
+
+			if !isRelevant {
+				continue
+			}
+
+			if err := storeTx(tx, t); err != nil {
+				return err
+			}
+
+			relevant = append(relevant, t)
+			block.TxIDs = append(block.TxIDs, t.TxID)
+		}
+
 		if err := put(tx.Bucket(confirmedBlocksBucket), heightKey(block.Height), block); err != nil {
 			return err
 		}
@@ -350,27 +465,39 @@ func (bd *BBoltDatabase) ApplyConfirmedBlock(update *indexer.ConfirmedBlockUpdat
 			return fmt.Errorf("block height write error: %w", err)
 		}
 
-		for _, t := range update.Txs {
-			if err := storeTx(tx, t); err != nil {
-				return err
-			}
-		}
-
-		// Outputs first, so an output spent later in the same block is stored and then marked.
-		for _, utxo := range update.Created {
-			if err := put(tx.Bucket(utxosBucket), outpointKey(utxo.Outpoint()), utxo); err != nil {
-				return err
-			}
-		}
-
-		for _, spend := range update.Spent {
-			if err := markSpent(tx, spend, block.Height); err != nil {
-				return err
-			}
-		}
-
 		return put(tx.Bucket(latestBlockPointBucket), defaultKey, block.Point())
 	})
+	if err != nil {
+		return nil, err
+	}
+
+	return relevant, nil
+}
+
+// spendUTXO moves an output of the live set to the spent history; it reports whether the
+// outpoint was one of ours.
+func spendUTXO(tx *bolt.Tx, op indexer.Outpoint, by indexer.Hash, height int64) (bool, error) {
+	live := tx.Bucket(utxosBucket)
+	key := outpointKey(op)
+
+	data := live.Get(key)
+	if data == nil {
+		return false, nil // not ours, or created before the indexer started
+	}
+
+	var utxo indexer.UTXO
+	if err := json.Unmarshal(data, &utxo); err != nil {
+		return false, fmt.Errorf("decode utxo: %w", err)
+	}
+
+	utxo.SpentHeight = height
+	utxo.SpentBy = &by
+
+	if err := live.Delete(key); err != nil {
+		return false, fmt.Errorf("delete utxo error: %w", err)
+	}
+
+	return true, put(tx.Bucket(spentUTXOsBucket), spentKey(height, op), &utxo)
 }
 
 // storeTx writes a confirmed transaction and queues it in the outbox. A transaction that was
@@ -392,6 +519,11 @@ func storeTx(tx *bolt.Tx, t *indexer.Tx) error {
 		if reverted.Processed {
 			queue = processedTxsBucket
 		}
+
+		// It is confirmed again: the record of the revert has done its job.
+		if err := tx.Bucket(revertedTxsBucket).Delete(hashKey(t.TxID)); err != nil {
+			return err
+		}
 	}
 
 	if err := tx.Bucket(queue).Put(txPosition(t.Height, t.Index), hashKey(t.TxID)); err != nil {
@@ -399,31 +531,6 @@ func storeTx(tx *bolt.Tx, t *indexer.Tx) error {
 	}
 
 	return nil
-}
-
-func markSpent(tx *bolt.Tx, spend indexer.Spend, height int64) error {
-	bucket := tx.Bucket(utxosBucket)
-	key := outpointKey(spend.Outpoint)
-
-	data := bucket.Get(key)
-	if data == nil {
-		return nil // created before the indexer started
-	}
-
-	var utxo indexer.UTXO
-	if err := json.Unmarshal(data, &utxo); err != nil {
-		return fmt.Errorf("decode utxo: %w", err)
-	}
-
-	if utxo.SpentHeight != 0 {
-		return nil
-	}
-
-	utxo.SpentHeight = height
-	by := spend.By
-	utxo.SpentBy = &by
-
-	return put(bucket, key, &utxo)
 }
 
 // RevertTo implements indexer.Database.
@@ -543,40 +650,57 @@ func removeTx(tx *bolt.Tx, txid indexer.Hash) error {
 	})
 }
 
-// revertUTXOs deletes the outputs created above height and reopens those spent above it.
+// revertUTXOs undoes the UTXO changes of the blocks above height, walking only the rows above it:
+// outputs created above it are deleted, outputs spent above it are live again.
 func revertUTXOs(tx *bolt.Tx, height int64) error {
-	bucket := tx.Bucket(utxosBucket)
-	remove := [][]byte{}
-	reopen := map[string]*indexer.UTXO{}
+	live := tx.Bucket(utxosBucket)
+	created := tx.Bucket(createdUTXOsBucket)
+	spent := tx.Bucket(spentUTXOsBucket)
 
-	err := bucket.ForEach(func(k, v []byte) error {
+	var (
+		createdKeys [][]byte
+		spentKeys   [][]byte
+		reopen      []*indexer.UTXO
+	)
+
+	cursor := created.Cursor()
+	for k, _ := cursor.Seek(heightKey(height + 1)); k != nil; k, _ = cursor.Next() {
+		createdKeys = append(createdKeys, append([]byte(nil), k...))
+	}
+
+	cursor = spent.Cursor()
+	for k, v := cursor.Seek(heightKey(height + 1)); k != nil; k, v = cursor.Next() {
 		var utxo indexer.UTXO
 		if err := json.Unmarshal(v, &utxo); err != nil {
 			return fmt.Errorf("decode utxo: %w", err)
 		}
 
-		switch {
-		case utxo.Height > height:
-			remove = append(remove, append([]byte(nil), k...))
-		case utxo.SpentHeight > height:
-			utxo.SpentHeight, utxo.SpentBy = 0, nil
-			reopen[string(k)] = &utxo
-		}
+		spentKeys = append(spentKeys, append([]byte(nil), k...))
 
-		return nil
-	})
-	if err != nil {
-		return err
+		if utxo.Height <= height {
+			utxo.SpentHeight, utxo.SpentBy = 0, nil
+			reopen = append(reopen, &utxo)
+		}
 	}
 
-	for _, k := range remove {
-		if err := bucket.Delete(k); err != nil {
+	for _, k := range createdKeys {
+		if err := live.Delete(k[8:]); err != nil { // the key is height+outpoint
+			return err
+		}
+
+		if err := created.Delete(k); err != nil {
 			return err
 		}
 	}
 
-	for k, utxo := range reopen {
-		if err := put(bucket, []byte(k), utxo); err != nil {
+	for _, k := range spentKeys {
+		if err := spent.Delete(k); err != nil {
+			return err
+		}
+	}
+
+	for _, utxo := range reopen {
+		if err := put(live, outpointKey(utxo.Outpoint()), utxo); err != nil {
 			return err
 		}
 	}
@@ -674,6 +798,14 @@ func txPosition(height int64, index uint32) []byte {
 // hashKey is the hash as the 32 bytes of its usual hex form (the reverse of the internal order).
 func hashKey(hash indexer.Hash) []byte {
 	return reverse(hash[:])
+}
+
+func createdKey(height int64, o indexer.Outpoint) []byte {
+	return append(heightKey(height), outpointKey(o)...)
+}
+
+func spentKey(height int64, o indexer.Outpoint) []byte {
+	return append(heightKey(height), outpointKey(o)...)
 }
 
 func outpointKey(o indexer.Outpoint) []byte {

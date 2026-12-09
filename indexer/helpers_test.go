@@ -3,6 +3,7 @@ package indexer_test
 import (
 	"context"
 	"encoding/binary"
+	"errors"
 	"path/filepath"
 	"sync"
 	"sync/atomic"
@@ -67,6 +68,7 @@ type fakeChain struct {
 	// hidden makes the node unaware of every block above the given height (a lagging provider).
 	hiddenAbove int64
 	getBlockCnt int
+	bestCnt     int
 }
 
 var _ indexer.ChainSource = (*fakeChain)(nil)
@@ -183,9 +185,18 @@ func (c *fakeChain) hide(height int64) {
 	c.hiddenAbove = height
 }
 
+func (c *fakeChain) bestHashCalls() int {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+
+	return c.bestCnt
+}
+
 func (c *fakeChain) GetBestBlockHash(context.Context) (chainhash.Hash, error) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
+
+	c.bestCnt++
 
 	return c.best[c.visibleTip()], nil
 }
@@ -334,6 +345,15 @@ func startWith(
 ) *harness {
 	t.Helper()
 
+	return startCustom(t, chain, cfg, indexer.BlockSyncerConfig{PollInterval: testPollInterval}, path, wrap, trigger)
+}
+
+func startCustom(
+	t *testing.T, chain indexer.ChainSource, cfg indexer.BlockIndexerConfig, syncerCfg indexer.BlockSyncerConfig,
+	path string, wrap func(indexer.BlockSyncerHandler) indexer.BlockSyncerHandler, trigger indexer.HeadTrigger,
+) *harness {
+	t.Helper()
+
 	db := openDB(t, path)
 
 	idx, err := indexer.NewBlockIndexer(cfg, db, nil, hclog.NewNullLogger())
@@ -344,8 +364,7 @@ func startWith(
 		handler = wrap(idx)
 	}
 
-	syncer := indexer.NewBlockSyncer(chain, handler,
-		indexer.BlockSyncerConfig{PollInterval: testPollInterval}, trigger, hclog.NewNullLogger())
+	syncer := indexer.NewBlockSyncer(chain, handler, syncerCfg, trigger, hclog.NewNullLogger())
 	require.NoError(t, syncer.Sync())
 
 	h := &harness{db: db, indexer: idx, syncer: syncer}
@@ -380,12 +399,15 @@ func waitConfirmed(t *testing.T, db indexer.StorageHandler, height int64) {
 	}, 30*time.Second, 5*time.Millisecond, "latest confirmed block never reached height %d", height)
 }
 
+// requireNoFatal fails on a fatal error; the non-fatal alert on the channel is ignored.
 func requireNoFatal(t *testing.T, h *harness) {
 	t.Helper()
 
 	select {
 	case err := <-h.syncer.ErrorCh():
-		require.FailNow(t, "unexpected fatal error", "%v", err)
+		if errors.Is(err, indexer.ErrBlockIndexerFatal) {
+			require.FailNow(t, "unexpected fatal error", "%v", err)
+		}
 	default:
 	}
 }

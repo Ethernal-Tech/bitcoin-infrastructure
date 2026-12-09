@@ -64,6 +64,8 @@ type HeadTrigger interface {
 
 // StorageHandler is the read API of the indexer store. apex-bridge reads the store through it
 // directly (batcher, data fetcher, API, telemetry), so its semantics are part of the contract.
+// bbolt takes an exclusive lock on its file, so the readers share the process, and the
+// database object (*bbolt.BBoltDatabase), of the indexer.
 //
 // Every method sees a consistent snapshot. Heights are those of the Bitcoin chain. Only
 // confirmed blocks are stored: a block is in the store once it has ConfirmationBlockCount
@@ -104,10 +106,12 @@ type Database interface {
 	// CheckMeta stores meta on the first call and returns ErrStoreMismatch on a later call with
 	// a different one.
 	CheckMeta(meta Meta) error
-	// ApplyConfirmedBlock stores a confirmed block with its transactions and UTXO changes in one
-	// atomic transaction. The block must extend the latest stored one (ErrNotContiguous
-	// otherwise) and nothing is stored when it does not.
-	ApplyConfirmedBlock(update *ConfirmedBlockUpdate) error
+	// ApplyConfirmedBlock stores a confirmed block with its relevant transactions and UTXO changes
+	// in one atomic transaction and returns the relevant transactions (those that create an
+	// output at an address of interest or spend an output of the database's own UTXO set). The
+	// block must extend the latest stored one (ErrNotContiguous otherwise); on any error nothing
+	// is stored.
+	ApplyConfirmedBlock(update *ConfirmedBlockUpdate) ([]*Tx, error)
 	// RevertTo removes every confirmed block above point (point must be a stored block, or the
 	// parent of the first stored block, which empties the store) with its transactions and
 	// UTXO changes, and records the removed transactions.
@@ -115,8 +119,12 @@ type Database interface {
 	// GetUnprocessedConfirmedTxs returns up to maxCnt confirmed transactions the consumer has not
 	// marked processed, oldest first (all of them when maxCnt is 0).
 	GetUnprocessedConfirmedTxs(maxCnt int) ([]*Tx, error)
-	// MarkConfirmedTxsProcessed moves transactions out of the unprocessed queue. Marking one that
-	// is already processed is a no-op; one that is not stored is ErrNotFound.
+	// MarkConfirmedTxsProcessed moves transactions out of the unprocessed queue, found by txid.
+	// Marking one that is already processed is a no-op. A transaction that a deep reorg removed
+	// between the consumer's read and this call is remembered as processed, so it lands in the
+	// processed queue if it confirms again. The others of the batch are marked either way; a
+	// transaction that is neither stored nor reverted is skipped and reported as ErrNotFound after
+	// the rest has been committed.
 	MarkConfirmedTxsProcessed(txs []*Tx) error
 }
 

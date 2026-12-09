@@ -20,7 +20,20 @@ const (
 	// maxImmediateRetries bounds the repeated passes made right away when the chain moves under
 	// the syncer, before it waits for the next poll.
 	maxImmediateRetries = 5
+
+	// DefaultMinTriggerInterval is the least time between the starts of two passes when a
+	// trigger starts them, so a flood of notifications cannot make the syncer hammer the node.
+	DefaultMinTriggerInterval = time.Second
+	// DefaultPrevoutFailureThreshold is how many passes in a row may fail for want of prevouts at
+	// the same position before the failure is escalated.
+	DefaultPrevoutFailureThreshold = 5
 )
+
+// ErrPersistentPrevoutsUnavailable is sent on ErrorCh (together with provider.ErrPrevoutsUnavailable)
+// once, when the node has failed to provide the prevouts of a block on many passes in a row; it
+// usually means a pruned node without undo data for that block. It is not fatal: the syncer keeps
+// retrying and stores nothing, so an operator needs to give it a node that has the data.
+var ErrPersistentPrevoutsUnavailable = errors.New("the node keeps failing to provide block prevouts")
 
 var (
 	// errChainMoved is returned by a pass during which the node's chain changed under it. The
@@ -36,6 +49,12 @@ type BlockSyncerConfig struct {
 	// PollInterval is the time between two polls of getbestblockhash, also the delay before a
 	// failed pass is repeated. A HeadTrigger only cuts the wait short. Default 5s.
 	PollInterval time.Duration `json:"pollInterval"`
+	// MinTriggerInterval is the least time between the starts of two passes when a HeadTrigger
+	// starts them. Default 1s.
+	MinTriggerInterval time.Duration `json:"minTriggerInterval"`
+	// PrevoutFailureThreshold is the number of consecutive failed passes for want of prevouts
+	// after which ErrPersistentPrevoutsUnavailable is sent on ErrorCh. Default 5.
+	PrevoutFailureThreshold int `json:"prevoutFailureThreshold"`
 }
 
 // BlockSyncer follows the best chain of a node and feeds it to a BlockSyncerHandler: it polls
@@ -78,6 +97,14 @@ func NewBlockSyncer(
 		config.PollInterval = DefaultPollInterval
 	}
 
+	if config.MinTriggerInterval <= 0 {
+		config.MinTriggerInterval = DefaultMinTriggerInterval
+	}
+
+	if config.PrevoutFailureThreshold <= 0 {
+		config.PrevoutFailureThreshold = DefaultPrevoutFailureThreshold
+	}
+
 	if logger == nil {
 		logger = hclog.NewNullLogger()
 	}
@@ -96,7 +123,8 @@ func NewBlockSyncer(
 	}
 }
 
-// ErrorCh delivers the fatal error that stopped the syncer.
+// ErrorCh delivers the fatal error that stopped the syncer (errors.Is(err, ErrBlockIndexerFatal)),
+// and the non-fatal ErrPersistentPrevoutsUnavailable alert. Only the newest undelivered error is kept.
 func (s *BlockSyncer) ErrorCh() <-chan error {
 	return s.errCh
 }
@@ -135,6 +163,35 @@ func (s *BlockSyncer) GetBlock(header BlockHeader) (*provider.Block, error) {
 	return s.source.GetBlock(s.ctx, header.Hash)
 }
 
+// emit puts err on ErrorCh, replacing an error nobody has read yet.
+func (s *BlockSyncer) emit(err error) {
+	for {
+		select {
+		case s.errCh <- err:
+			return
+		default:
+		}
+
+		select {
+		case _, ok := <-s.errCh:
+			_ = ok
+		default:
+		}
+	}
+}
+
+// resetTimer makes t fire after d, whatever state it is in.
+func resetTimer(t *time.Timer, d time.Duration) {
+	if !t.Stop() {
+		select {
+		case <-t.C:
+		default:
+		}
+	}
+
+	t.Reset(d)
+}
+
 func (s *BlockSyncer) run() {
 	defer s.wg.Done()
 
@@ -143,18 +200,26 @@ func (s *BlockSyncer) run() {
 		notifications = s.trigger.Notifications()
 	}
 
-	retries := 0
+	timer := time.NewTimer(time.Hour)
+	defer timer.Stop()
+
+	var (
+		retries      int
+		prevoutFails int
+		failedAt     int64
+	)
 
 	for {
+		passStart := time.Now().UTC()
 		err := s.syncOnce(s.ctx)
 
 		switch {
 		case err == nil:
-			retries = 0
+			retries, prevoutFails = 0, 0
 		case errors.Is(err, ErrBlockIndexerFatal):
 			s.logger.Error("Block syncer stopped", "error", err)
 
-			s.errCh <- err
+			s.emit(err)
 
 			return
 		case s.ctx.Err() != nil:
@@ -164,16 +229,45 @@ func (s *BlockSyncer) run() {
 
 			continue
 		default:
-			s.logger.Warn("Sync pass failed, retrying", "error", err)
-
 			retries = 0
+
+			if errors.Is(err, provider.ErrPrevoutsUnavailable) {
+				if s.last.Height != failedAt {
+					prevoutFails = 0
+				}
+
+				failedAt = s.last.Height
+				prevoutFails++
+
+				if prevoutFails == s.config.PrevoutFailureThreshold {
+					s.logger.Error("The node keeps failing to provide block prevouts; nothing is stored",
+						"after", s.last.String(), "passes", prevoutFails, "error", err)
+					s.emit(fmt.Errorf("%w: %w", ErrPersistentPrevoutsUnavailable, err))
+				}
+			} else {
+				prevoutFails = 0
+			}
+
+			s.logger.Warn("Sync pass failed, retrying", "error", err)
 		}
+
+		resetTimer(timer, s.config.PollInterval)
 
 		select {
 		case <-s.ctx.Done():
 			return
+		case <-timer.C:
 		case <-notifications:
-		case <-time.After(s.config.PollInterval):
+			// Keep the passes a trigger starts at least MinTriggerInterval apart.
+			if wait := s.config.MinTriggerInterval - time.Since(passStart); wait > 0 {
+				resetTimer(timer, wait)
+
+				select {
+				case <-s.ctx.Done():
+					return
+				case <-timer.C:
+				}
+			}
 		}
 	}
 }

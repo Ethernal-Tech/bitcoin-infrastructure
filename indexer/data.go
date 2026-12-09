@@ -150,7 +150,9 @@ type Tx struct {
 	OpReturns []OpReturn `json:"opReturns,omitempty"`
 	// Fee is in satoshis, 0 for a coinbase.
 	Fee int64 `json:"fee"`
-	// VSize is the virtual size in vbytes (weight / 4, rounded up).
+	// VSize is the virtual size in vbytes (weight / 4, rounded up). It depends on the witness data,
+	// which the block's Merkle root does not commit to, so it is the node's word: it is not part
+	// of what validators are guaranteed to agree on.
 	VSize int64 `json:"vsize"`
 }
 
@@ -187,13 +189,8 @@ func (u *UTXO) Outpoint() Outpoint {
 	return Outpoint{TxID: u.TxID, Vout: u.Vout}
 }
 
-// Spend records that a transaction spent an output of the UTXO set.
-type Spend struct {
-	Outpoint Outpoint `json:"outpoint"`
-	By       Hash     `json:"by"`
-}
-
-// RevertedTx records a transaction that a deep reorg removed from the confirmed view.
+// RevertedTx records a transaction that a deep reorg removed from the confirmed view. The record
+// is deleted when the transaction confirms again.
 type RevertedTx struct {
 	TxID      Hash  `json:"txid"`
 	Height    int64 `json:"height"`
@@ -208,16 +205,22 @@ type Meta struct {
 	Network string `json:"network"`
 	// Scripts are the scriptPubKeys of the addresses of interest, sorted and hex encoded.
 	Scripts []string `json:"scripts"`
+	// StartHeight, ConfirmationBlockCount and StartHash are pinned too: another value would change
+	// what the stored view means.
+	StartHeight            int64  `json:"startHeight"`
+	ConfirmationBlockCount uint   `json:"confirmationBlockCount"`
+	StartHash              string `json:"startHash,omitempty"`
 }
 
 // ConfirmedBlockUpdate is everything one confirmed block changes, applied in a single atomic
 // database transaction.
 type ConfirmedBlockUpdate struct {
+	// Block is the block to store; the database fills in Block.TxIDs.
 	Block *Block
-	// Txs are the transactions of the block that touch an address of interest, in block order.
+	// Txs are all transactions of the block, in block order. The database decides which of them
+	// are relevant: those that create one of Created, and those that spend an output of its own
+	// UTXO set. What the node reported about the spent outputs is not used for that decision.
 	Txs []*Tx
-	// Created are the outputs at addresses of interest; Spent the inputs that spend a previous
-	// output at an address of interest (outputs the database does not know are ignored).
+	// Created are the outputs of the block at addresses of interest.
 	Created []*UTXO
-	Spent   []Spend
 }

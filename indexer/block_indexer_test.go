@@ -306,16 +306,12 @@ func TestBlockIndexer_DeepReorgRevertPolicy(t *testing.T) {
 	waitConfirmed(t, h.db, 7)
 	requireNoFatal(t, h)
 
+	// The deposit confirmed again, which clears its record; the spend is still reverted.
 	reverted, err := h.db.GetRevertedTxs()
 	require.NoError(t, err)
-	require.Len(t, reverted, 2)
-
-	processed := map[indexer.Hash]bool{}
-	for _, r := range reverted {
-		processed[r.TxID] = r.Processed
-	}
-
-	require.Equal(t, map[indexer.Hash]bool{dep.Txid: true, spend.Txid: false}, processed)
+	require.Len(t, reverted, 1)
+	require.Equal(t, spend.Txid, reverted[0].TxID)
+	require.False(t, reverted[0].Processed)
 
 	// The deposit coin is unspent again, at its new height, and the spend is gone.
 	utxos, err := h.db.GetUTXOs(7)
@@ -364,7 +360,7 @@ func TestBlockIndexer_MissingPrevoutsFailClosed(t *testing.T) {
 
 	// Once the node can serve the prevouts the same block is indexed.
 	chain.setMissingPrevouts(false)
-	waitConfirmed(t, h.db, 2)
+	waitConfirmed(t, h.db, 3) // tip 5
 	require.Equal(t, []indexer.Hash{dep.Txid}, outboxTxids(t, h.db))
 }
 

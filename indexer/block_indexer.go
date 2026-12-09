@@ -7,6 +7,7 @@ import (
 	"sync"
 
 	"github.com/btcsuite/btcd/chaincfg/v2"
+	"github.com/btcsuite/btcd/chainhash/v2"
 	"github.com/hashicorp/go-hclog"
 
 	"github.com/Ethernal-Tech/bitcoin-infrastructure/common"
@@ -14,8 +15,15 @@ import (
 	"github.com/Ethernal-Tech/bitcoin-infrastructure/wallet"
 )
 
-// DefaultConfirmationBlockCount is the confirmation depth used when the config leaves it unset.
-const DefaultConfirmationBlockCount = 6
+const (
+	// DefaultConfirmationBlockCount is the confirmation depth used when the config leaves it unset.
+	DefaultConfirmationBlockCount = 6
+	// MaxConfirmationBlockCount bounds the confirmation depth.
+	MaxConfirmationBlockCount = 1000
+	// MinMainnetConfirmationBlockCount is the lowest depth accepted on mainnet without
+	// AllowLowConfirmationsOnMainnet.
+	MinMainnetConfirmationBlockCount = 6
+)
 
 // DeepReorgPolicy says what the indexer does when the node's chain replaces a block it has
 // already confirmed.
@@ -48,6 +56,12 @@ type BlockIndexerConfig struct {
 	AddressesOfInterest []string `json:"addressesOfInterest"`
 	// DeepReorgPolicy defaults to DeepReorgFatal.
 	DeepReorgPolicy DeepReorgPolicy `json:"deepReorgPolicy"`
+	// StartHash, when set, is the hash of the block at StartHeight (the first block to index) in
+	// the usual hex form. A node whose block at that height differs stops the indexer with a
+	// fatal error. It guards against a node on the wrong chain; it does not verify proof of work.
+	StartHash string `json:"startHash,omitempty"`
+	// AllowLowConfirmationsOnMainnet permits a ConfirmationBlockCount below 6 on mainnet.
+	AllowLowConfirmationsOnMainnet bool `json:"allowLowConfirmationsOnMainnet"`
 }
 
 // BlockIndexer is the BlockSyncerHandler that keeps the confirmed view: it holds the last
@@ -94,6 +108,26 @@ func NewBlockIndexer(
 		return nil, fmt.Errorf("%w: negative start height", ErrInvalidConfig)
 	}
 
+	if config.ConfirmationBlockCount > MaxConfirmationBlockCount {
+		return nil, fmt.Errorf("%w: confirmation block count %d is above %d", ErrInvalidConfig,
+			config.ConfirmationBlockCount, MaxConfirmationBlockCount)
+	}
+
+	if config.Network == common.NetworkMainnet && config.ConfirmationBlockCount < MinMainnetConfirmationBlockCount &&
+		!config.AllowLowConfirmationsOnMainnet {
+		return nil, fmt.Errorf("%w: %d confirmations are too few for mainnet (minimum %d)", ErrInvalidConfig,
+			config.ConfirmationBlockCount, MinMainnetConfirmationBlockCount)
+	}
+
+	if config.StartHash != "" {
+		hash, err := chainhash.NewHashFromStr(config.StartHash)
+		if err != nil || len(config.StartHash) != chainhash.MaxHashStringSize {
+			return nil, fmt.Errorf("%w: start hash is not a 64 digit hex block hash", ErrInvalidConfig)
+		}
+
+		config.StartHash = hash.String()
+	}
+
 	params, err := config.Network.Params()
 	if err != nil {
 		return nil, fmt.Errorf("%w: %w", ErrInvalidConfig, err)
@@ -118,7 +152,7 @@ func NewBlockIndexer(
 		scripts[string(script)] = struct{}{}
 	}
 
-	if err := db.CheckMeta(newMeta(config.Network, scripts)); err != nil {
+	if err := db.CheckMeta(newMeta(config, scripts)); err != nil {
 		return nil, err
 	}
 
@@ -133,7 +167,7 @@ func NewBlockIndexer(
 	}, nil
 }
 
-func newMeta(network common.Network, scripts map[string]struct{}) Meta {
+func newMeta(config BlockIndexerConfig, scripts map[string]struct{}) Meta {
 	encoded := make([]string, 0, len(scripts))
 
 	for script := range scripts {
@@ -142,7 +176,10 @@ func newMeta(network common.Network, scripts map[string]struct{}) Meta {
 
 	slices.Sort(encoded)
 
-	return Meta{Network: network.String(), Scripts: encoded}
+	return Meta{
+		Network: config.Network.String(), Scripts: encoded, StartHeight: config.StartHeight,
+		ConfirmationBlockCount: config.ConfirmationBlockCount, StartHash: config.StartHash,
+	}
 }
 
 // Config returns the configuration with the defaults applied.
@@ -232,22 +269,40 @@ func (bi *BlockIndexer) isLatest(point BlockPoint) bool {
 
 // RollForward implements BlockSyncerHandler.
 func (bi *BlockIndexer) RollForward(header BlockHeader, retriever BlockRetriever) error {
+	block, txs, err := bi.rollForward(header, retriever)
+	if err != nil {
+		return err
+	}
+
+	// Called without the lock, so the handler may call back into the indexer.
+	if block != nil && bi.handler != nil {
+		if err := bi.handler(block, txs); err != nil {
+			bi.logger.Error("Confirmed block handler failed", "height", block.Height, "error", err)
+		}
+	}
+
+	return nil
+}
+
+// rollForward returns the block it confirmed and stored, nil when the header only joined the
+// unconfirmed queue.
+func (bi *BlockIndexer) rollForward(header BlockHeader, retriever BlockRetriever) (*Block, []*Tx, error) {
 	bi.mutex.Lock()
 	defer bi.mutex.Unlock()
 
 	if bi.latest == nil {
-		return fatal("roll forward before reset")
+		return nil, nil, fatal("roll forward before reset")
 	}
 
 	if err := bi.checkExtends(header); err != nil {
-		return err
+		return nil, nil, err
 	}
 
 	// The queue holds depth-1 blocks. With one more the oldest has depth confirmations.
 	if len(bi.queue) < bi.depth-1 {
 		bi.queue = append(bi.queue, header)
 
-		return nil
+		return nil, nil, nil
 	}
 
 	toConfirm := header
@@ -257,7 +312,7 @@ func (bi *BlockIndexer) RollForward(header BlockHeader, retriever BlockRetriever
 
 	block, txs, err := bi.confirm(toConfirm, retriever)
 	if err != nil {
-		return err // nothing was stored and nothing changed in memory: the caller may retry
+		return nil, nil, err // nothing was stored and nothing changed in memory: the caller may retry
 	}
 
 	point := toConfirm.Point()
@@ -267,16 +322,11 @@ func (bi *BlockIndexer) RollForward(header BlockHeader, retriever BlockRetriever
 		bi.queue = append(slices.Clone(bi.queue[1:]), header)
 	}
 
-	if bi.handler != nil {
-		if err := bi.handler(block, txs); err != nil {
-			bi.logger.Error("Confirmed block handler failed", "height", block.Height, "error", err)
-		}
-	}
-
-	return nil
+	return block, txs, nil
 }
 
-// checkExtends fails with a fatal error when header does not extend the newest block held.
+// checkExtends fails with a fatal error when header does not extend the newest block held, or
+// when the first block of a fresh database is not the configured StartHash.
 func (bi *BlockIndexer) checkExtends(header BlockHeader) error {
 	tail := *bi.latest
 	if n := len(bi.queue); n > 0 {
@@ -286,6 +336,12 @@ func (bi *BlockIndexer) checkExtends(header BlockHeader) error {
 	if header.Height != tail.Height+1 || (tail.HashKnown() && header.PrevHash != tail.Hash) {
 		return errors.Join(ErrBlockIndexerFatal, fmt.Errorf("%w: block %s (parent %s) after %s",
 			ErrNotContiguous, header.Point(), header.PrevHash, tail))
+	}
+
+	if bi.config.StartHash != "" && header.Height == bi.config.StartHeight &&
+		header.Hash.String() != bi.config.StartHash {
+		return fatal("block %d of the node is %s, the configured start hash is %s",
+			header.Height, header.Hash, bi.config.StartHash)
 	}
 
 	return nil
@@ -311,7 +367,8 @@ func (bi *BlockIndexer) confirm(header BlockHeader, retriever BlockRetriever) (*
 
 	update := bi.buildUpdate(header, allTxs)
 
-	if err := bi.db.ApplyConfirmedBlock(update); err != nil {
+	relevant, err := bi.db.ApplyConfirmedBlock(update)
+	if err != nil {
 		if errors.Is(err, ErrNotContiguous) {
 			return nil, nil, errors.Join(ErrBlockIndexerFatal, err)
 		}
@@ -319,51 +376,32 @@ func (bi *BlockIndexer) confirm(header BlockHeader, retriever BlockRetriever) (*
 		return nil, nil, fmt.Errorf("store block %s: %w", header.Point(), err)
 	}
 
-	return update.Block, update.Txs, nil
+	return update.Block, relevant, nil
 }
 
-// buildUpdate picks out of the transactions of a block those that touch an address of interest
-// (an output pays one, or an input spends an output that paid one) and the UTXO changes.
+// buildUpdate lists the outputs of the block at the addresses of interest. Outputs come from the
+// transactions, which the Merkle root commits to. Which transactions spend our outputs is left to
+// the database, which knows its own UTXO set: the prevout scripts the node reports are not used.
 func (bi *BlockIndexer) buildUpdate(header BlockHeader, allTxs []*Tx) *ConfirmedBlockUpdate {
 	update := &ConfirmedBlockUpdate{
 		Block: &Block{
 			Height: header.Height, Hash: header.Hash, PrevHash: header.PrevHash, Time: header.Time,
 			TxCount: uint32(len(allTxs)), //nolint:gosec // block sizes fit uint32
-			TxIDs:   []Hash{},
 		},
+		Txs: allTxs,
 	}
 
 	for _, tx := range allTxs {
-		relevant := false
-
-		for _, in := range tx.Inputs {
-			if in.Prevout != nil && bi.isOfInterest(in.Prevout.PkScript) {
-				relevant = true
-
-				update.Spent = append(update.Spent, Spend{
-					Outpoint: Outpoint{TxID: in.TxID, Vout: in.Vout},
-					By:       tx.TxID,
-				})
-			}
-		}
-
 		for vout, out := range tx.Outputs {
 			if !bi.isOfInterest(out.PkScript) {
 				continue
 			}
-
-			relevant = true
 
 			update.Created = append(update.Created, &UTXO{
 				TxID: tx.TxID, Vout: uint32(vout),
 				Value: out.Value, PkScript: out.PkScript, Address: out.Address,
 				Height: header.Height, Coinbase: tx.Coinbase,
 			})
-		}
-
-		if relevant {
-			update.Txs = append(update.Txs, tx)
-			update.Block.TxIDs = append(update.Block.TxIDs, tx.TxID)
 		}
 	}
 

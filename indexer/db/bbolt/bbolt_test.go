@@ -5,6 +5,7 @@ import (
 	"testing"
 
 	"github.com/stretchr/testify/require"
+	bolt "go.etcd.io/bbolt"
 
 	"github.com/Ethernal-Tech/bitcoin-infrastructure/indexer"
 	indexerbbolt "github.com/Ethernal-Tech/bitcoin-infrastructure/indexer/db/bbolt"
@@ -27,24 +28,30 @@ func openDB(t *testing.T, path string) *indexerbbolt.BBoltDatabase {
 // pays a UTXO at the address of interest and spends spends.
 func update(height int64, spends ...indexer.Outpoint) *indexer.ConfirmedBlockUpdate {
 	txid := h(byte(100 + height))
-	block := &indexer.Block{
-		Height: height, Hash: h(byte(height + 1)), PrevHash: h(byte(height)), TxCount: 2, TxIDs: []indexer.Hash{txid},
-	}
+	block := &indexer.Block{Height: height, Hash: h(byte(height + 1)), PrevHash: h(byte(height)), TxCount: 2}
 
 	tx := &indexer.Tx{TxID: txid, Height: height, BlockHash: block.Hash, Index: 1, Fee: 7}
-	up := &indexer.ConfirmedBlockUpdate{
+	for _, op := range spends {
+		tx.Inputs = append(tx.Inputs, indexer.TxInput{TxID: op.TxID, Vout: op.Vout})
+	}
+
+	return &indexer.ConfirmedBlockUpdate{
 		Block: block,
-		Txs:   []*indexer.Tx{tx},
+		// A transaction that has nothing to do with us comes first.
+		Txs: []*indexer.Tx{{TxID: h(byte(200 + height)), Height: height, BlockHash: block.Hash, Coinbase: true}, tx},
 		Created: []*indexer.UTXO{{
 			TxID: txid, Vout: 0, Value: 1000 * (height + 1), PkScript: indexer.HexBytes{0x51}, Address: "addr", Height: height,
 		}},
 	}
+}
 
-	for _, op := range spends {
-		up.Spent = append(up.Spent, indexer.Spend{Outpoint: op, By: txid})
-	}
+func applyOK(t *testing.T, db *indexerbbolt.BBoltDatabase, up *indexer.ConfirmedBlockUpdate) []*indexer.Tx {
+	t.Helper()
 
-	return up
+	txs, err := db.ApplyConfirmedBlock(up)
+	require.NoError(t, err)
+
+	return txs
 }
 
 func withParent(u *indexer.ConfirmedBlockUpdate, parent indexer.Hash) *indexer.ConfirmedBlockUpdate {
@@ -64,9 +71,9 @@ func fill(t *testing.T, db *indexerbbolt.BBoltDatabase, first, last int64) {
 
 	for height := first; height <= last; height++ {
 		if height == first {
-			require.NoError(t, db.ApplyConfirmedBlock(update(height)))
+			applyOK(t, db, update(height))
 		} else {
-			require.NoError(t, db.ApplyConfirmedBlock(update(height, outpointOf(height-1))))
+			applyOK(t, db, update(height, outpointOf(height-1)))
 		}
 	}
 }
@@ -173,7 +180,7 @@ func TestDatabase_UTXOsSortedByTxidThenVout(t *testing.T) {
 		}
 	}
 
-	require.NoError(t, db.ApplyConfirmedBlock(up))
+	applyOK(t, db, up)
 
 	utxos, err := db.GetUTXOs(1)
 	require.NoError(t, err)
@@ -192,7 +199,7 @@ func TestDatabase_SpendInTheBlockThatCreatesTheOutput(t *testing.T) {
 	db := openDB(t, filepath.Join(t.TempDir(), "db"))
 
 	up := update(1, outpointOf(1)) // spends the output it creates
-	require.NoError(t, db.ApplyConfirmedBlock(up))
+	applyOK(t, db, up)
 
 	utxos, err := db.GetUTXOs(1)
 	require.NoError(t, err)
@@ -210,7 +217,8 @@ func TestDatabase_ApplyRejectsABlockThatDoesNotExtendTheStore(t *testing.T) {
 		"repeat":      update(3),
 		"wrong child": withParent(update(4), h(77)),
 	} {
-		require.ErrorIs(t, db.ApplyConfirmedBlock(bad), indexer.ErrNotContiguous, name)
+		_, err := db.ApplyConfirmedBlock(bad)
+		require.ErrorIs(t, err, indexer.ErrNotContiguous, name)
 	}
 
 	point, err := db.GetLatestConfirmedPoint()
@@ -253,14 +261,213 @@ func TestDatabase_Outbox(t *testing.T) {
 	_, err = db.GetTx(all[0].TxID)
 	require.NoError(t, err)
 
-	// A tx that is not stored, or stored elsewhere, cannot be marked.
+	// A tx that is not stored is reported, and the rest of the batch is still marked.
 	stranger := *all[3]
 	stranger.TxID = h(250)
-	require.ErrorIs(t, db.MarkConfirmedTxsProcessed([]*indexer.Tx{&stranger}), indexer.ErrNotFound)
+	err = db.MarkConfirmedTxsProcessed([]*indexer.Tx{&stranger, all[2]})
+	require.ErrorIs(t, err, indexer.ErrNotFound)
 
+	rest, err = db.GetUnprocessedConfirmedTxs(0)
+	require.NoError(t, err)
+	require.Equal(t, all[3:], rest, "the known tx of the batch was marked despite the unknown one")
+
+	// A tx is found by its txid, wherever it sits now.
 	moved := *all[3]
 	moved.Height = 99
-	require.ErrorIs(t, db.MarkConfirmedTxsProcessed([]*indexer.Tx{&moved}), indexer.ErrNotFound)
+	require.NoError(t, db.MarkConfirmedTxsProcessed([]*indexer.Tx{&moved}))
+}
+
+func TestDatabase_MarkProcessedRemembersTxsRevertedMeanwhile(t *testing.T) {
+	t.Parallel()
+
+	db := openDB(t, filepath.Join(t.TempDir(), "db"))
+	fill(t, db, 1, 4)
+
+	batch, err := db.GetUnprocessedConfirmedTxs(0) // the consumer reads heights 1..4
+	require.NoError(t, err)
+
+	// A deep reorg removes heights 3 and 4 before the consumer reports back.
+	require.NoError(t, db.RevertTo(indexer.BlockPoint{Height: 2, Hash: h(3)}))
+
+	require.NoError(t, db.MarkConfirmedTxsProcessed(batch), "a reverted tx must not fail the batch")
+
+	// The ones still confirmed are processed.
+	left, err := db.GetUnprocessedConfirmedTxs(0)
+	require.NoError(t, err)
+	require.Empty(t, left)
+
+	// The reverted ones come back on the new chain: already acted on, so not offered again, and
+	// the record of the revert is gone once they confirm again.
+	next := update(3, outpointOf(2))
+	next.Block.Hash = h(33)
+	applyOK(t, db, next)
+
+	left, err = db.GetUnprocessedConfirmedTxs(0)
+	require.NoError(t, err)
+	require.Empty(t, left, "credited once")
+
+	reverted, err := db.GetRevertedTxs()
+	require.NoError(t, err)
+	require.Len(t, reverted, 1, "only height 4 is still reverted")
+	require.Equal(t, h(104), reverted[0].TxID)
+	require.True(t, reverted[0].Processed)
+}
+
+func TestDatabase_SpendsAreFoundInOwnUTXOsNotInReportedPrevouts(t *testing.T) {
+	t.Parallel()
+
+	db := openDB(t, filepath.Join(t.TempDir(), "db"))
+	applyOK(t, db, update(1))
+
+	// A tx spends our output while its input carries a foreign prevout, and one claims to spend
+	// an output of ours (by script) that is not in our set.
+	up := update(2)
+	up.Txs[1].Inputs = []indexer.TxInput{
+		{TxID: outpointOf(1).TxID, Vout: 0, Prevout: &indexer.TxOutput{PkScript: indexer.HexBytes{0x99}}},
+	}
+	up.Created = nil
+
+	relevant := applyOK(t, db, up)
+	require.Len(t, relevant, 1)
+	require.Equal(t, up.Txs[1].TxID, relevant[0].TxID)
+
+	utxos, err := db.GetUTXOs(2)
+	require.NoError(t, err)
+	require.Empty(t, utxos, "the output is spent whatever the node says its script was")
+
+	liar := update(3)
+	liar.Created = nil
+	liar.Txs[1].Inputs = []indexer.TxInput{
+		{TxID: h(77), Vout: 0, Prevout: &indexer.TxOutput{PkScript: indexer.HexBytes{0x51}, Address: "addr"}},
+	}
+
+	require.Empty(t, applyOK(t, db, liar), "a prevout script that claims to be ours does not make the tx relevant")
+}
+
+func TestDatabase_LiveBucketHoldsOnlyUnspentOutputs(t *testing.T) {
+	t.Parallel()
+
+	path := filepath.Join(t.TempDir(), "db")
+	db, err := indexerbbolt.NewDatabase(path)
+	require.NoError(t, err)
+
+	fill(t, db, 1, 6) // each block spends the output of the one before
+
+	// created at 2, spent at 3: present as of 2 only; the history is queried, the live set is not.
+	for height, want := range map[int64]int{1: 1, 2: 1, 3: 1, 6: 1} {
+		utxos, err := db.GetUTXOs(height)
+		require.NoError(t, err)
+		require.Len(t, utxos, want, "as of %d", height)
+		require.Equal(t, outpointOf(height), utxos[0].Outpoint())
+	}
+
+	require.NoError(t, db.Close())
+
+	raw, err := bolt.Open(path, 0o600, nil)
+	require.NoError(t, err)
+
+	defer raw.Close()
+
+	require.NoError(t, raw.View(func(tx *bolt.Tx) error {
+		require.Equal(t, 1, tx.Bucket([]byte("UTXOs")).Stats().KeyN, "the live set holds only the unspent output")
+		require.Equal(t, 5, tx.Bucket([]byte("SpentUTXOs")).Stats().KeyN, "spent outputs are in the history")
+
+		return nil
+	}))
+}
+
+func TestDatabase_CreateAndSpendAcrossHeightsThenRevert(t *testing.T) {
+	t.Parallel()
+
+	db := openDB(t, filepath.Join(t.TempDir(), "db"))
+
+	applyOK(t, db, update(1))
+	applyOK(t, db, update(2, outpointOf(1)))                // spends 1, creates 2
+	applyOK(t, db, update(3))                               // creates 3
+	applyOK(t, db, update(4, outpointOf(2), outpointOf(3))) // spends 2 and 3, creates 4
+
+	ops := func(height int64) []indexer.Outpoint {
+		utxos, err := db.GetUTXOs(height)
+		require.NoError(t, err)
+
+		out := make([]indexer.Outpoint, len(utxos))
+		for i, u := range utxos {
+			out[i] = u.Outpoint()
+		}
+
+		return out
+	}
+
+	require.Equal(t, []indexer.Outpoint{outpointOf(1)}, ops(1))
+	require.ElementsMatch(t, []indexer.Outpoint{outpointOf(2)}, ops(2))
+	require.ElementsMatch(t, []indexer.Outpoint{outpointOf(2), outpointOf(3)}, ops(3))
+	require.Equal(t, []indexer.Outpoint{outpointOf(4)}, ops(4))
+
+	// Revert to 2: the output of 3 and 4 are gone, the output of 2 (spent at 4) is live again.
+	require.NoError(t, db.RevertTo(indexer.BlockPoint{Height: 2, Hash: h(3)}))
+	require.Equal(t, []indexer.Outpoint{outpointOf(2)}, ops(2))
+
+	// Revert to 1: the output of 1 (spent at 2) is live again.
+	require.NoError(t, db.RevertTo(indexer.BlockPoint{Height: 1, Hash: h(2)}))
+	require.Equal(t, []indexer.Outpoint{outpointOf(1)}, ops(1))
+
+	// And the next block can spend it again.
+	next := update(2, outpointOf(1))
+	next.Block.Hash = h(22)
+	applyOK(t, db, next)
+	require.Equal(t, []indexer.Outpoint{outpointOf(2)}, ops(2))
+}
+
+func TestDatabase_FailureInTheMiddleOfABlockStoresNothing(t *testing.T) {
+	t.Parallel()
+
+	path := filepath.Join(t.TempDir(), "db")
+	db, err := indexerbbolt.NewDatabase(path)
+	require.NoError(t, err)
+
+	fill(t, db, 1, 2)
+	require.NoError(t, db.Close())
+
+	// Corrupt the record of a reverted tx that block 3 would store: its write fails after the
+	// block's outputs and spends were already applied in the transaction.
+	raw, err := bolt.Open(path, 0o600, nil)
+	require.NoError(t, err)
+
+	txid := h(103)
+	key := make([]byte, 32)
+
+	for i := range key {
+		key[i] = txid[31-i]
+	}
+
+	require.NoError(t, raw.Update(func(tx *bolt.Tx) error {
+		return tx.Bucket([]byte("RevertedTxs")).Put(key, []byte("{not json"))
+	}))
+	require.NoError(t, raw.Close())
+
+	db = openDB(t, path)
+
+	_, err = db.ApplyConfirmedBlock(update(3, outpointOf(2)))
+	require.Error(t, err)
+
+	point, err := db.GetLatestConfirmedPoint()
+	require.NoError(t, err)
+	require.EqualValues(t, 2, point.Height)
+
+	utxos, err := db.GetUTXOs(2)
+	require.NoError(t, err)
+	require.Len(t, utxos, 1)
+	require.Equal(t, outpointOf(2), utxos[0].Outpoint(), "the spend of block 3 was rolled back")
+
+	outbox, err := db.GetUnprocessedConfirmedTxs(0)
+	require.NoError(t, err)
+	require.Len(t, outbox, 2)
+
+	_, err = db.GetConfirmedBlockByHeight(3)
+	require.ErrorIs(t, err, indexer.ErrNotFound)
+
+	_, err = db.GetTx(txid)
+	require.ErrorIs(t, err, indexer.ErrNotFound)
 }
 
 func TestDatabase_RevertTo(t *testing.T) {
@@ -321,7 +528,7 @@ func TestDatabase_RevertTo(t *testing.T) {
 	// The store accepts the next block on the new branch and the outbox holds no ghosts.
 	next := update(6) // does not spend the output of block 5 any more
 	next.Block.Hash = h(66)
-	require.NoError(t, db.ApplyConfirmedBlock(next))
+	applyOK(t, db, next)
 
 	utxos, err = db.GetUTXOs(6)
 	require.NoError(t, err)
@@ -334,7 +541,7 @@ func TestDatabase_RevertTo(t *testing.T) {
 	// Tx 107 had not been processed: on the new branch it is offered like any new one.
 	again := update(7, outpointOf(6))
 	again.Block.PrevHash = h(66)
-	require.NoError(t, db.ApplyConfirmedBlock(again))
+	applyOK(t, db, again)
 
 	outbox, err = db.GetUnprocessedConfirmedTxs(0)
 	require.NoError(t, err)
@@ -359,7 +566,7 @@ func TestDatabase_RevertToTheParentOfTheFirstBlockEmptiesTheStore(t *testing.T) 
 	require.Empty(t, out)
 
 	// Any block can start the store again.
-	require.NoError(t, db.ApplyConfirmedBlock(update(3)))
+	applyOK(t, db, update(3))
 }
 
 func TestDatabase_CheckMeta(t *testing.T) {
