@@ -68,9 +68,20 @@ type BatchParams struct {
 	CancelFeeMultiplierPct int64
 	// CancelAfterBlocks is DefaultCancelAfterBlocks (6) when zero.
 	CancelAfterBlocks uint32
-	// MaxFeeUtxoCount is the most fee inputs a batch may have; 1 when zero. More than one is
-	// used only when the first cannot pay the batch and its cancel.
+	// MaxFeeUtxoCount is the most fee inputs taken from FeeUtxos; 1 when zero. More than one is
+	// used only when the first cannot pay the batch and its cancel. RequiredFeeInputs are counted
+	// separately: the effective limit on fee inputs is len(RequiredFeeInputs) + MaxFeeUtxoCount,
+	// so a top-up can always join a required input even when MaxFeeUtxoCount is 1.
 	MaxFeeUtxoCount int
+	// RequiredFeeInputs are fee-address UTXOs the batch (and so its cancel) always spends, in
+	// every version of it, whatever their value. Spending a common input makes all versions of
+	// one batch conflict, so at most one of them can confirm (the batcher passes the fee change
+	// of the transaction that settled the previous batch). They are not part of FeeUtxos: an
+	// outpoint listed in both is ErrDuplicateUtxo. The builder cannot see the script of a UTXO:
+	// that they are fee-address UTXOs is the caller's guarantee, like it is for FeeUtxos. FeeUtxos
+	// fill the remaining slots, largest value first, ties by outpoint, only while the fee pool
+	// cannot pay the batch and its cancel; the required inputs alone are tried first.
+	RequiredFeeInputs []provider.Utxo
 	// MinBridgingInputs asks the coin selection to pad the batch with further bridging UTXOs
 	// up to this many inputs (consolidation), as far as the input limit allows. 0 for none.
 	// Padding is best effort: when it makes the fee pool insufficient the batch is built
@@ -104,7 +115,7 @@ type config struct {
 	batchWU, feeWU int // weight of one bridging and one fee input
 }
 
-func (p BatchParams) normalize() (*config, error) {
+func (p BatchParams) normalize(needReceivers bool) (*config, error) {
 	c := &config{BatchParams: p}
 
 	c.MinRelayFee = cmp.Or(c.MinRelayFee, DefaultMinRelayFee)
@@ -134,9 +145,12 @@ func (p BatchParams) normalize() (*config, error) {
 	case c.MaxFeeUtxoCount < 1 || c.MaxFeeUtxoCount > wallet.MaxWitnessSignatures/2:
 		return nil, fmt.Errorf("%w: at most %d fee inputs are supported, got %d",
 			ErrInvalidParams, wallet.MaxWitnessSignatures/2, c.MaxFeeUtxoCount)
+	case len(c.RequiredFeeInputs)+c.MaxFeeUtxoCount > wallet.MaxWitnessSignatures/2:
+		return nil, fmt.Errorf("%w: %d required and up to %d further fee inputs exceed the %d the witness allows",
+			ErrInvalidParams, len(c.RequiredFeeInputs), c.MaxFeeUtxoCount, wallet.MaxWitnessSignatures/2)
 	case c.MinBridgingInputs < 0:
 		return nil, fmt.Errorf("%w: negative minimum of bridging inputs", ErrInvalidParams)
-	case len(c.Receivers) == 0:
+	case needReceivers && len(c.Receivers) == 0:
 		return nil, fmt.Errorf("%w: no receivers", ErrInvalidParams)
 	case uint64(c.Height) > maxLockTime || uint64(c.SigningHeight)+uint64(c.CancelAfterBlocks) > maxLockTime:
 		return nil, fmt.Errorf("%w: heights %d and %d+%d are not block heights",
@@ -214,14 +228,15 @@ func receiverBudget(bridgeWU, feeWU, outputs int) int {
 // ceil(vsize x base rate x multiplier) with the exact vsize of the signed transaction, and at
 // least MinRelayFee.
 //
-// Fee inputs are added one at a time (up to MaxFeeUtxoCount, largest first) until the fee pool
-// pays b and cancel_b; if they never do, the error wraps ErrFeePoolInsufficient. Other errors
+// The required fee inputs (RequiredFeeInputs) are always spent; further fee inputs are added one
+// at a time (up to MaxFeeUtxoCount, largest first) until the fee pool pays b and cancel_b; if they
+// never do, the error wraps ErrFeePoolInsufficient. Other errors
 // wrap ErrNonStandardScript, ErrDustOutput, ErrInsufficientFunds, ErrTooManyInputs,
 // ErrTooManyOutputs, ErrBridgingChangeDust, ErrDuplicateUtxo or ErrInvalidParams.
 // ErrBridgingChangeDust is not transient: retrying the same request set gives the same error.
 // The batcher must change the set (defer or split requests) or wait for new bridging UTXOs.
 func BuildBatch(p BatchParams) (*wallet.Batch, error) {
-	cfg, err := p.normalize()
+	cfg, err := p.normalize(true)
 	if err != nil {
 		return nil, err
 	}
@@ -255,7 +270,7 @@ func (cfg *config) build() (*wallet.Batch, error) {
 		}
 	}
 
-	bridging, reserved, fees, err := prepareUtxos(cfg.BatchParams)
+	bridging, reserved, required, fees, err := prepareUtxos(cfg.BatchParams)
 	if err != nil {
 		return nil, err
 	}
@@ -292,7 +307,14 @@ func (cfg *config) build() (*wallet.Batch, error) {
 
 	var poolErr error
 
-	for nFee := 1; nFee <= cfg.MaxFeeUtxoCount && nFee <= len(fees); nFee++ {
+	// with required inputs those alone are tried first; without, at least one fee input is needed
+	for extra := 0; extra <= cfg.MaxFeeUtxoCount && extra <= len(fees); extra++ {
+		if len(required) == 0 && extra == 0 {
+			continue
+		}
+
+		nFee := len(required) + extra
+
 		// the fee inputs take their share of the TRUC budget before the bridging inputs
 		limit := min(maxInputs(outputVSize, len(receivers)+4, nFee*cfg.feeWU, cfg.batchWU), wallet.MaxWitnessSignatures)
 
@@ -317,7 +339,7 @@ func (cfg *config) build() (*wallet.Batch, error) {
 			return nil, err
 		}
 
-		batch, err := cfg.assemble(receivers, selected, fees[:nFee], feeReceivers)
+		batch, err := cfg.assemble(receivers, selected, append(slices.Clone(required), fees[:extra]...), feeReceivers)
 		if err == nil {
 			return batch, nil
 		}
@@ -402,24 +424,25 @@ func (cfg *config) aggregateReceivers() ([]Receiver, error) {
 	return out, nil
 }
 
-// prepareUtxos validates and sorts the three UTXO lists and refuses an outpoint that appears
+// prepareUtxos validates and sorts the four UTXO lists and refuses an outpoint that appears
 // twice anywhere. The fee list comes back largest value first (outpoint breaks ties), so that
 // the fewest fee inputs pay the batch; the others by outpoint.
-func prepareUtxos(p BatchParams) (bridging, reserved, fees []provider.Utxo, err error) {
+func prepareUtxos(p BatchParams) (bridging, reserved, required, fees []provider.Utxo, err error) {
 	bridging = slices.Clone(p.BridgingUtxos)
 	reserved = slices.Clone(p.ReservedBridgingInputs)
+	required = slices.Clone(p.RequiredFeeInputs)
 	fees = slices.Clone(p.FeeUtxos)
 
-	all := make([]wire.OutPoint, 0, len(bridging)+len(reserved)+len(fees))
+	all := make([]wire.OutPoint, 0, len(bridging)+len(reserved)+len(required)+len(fees))
 
-	for _, list := range [][]provider.Utxo{bridging, reserved, fees} {
+	for _, list := range [][]provider.Utxo{bridging, reserved, required, fees} {
 		for _, u := range list {
 			if u.Value < 1 || u.Value > maxSatoshi {
-				return nil, nil, nil, fmt.Errorf("%w: UTXO %s has value %d", ErrInvalidParams, u.OutPoint, u.Value)
+				return nil, nil, nil, nil, fmt.Errorf("%w: UTXO %s has value %d", ErrInvalidParams, u.OutPoint, u.Value)
 			}
 
 			if !u.Confirmed {
-				return nil, nil, nil, fmt.Errorf("%w: UTXO %s is not confirmed", ErrInvalidParams, u.OutPoint)
+				return nil, nil, nil, nil, fmt.Errorf("%w: UTXO %s is not confirmed", ErrInvalidParams, u.OutPoint)
 			}
 
 			all = append(all, u.OutPoint)
@@ -430,7 +453,7 @@ func prepareUtxos(p BatchParams) (bridging, reserved, fees []provider.Utxo, err 
 
 	for i := 1; i < len(all); i++ {
 		if all[i] == all[i-1] {
-			return nil, nil, nil, fmt.Errorf("%w: %s", ErrDuplicateUtxo, all[i])
+			return nil, nil, nil, nil, fmt.Errorf("%w: %s", ErrDuplicateUtxo, all[i])
 		}
 	}
 
@@ -438,6 +461,7 @@ func prepareUtxos(p BatchParams) (bridging, reserved, fees []provider.Utxo, err 
 
 	slices.SortFunc(bridging, byOutPoint)
 	slices.SortFunc(reserved, byOutPoint)
+	slices.SortFunc(required, byOutPoint)
 	slices.SortFunc(fees, func(a, b provider.Utxo) int {
 		if c := cmp.Compare(b.Value, a.Value); c != 0 {
 			return c
@@ -446,7 +470,7 @@ func prepareUtxos(p BatchParams) (bridging, reserved, fees []provider.Utxo, err 
 		return byOutPoint(a, b)
 	})
 
-	return bridging, reserved, fees, nil
+	return bridging, reserved, required, fees, nil
 }
 
 // assemble builds b and cancel_b for one choice of inputs.
