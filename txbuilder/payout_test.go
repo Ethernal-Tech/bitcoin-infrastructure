@@ -710,7 +710,7 @@ func TestBuildBatchTooManyOutputs(t *testing.T) {
 		script := p2tr(0x01)
 		script[2], script[3] = byte(i), byte(i>>8)
 
-		p.Receivers = append(p.Receivers, txbuilder.Receiver{PkScript: script, Amount: 1_000})
+		p.Receivers = append(p.Receivers, txbuilder.Receiver{PkScript: script, Amount: 400})
 	}
 
 	_, err := txbuilder.BuildBatch(p)
@@ -939,4 +939,66 @@ func referenceScripts(t *testing.T, n int) (bridge, fee *wallet.MultiATaprootScr
 	require.NoError(t, err)
 
 	return bridge, fee
+}
+
+// TestBuildBatchAtTheInputCapWithManyOutputs: from 253 outputs the output count takes three
+// bytes, and the input cap must budget for it, or a batch at the cap can exceed 10,000 vB. Each
+// P2SH receiver (32 vB) in place of a P2WPKH one (31 vB) moves the cap's slack by 4 WU, so
+// the sweep reaches every residue and every batch is filled to its cap.
+func TestBuildBatchAtTheInputCapWithManyOutputs(t *testing.T) {
+	t.Parallel()
+
+	const receivers = 250 // plus the two changes, the anchor and the tag: 254 outputs
+
+	for _, n := range []int{4, 7} {
+		_, bridge, fee := testValidators(t, n)
+
+		var atCap int
+
+		for sh := range 60 {
+			for extra := int64(0); ; extra += 20_000 {
+				p := payoutParams(t)
+				p.Bridge, p.Fee = bridge, fee
+				p.FeeReceivers = nil
+				p.BridgingUtxos = testUtxos("bridge", 80, 20_000)
+				p.FeeUtxos = testUtxos("fee", 1, 500_000_000)
+				p.BaseFeeRate = 1_000
+				p.Receivers = nil
+
+				for i := range receivers {
+					script := p2wpkh(0)
+
+					switch {
+					case i < 12: // a coarse offset of 12 x 12 vB brings the cap in reach of the sweep
+						script = p2wsh(0)
+					case i < 12+sh:
+						script = p2sh(0)
+					}
+
+					script[4], script[5] = byte(i>>8), byte(i)
+					p.Receivers = append(p.Receivers, txbuilder.Receiver{PkScript: script, Amount: 560})
+				}
+
+				p.Receivers[0].Amount += extra + 10_000 // leaves 10,000 sat of bridging change, so the output count is real
+
+				batch, err := txbuilder.BuildBatch(p)
+				if err != nil {
+					require.ErrorIs(t, err, txbuilder.ErrTooManyInputs, "n=%d sh=%d: %v", n, sh, err)
+
+					atCap++
+
+					break
+				}
+
+				require.NoError(t, batch.Validate(), "n=%d sh=%d extra=%d", n, sh, extra)
+
+				vsize, cancelVSize, err := batch.SignedVSize()
+				require.NoError(t, err)
+				require.LessOrEqual(t, vsize, 10_000, "n=%d sh=%d extra=%d", n, sh, extra)
+				require.LessOrEqual(t, cancelVSize, 10_000)
+			}
+		}
+
+		require.Positive(t, atCap, "n=%d", n)
+	}
 }

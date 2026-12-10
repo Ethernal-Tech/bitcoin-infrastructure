@@ -58,6 +58,8 @@ var (
 	// ErrBridgingChangeDust means the bridging side cannot pay the receivers without leaving a
 	// remainder below dust: the bridging address must lose exactly what the receivers and the
 	// fee receivers add up to, so such a remainder can neither be an output nor go to the fee.
+	// It is not transient: the same request set fails again. The batcher must change the set
+	// (defer or split requests) or wait for new bridging UTXOs; it must not retry as is.
 	ErrBridgingChangeDust = errors.New("bridging remainder below dust")
 	// ErrFeeTooHigh means a boost would pay more than the cap the caller set (ChildParams.MaxFee).
 	ErrFeeTooHigh = errors.New("fee above the maximum")

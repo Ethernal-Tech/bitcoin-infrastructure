@@ -13,7 +13,9 @@
 //
 //   - BuildBatch builds the payout batch b and its pre-signed cancel_b as one wallet.Batch: both
 //     version 3 (TRUC), each with a pay-to-anchor output and a SKYB / SKYC tag, b with the
-//     receivers aggregated per script, bridging change (never a remainder below dust) and one
+//     receivers aggregated per script, bridging change (never a remainder below dust: the error
+//     ErrBridgingChangeDust is not transient, so the batcher changes the request set or waits
+//     for new UTXOs) and one
 //     fee change. The network fee is
 //     ceil(exact signed vsize x base rate x 1.20) and comes only from the fee inputs, which
 //     are added up to MaxFeeUtxoCount until they pay for b and cancel_b (ErrFeePoolInsufficient

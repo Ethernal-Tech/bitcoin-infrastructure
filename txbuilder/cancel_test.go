@@ -183,7 +183,7 @@ func TestBuildCancelLockTime(t *testing.T) {
 		signing, after uint32
 		want           uint32
 	}{
-		{880_002, 0, 880_008}, {880_002, 6, 880_008}, {880_002, 1, 880_003}, {0, 6, 6}, {100, 144, 244},
+		{880_002, 0, 880_008}, {880_002, 6, 880_008}, {880_002, 1, 880_003}, {880_000, 6, 880_006}, {880_100, 144, 880_244},
 	} {
 		cancel, err := txbuilder.BuildCancel(batch, txbuilder.CancelParams{
 			BatchID: 1, SigningHeight: tc.signing, CancelAfterBlocks: tc.after, BaseFeeRate: 2_000,
@@ -235,7 +235,7 @@ func TestBuildCancelFeePool(t *testing.T) {
 	by.Tx.TxOut[len(by.Tx.TxOut)-3].Value = 500 - 240 - 1
 	by.Cancel = nil
 
-	_, err = txbuilder.BuildCancel(&by, txbuilder.CancelParams{BatchID: 1, SigningHeight: 1, BaseFeeRate: 1_000})
+	_, err = txbuilder.BuildCancel(&by, txbuilder.CancelParams{BatchID: 1, SigningHeight: p.SigningHeight, BaseFeeRate: 1_000})
 	require.ErrorIs(t, err, txbuilder.ErrFeePoolInsufficient)
 }
 
@@ -244,7 +244,7 @@ func TestBuildCancelRejectsInvalidInput(t *testing.T) {
 
 	p := payoutParams(t)
 	batch := mustBuild(t, p)
-	good := txbuilder.CancelParams{BatchID: 1, SigningHeight: 100, BaseFeeRate: 1_000}
+	good := txbuilder.CancelParams{BatchID: 1, SigningHeight: p.SigningHeight, BaseFeeRate: 1_000}
 
 	_, err := txbuilder.BuildCancel(nil, good)
 	require.ErrorIs(t, err, txbuilder.ErrInvalidParams)
@@ -341,4 +341,37 @@ func TestFees(t *testing.T) {
 
 	_, _, err = txbuilder.Fees(&overspendCancel)
 	require.ErrorIs(t, err, txbuilder.ErrInvalidParams)
+}
+
+// TestBuildCancelRefusesALockTimeThatDoesNotExceedTheBatch: a cancel final no later than b
+// could never be the replacement the protocol relies on.
+func TestBuildCancelRefusesALockTimeThatDoesNotExceedTheBatch(t *testing.T) {
+	t.Parallel()
+
+	p := payoutParams(t)
+	batch := mustBuild(t, p)
+
+	lock := batch.Tx.LockTime
+
+	for _, tc := range []struct {
+		signing, after uint32
+		ok             bool
+	}{
+		{100, 0, false},      // far below
+		{lock - 6, 0, false}, // equal, default 6 blocks
+		{lock - 5, 0, true},  // one above
+		{lock - 1, 1, false}, // equal, explicit 1 block
+		{lock, 1, true},      // one above
+	} {
+		_, err := txbuilder.BuildCancel(batch, txbuilder.CancelParams{
+			BatchID: 1, SigningHeight: tc.signing, CancelAfterBlocks: tc.after, BaseFeeRate: 1_000,
+		})
+		if tc.ok {
+			require.NoError(t, err)
+
+			continue
+		}
+
+		require.ErrorIs(t, err, txbuilder.ErrInvalidParams, "signing %d after %d", tc.signing, tc.after)
+	}
 }

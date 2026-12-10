@@ -38,7 +38,8 @@ type CancelParams struct {
 //
 // The fee is max(ceil(multiplier x base rate x vsize), ceil(min relay fee x vsize), fee(b) +
 // ceil(incremental x vsize)), the last term being what Bitcoin Core requires of a replacement of
-// b (BIP125 rules 3 and 4). A batch that does not pass Validate is refused (ErrInvalidParams).
+// b (BIP125 rules 3 and 4). The lock time must exceed the one of b, and a batch that does not
+// pass Validate is refused (both ErrInvalidParams).
 // fee(b) is read from b itself. The error wraps ErrFeePoolInsufficient when b's fee inputs
 // cannot pay it, the anchor and a fee change at or above dust.
 func BuildCancel(b *wallet.Batch, p CancelParams) (*wire.MsgTx, error) {
@@ -70,6 +71,12 @@ func BuildCancel(b *wallet.Batch, p CancelParams) (*wire.MsgTx, error) {
 
 	if err := base.Validate(); err != nil {
 		return nil, fmt.Errorf("%w: %w", ErrInvalidParams, err)
+	}
+
+	// cancel_b must not become final before b's own lock time, or it could never replace b
+	if uint64(p.SigningHeight)+uint64(p.CancelAfterBlocks) <= uint64(b.Tx.LockTime) {
+		return nil, fmt.Errorf("%w: cancel lock time %d+%d does not exceed the lock time %d of the batch",
+			ErrInvalidParams, p.SigningHeight, p.CancelAfterBlocks, b.Tx.LockTime)
 	}
 
 	feeB, err := batchFee(&base)

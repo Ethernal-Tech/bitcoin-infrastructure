@@ -162,15 +162,20 @@ func InputWeight(script *wallet.MultiATaprootScript) int {
 //	floor((10000 - 11 - 43 x outputs - anchorVB) / perInputVB)
 //
 // where anchorVB is the anchor plus the tag (36) and perInputVB is InputWeight / 4, kept
-// fractional. The builder applies the same bound to the real outputs.
+// fractional. outputs counts every output, so a count of 253 or more adds the larger varint
+// (the figure is guidance and BuildBatch, which applies the same bound to the real outputs,
+// is the authority).
 func MaxInputsPerBatch(outputs int, script *wallet.MultiATaprootScript) int {
-	return maxInputs(outputs*p2trOutputVSize, 0, InputWeight(script))
+	return maxInputs(outputs*p2trOutputVSize, outputs, 0, InputWeight(script))
 }
 
-// maxInputs is the same bound for outputs of a known total size outputVSize and with usedWU
-// weight units already taken by other inputs, every input here weighing inputWU.
-func maxInputs(outputVSize, usedWU, inputWU int) int {
-	budgetWU := (maxPayoutVSize-payoutOverheadVSize-outputVSize-anchorVSize-tagVSize)*weightPerByte - usedWU
+// maxInputs is the same bound for outputs of a known total size outputVSize and count outputs
+// (the output count varint is larger from 253 outputs on), and with usedWU weight units already
+// taken by other inputs, every input here weighing inputWU.
+func maxInputs(outputVSize, outputs, usedWU, inputWU int) int {
+	countExtra := wire.VarIntSerializeSize(uint64(max(outputs, 0))) - 1
+	overhead := payoutOverheadVSize + countExtra + outputVSize + anchorVSize + tagVSize
+	budgetWU := (maxPayoutVSize-overhead)*weightPerByte - usedWU
 
 	return max(budgetWU/inputWU, 0)
 }
@@ -180,7 +185,9 @@ func maxInputs(outputVSize, usedWU, inputWU int) int {
 // one bridging and one fee input. Sum OutputVSize of the aggregated receivers and compare; for
 // P2TR receivers (43 vB) the cap is the budget divided by 43. The batcher splits the receivers
 // over several batches when they do not fit, which BuildBatch reports as ErrTooManyOutputs.
-// The figure assumes at most 252 outputs, as the count then takes one byte.
+// The figure assumes at most 252 outputs, as the count then takes one byte. It is approximate
+// guidance for the batcher's planning; BuildBatch is the authority and may refuse a set that
+// this figure admits (or the other way round) by a few bytes.
 func ReceiverOutputBudget(bridge, fee *wallet.MultiATaprootScript) int {
 	return receiverBudget(InputWeight(bridge), InputWeight(fee), 1)
 }
@@ -211,6 +218,8 @@ func receiverBudget(bridgeWU, feeWU, outputs int) int {
 // pays b and cancel_b; if they never do, the error wraps ErrFeePoolInsufficient. Other errors
 // wrap ErrNonStandardScript, ErrDustOutput, ErrInsufficientFunds, ErrTooManyInputs,
 // ErrTooManyOutputs, ErrBridgingChangeDust, ErrDuplicateUtxo or ErrInvalidParams.
+// ErrBridgingChangeDust is not transient: retrying the same request set gives the same error.
+// The batcher must change the set (defer or split requests) or wait for new bridging UTXOs.
 func BuildBatch(p BatchParams) (*wallet.Batch, error) {
 	cfg, err := p.normalize()
 	if err != nil {
@@ -285,7 +294,7 @@ func (cfg *config) build() (*wallet.Batch, error) {
 
 	for nFee := 1; nFee <= cfg.MaxFeeUtxoCount && nFee <= len(fees); nFee++ {
 		// the fee inputs take their share of the TRUC budget before the bridging inputs
-		limit := min(maxInputs(outputVSize, nFee*cfg.feeWU, cfg.batchWU), wallet.MaxWitnessSignatures)
+		limit := min(maxInputs(outputVSize, len(receivers)+4, nFee*cfg.feeWU, cfg.batchWU), wallet.MaxWitnessSignatures)
 
 		selected, err := selectBridging(bridging, reserved, need, limit, cfg.MinBridgingInputs, minValue)
 		if err == nil {

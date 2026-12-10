@@ -81,7 +81,10 @@ type ChildParams struct {
 	ChangeScript []byte
 	// MaxFee is the most the boost may pay, in satoshis. It is required (above zero) so that a
 	// wrong or hostile feerate estimate cannot drain a relayer UTXO into the fee: a boost that
-	// would pay more fails with ErrFeeTooHigh.
+	// would pay more fails with ErrFeeTooHigh. For the package that replaces a batch with
+	// cancel_b it must be at least ReplacedFee + IncrementalRelayFee x the package vsize (the
+	// price Bitcoin Core asks of a replacement), or the boost cannot reach the target. The
+	// relayer must alert on ErrFeeTooHigh: it means the batch is stuck until the cap is raised.
 	MaxFee int64
 	// IncrementalRelayFee is DefaultIncrementalRelayFee (sat/kvB) when zero.
 	IncrementalRelayFee int64
