@@ -10,6 +10,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/Ethernal-Tech/bitcoin-infrastructure/common"
+
 	"github.com/btcsuite/btcd/chainhash/v2"
 	"github.com/btcsuite/btcd/wire/v2"
 	"github.com/stretchr/testify/require"
@@ -58,11 +60,8 @@ type testBlock struct {
 func newTestBlock(t *testing.T, prevout any) testBlock {
 	t.Helper()
 
-	coinbase := wire.NewMsgTx(2)
-	coinbase.AddTxIn(wire.NewTxIn(wire.NewOutPoint(&chainhash.Hash{}, wire.MaxPrevOutIndex), []byte{1, 2}, nil))
-	coinbase.AddTxOut(wire.NewTxOut(5_000_000_000, []byte{0x51}))
-
 	spend := sampleTx(t, 3, 9)
+	coinbase := coinbaseWithCommitment(spend)
 	prev := hashOf(t, strings.Repeat("0b", 32))
 
 	hash, blockJSON := testHeader(t, 840_000, prev, pairMerkle(coinbase.TxHash(), spend.TxHash()), 1)
@@ -79,6 +78,38 @@ func newTestBlock(t *testing.T, prevout any) testBlock {
 	}
 
 	return testBlock{hash: hash, coinbase: coinbase, spend: spend, json: blockJSON}
+}
+
+// coinbaseWithCommitment is a coinbase with the BIP141 witness commitment to the transactions txs
+// (that follow it in the block) and an all-zero reserved value.
+func coinbaseWithCommitment(txs ...*wire.MsgTx) *wire.MsgTx {
+	wtxids := make([]chainhash.Hash, 1, 1+len(txs))
+	for _, tx := range txs {
+		wtxids = append(wtxids, tx.WitnessHash())
+	}
+
+	level := wtxids
+	for len(level) > 1 {
+		var next []chainhash.Hash
+
+		for i := 0; i < len(level); i += 2 {
+			right := level[min(i+1, len(level)-1)]
+			next = append(next, pairMerkle(level[i], right))
+		}
+
+		level = next
+	}
+
+	reserved := make([]byte, 32)
+	commitment := chainhash.DoubleHashH(append(append([]byte{}, level[0][:]...), reserved...))
+
+	coinbase := wire.NewMsgTx(2)
+	in := wire.NewTxIn(wire.NewOutPoint(&chainhash.Hash{}, wire.MaxPrevOutIndex), []byte{1, 2}, wire.TxWitness{reserved})
+	coinbase.AddTxIn(in)
+	coinbase.AddTxOut(wire.NewTxOut(5_000_000_000, []byte{0x51}))
+	coinbase.AddTxOut(wire.NewTxOut(0, append([]byte{0x6a, 0x24, 0xaa, 0x21, 0xa9, 0xed}, commitment[:]...)))
+
+	return coinbase
 }
 
 func goodPrevout(script []byte) map[string]any {
@@ -233,6 +264,49 @@ func TestBitcoindGetBlockRejectsTamperedAnswers(t *testing.T) {
 
 				return header, hash
 			}, provider.ErrInvalidResponse,
+		},
+		"tampered witness data": {
+			// the spend's witness is changed; the txid (and so the Merkle root) stays
+			func(t *testing.T, blk testBlock) (map[string]any, chainhash.Hash) {
+				t.Helper()
+
+				tampered := blk.spend.Copy()
+				tampered.TxIn[0].Witness = wire.TxWitness{{0xde, 0xad}}
+				require.Equal(t, blk.spend.TxHash(), tampered.TxHash())
+
+				blk.json["tx"].([]any)[1].(map[string]any)["hex"] = serialize(t, tampered)
+
+				return blk.json, blk.hash
+			}, provider.ErrInvalidWitnessCommitment,
+		},
+		"witness data without a commitment": {
+			func(t *testing.T, blk testBlock) (map[string]any, chainhash.Hash) {
+				t.Helper()
+
+				bare := wire.NewMsgTx(2)
+				bare.AddTxIn(wire.NewTxIn(wire.NewOutPoint(&chainhash.Hash{}, wire.MaxPrevOutIndex), []byte{1, 2}, nil))
+				bare.AddTxOut(wire.NewTxOut(5_000_000_000, []byte{0x51}))
+
+				hash, header := testHeader(t, 840_000, hashOf(t, strings.Repeat("0b", 32)),
+					pairMerkle(bare.TxHash(), blk.spend.TxHash()), 1)
+				header["nTx"] = 2
+				header["tx"] = blk.json["tx"]
+				header["tx"].([]any)[0].(map[string]any)["txid"] = bare.TxHash().String()
+				header["tx"].([]any)[0].(map[string]any)["hex"] = serialize(t, bare)
+
+				return header, hash
+			}, provider.ErrInvalidWitnessCommitment,
+		},
+		"commitment without a reserved value": {
+			func(t *testing.T, blk testBlock) (map[string]any, chainhash.Hash) {
+				t.Helper()
+
+				noReserved := blk.coinbase.Copy()
+				noReserved.TxIn[0].Witness = nil
+				blk.json["tx"].([]any)[0].(map[string]any)["hex"] = serialize(t, noReserved)
+
+				return blk.json, blk.hash
+			}, provider.ErrInvalidWitnessCommitment,
 		},
 		"fee that is not prevouts minus outputs": {
 			func(_ *testing.T, blk testBlock) (map[string]any, chainhash.Hash) {
@@ -773,5 +847,167 @@ func TestBitcoindGetBlockHeaderMainnetVectors(t *testing.T) {
 			_, err = client.GetBlockHeader(context.Background(), hashOf(t, v.hash))
 			require.ErrorIs(t, err, provider.ErrInvalidResponse)
 		})
+	}
+}
+
+// A block in which no transaction has witness data needs no commitment.
+func TestBitcoindGetBlockWithoutWitnessDataNeedsNoCommitment(t *testing.T) {
+	t.Parallel()
+
+	blk := newTestBlock(t, goodPrevout([]byte{0x51, 0x20, 1, 2, 3}))
+
+	bare := wire.NewMsgTx(2)
+	bare.AddTxIn(wire.NewTxIn(wire.NewOutPoint(&chainhash.Hash{}, wire.MaxPrevOutIndex), []byte{1, 2}, nil))
+	bare.AddTxOut(wire.NewTxOut(5_000_000_000, []byte{0x51}))
+
+	spend := blk.spend.Copy()
+	for _, in := range spend.TxIn {
+		in.Witness = nil
+	}
+
+	hash, header := testHeader(t, 840_000, hashOf(t, strings.Repeat("0b", 32)),
+		pairMerkle(bare.TxHash(), spend.TxHash()), 1)
+	header["nTx"] = 2
+	header["tx"] = blk.json["tx"]
+	header["tx"].([]any)[0].(map[string]any)["txid"] = bare.TxHash().String()
+	header["tx"].([]any)[0].(map[string]any)["hex"] = serialize(t, bare)
+	header["tx"].([]any)[1].(map[string]any)["txid"] = spend.TxHash().String()
+	header["tx"].([]any)[1].(map[string]any)["hex"] = serialize(t, spend)
+
+	node := newMockNode(t, func(rpcCall, int) rpcReply { return result(header) })
+
+	_, err := newTestBitcoind(t, node.URL).GetBlock(context.Background(), hash)
+	require.NoError(t, err)
+}
+
+// Before SegWit activated on mainnet an output that starts like a witness commitment is ordinary
+// data; from the activation height the same block is refused (the commitment is wrong).
+func TestBitcoindGetBlockWitnessCommitmentIsEnforcedFromSegwitActivation(t *testing.T) {
+	t.Parallel()
+
+	blk := newTestBlock(t, goodPrevout([]byte{0x51, 0x20, 1, 2, 3}))
+
+	lookalike := wire.NewMsgTx(2)
+	lookalike.AddTxIn(wire.NewTxIn(wire.NewOutPoint(&chainhash.Hash{}, wire.MaxPrevOutIndex), []byte{1, 2}, nil))
+	lookalike.AddTxOut(wire.NewTxOut(5_000_000_000, []byte{0x51}))
+	lookalike.AddTxOut(wire.NewTxOut(0, append([]byte{0x6a, 0x24, 0xaa, 0x21, 0xa9, 0xed}, make([]byte, 32)...)))
+
+	spend := blk.spend.Copy()
+	for _, in := range spend.TxIn {
+		in.Witness = nil
+	}
+
+	for height, wantErr := range map[int64]bool{400_000: false, 481_823: false, 481_824: true, 840_000: true} {
+		hash, header := testHeader(t, height, hashOf(t, strings.Repeat("0b", 32)),
+			pairMerkle(lookalike.TxHash(), spend.TxHash()), 1)
+		header["nTx"] = 2
+		header["tx"] = []any{
+			map[string]any{"txid": lookalike.TxHash().String(), "hex": serialize(t, lookalike)},
+			blk.json["tx"].([]any)[1],
+		}
+		header["tx"].([]any)[1] = map[string]any{
+			"txid": spend.TxHash().String(), "hex": serialize(t, spend), "fee": json.RawMessage("0.00002345"),
+			"vin": blk.json["tx"].([]any)[1].(map[string]any)["vin"],
+		}
+
+		node := newMockNode(t, func(rpcCall, int) rpcReply { return result(header) })
+
+		client, err := provider.NewBitcoindClient(provider.BitcoindConfig{
+			URL: node.URL, Retry: fastRetry, Network: common.NetworkMainnet,
+		})
+		require.NoError(t, err)
+
+		// The caller's own height decides.
+		_, err = client.GetBlockAtHeight(context.Background(), hash, height)
+		if wantErr {
+			require.ErrorIs(t, err, provider.ErrInvalidWitnessCommitment, "height %d", height)
+		} else {
+			require.NoError(t, err, "height %d", height)
+		}
+
+		// Without a height the commitment is never skipped, on any network.
+		_, err = client.GetBlock(context.Background(), hash)
+		require.ErrorIs(t, err, provider.ErrInvalidWitnessCommitment, "plain GetBlock at reported height %d", height)
+
+		// A hostile node reports a pre-activation height for a block the caller knows is later:
+		// refused as a height mismatch, the commitment is not skipped on the node's say-so.
+		if height >= 481_824 {
+			low := header["height"]
+			header["height"] = 400_000
+			_, err = client.GetBlockAtHeight(context.Background(), hash, height)
+			require.ErrorIs(t, err, provider.ErrInvalidResponse, "height %d", height)
+
+			header["height"] = low
+		}
+
+		// A node that reports another height than the caller's is refused on any height.
+		_, err = client.GetBlockAtHeight(context.Background(), hash, height+1)
+		require.ErrorIs(t, err, provider.ErrInvalidResponse, "mismatch at %d", height)
+	}
+}
+
+// The network is required and must be a supported one: an empty or unknown value would apply the
+// wrong SegWit activation rule to mainnet blocks.
+func TestBitcoindConfigRequiresASupportedNetwork(t *testing.T) {
+	t.Parallel()
+
+	for _, network := range []common.Network{"", "testnet3", "MAINNET", "dogenet"} {
+		_, err := provider.NewBitcoindClient(provider.BitcoindConfig{URL: "http://127.0.0.1:8332", Network: network})
+		require.ErrorIs(t, err, provider.ErrInvalidConfig, "network %q", network)
+	}
+
+	for _, network := range common.SupportedNetworks() {
+		_, err := provider.NewBitcoindClient(provider.BitcoindConfig{URL: "http://127.0.0.1:8332", Network: network})
+		require.NoError(t, err, "network %q", network)
+	}
+}
+
+// Before SegWit activation a block has no witness data: a provider that attaches witness stacks
+// (the txid and the Merkle root do not cover them) to change the weights is refused, while a
+// commitment-looking output without witness data stays ordinary data.
+func TestBitcoindGetBlockAtHeightRefusesWitnessDataBeforeActivation(t *testing.T) {
+	t.Parallel()
+
+	blk := newTestBlock(t, goodPrevout([]byte{0x51, 0x20, 1, 2, 3}))
+
+	lookalike := wire.NewMsgTx(2)
+	lookalike.AddTxIn(wire.NewTxIn(wire.NewOutPoint(&chainhash.Hash{}, wire.MaxPrevOutIndex), []byte{1, 2}, nil))
+	lookalike.AddTxOut(wire.NewTxOut(5_000_000_000, []byte{0x51}))
+	lookalike.AddTxOut(wire.NewTxOut(0, append([]byte{0x6a, 0x24, 0xaa, 0x21, 0xa9, 0xed}, make([]byte, 32)...)))
+
+	for name, withWitness := range map[string]bool{"no witness": false, "injected witness": true} {
+		spend := blk.spend.Copy()
+		if !withWitness {
+			for _, in := range spend.TxIn {
+				in.Witness = nil
+			}
+		} else {
+			require.NotEmpty(t, spend.TxIn[0].Witness, "the fixture carries witness data")
+		}
+
+		hash, header := testHeader(t, 400_000, hashOf(t, strings.Repeat("0b", 32)),
+			pairMerkle(lookalike.TxHash(), spend.TxHash()), 1)
+		header["nTx"] = 2
+		header["tx"] = []any{
+			map[string]any{"txid": lookalike.TxHash().String(), "hex": serialize(t, lookalike)},
+			map[string]any{
+				"txid": spend.TxHash().String(), "hex": serialize(t, spend), "fee": json.RawMessage("0.00002345"),
+				"vin": blk.json["tx"].([]any)[1].(map[string]any)["vin"],
+			},
+		}
+
+		node := newMockNode(t, func(rpcCall, int) rpcReply { return result(header) })
+
+		client, err := provider.NewBitcoindClient(provider.BitcoindConfig{
+			URL: node.URL, Retry: fastRetry, Network: common.NetworkMainnet,
+		})
+		require.NoError(t, err)
+
+		_, err = client.GetBlockAtHeight(context.Background(), hash, 400_000)
+		if withWitness {
+			require.ErrorIs(t, err, provider.ErrInvalidWitnessCommitment, name)
+		} else {
+			require.NoError(t, err, name)
+		}
 	}
 }

@@ -11,6 +11,8 @@ import (
 	"strconv"
 	"time"
 
+	"github.com/Ethernal-Tech/bitcoin-infrastructure/common"
+
 	"github.com/btcsuite/btcd/chainhash/v2"
 	"github.com/btcsuite/btcd/wire/v2"
 )
@@ -39,7 +41,8 @@ type BlockHeader struct {
 // that the transaction hashes to Txid and is part of the block (Merkle root), and that Fee is
 // what Prevouts minus the outputs of Tx come to. It cannot check that Prevouts are the outputs
 // the inputs really spend (that takes the UTXO set or the funding transactions) or the witness
-// data (not committed to by the Merkle root, only by the coinbase's witness commitment).
+// data (not committed to by the Merkle root but by the coinbase's witness commitment, which
+// GetBlock checks, so the weight is authenticated). The prevout values are the node's word.
 type BlockTx struct {
 	Tx *wire.MsgTx
 	// Txid is Tx.TxHash().
@@ -239,13 +242,34 @@ func (c *BitcoindClient) GetBlockHeader(ctx context.Context, hash chainhash.Hash
 // in it is the requested one and the 80-byte header rebuilt from version, previous hash, Merkle
 // root, time, bits and nonce hashes to it), nTx equals the number of transactions, every
 // transaction hashes to its reported txid, those txids give the header's Merkle root, and each
-// fee equals prevouts minus outputs. Not verified: the proof of work of the header, the height,
-// confirmations and nextblockhash, the values and scripts of the prevouts (they are the node's
-// word; GetBlock only keeps them consistent with the fee), and the witness data. A block that is
+// fee equals prevouts minus outputs, and the witness data (hence the weight) matches the BIP141
+// witness commitment of the coinbase (always enforced here: the height is not known to the caller;
+// use GetBlockAtHeight when the caller knows it from its own header chain). Not verified: the proof
+// of work of the header, the height, confirmations and nextblockhash, and the values and scripts of
+// the prevouts (they are the node's
+// word; GetBlock only keeps them consistent with the fee). A block that is
 // not on the best chain any more is ErrNotOnBestChain. bitcoind leaves the prevouts out when it
 // has no undo data for the block (a pruned block); GetBlock then fails with
 // ErrPrevoutsUnavailable instead of returning a block the indexer cannot use.
 func (c *BitcoindClient) GetBlock(ctx context.Context, hash chainhash.Hash) (*Block, error) {
+	return c.getBlock(ctx, hash, -1)
+}
+
+// GetBlockAtHeight is GetBlock for a caller that knows the height of the block from its own chain
+// linkage (previous hashes verified back to an anchor), not from the node. A block the node reports
+// at another height is ErrInvalidResponse. The height, not the node's answer, decides whether the
+// witness commitment applies: it is skipped only for a height below the SegWit activation of the
+// configured network. Plain GetBlock never skips it.
+func (c *BitcoindClient) GetBlockAtHeight(ctx context.Context, hash chainhash.Hash, height int64) (*Block, error) {
+	if height < 0 {
+		return nil, fmt.Errorf("getblock %s: %w: negative expected height %d", hash, ErrInvalidResponse, height)
+	}
+
+	return c.getBlock(ctx, hash, height)
+}
+
+// getBlock fetches and checks a block; expected is the caller's own height for it, or -1.
+func (c *BitcoindClient) getBlock(ctx context.Context, hash chainhash.Hash, expected int64) (*Block, error) {
 	var raw rawBlock
 	if err := c.call(ctx, "getblock", &raw, hash.String(), blockVerbosityWithPrevouts); err != nil {
 		return nil, notFoundOnCode(err, rpcCodeInvalidAddressOrKey)
@@ -258,6 +282,11 @@ func (c *BitcoindClient) GetBlock(ctx context.Context, hash chainhash.Hash) (*Bl
 
 	if header.Confirmations < 1 {
 		return nil, fmt.Errorf("getblock %s: %w", hash, ErrNotOnBestChain)
+	}
+
+	if expected >= 0 && header.Height != expected {
+		return nil, fmt.Errorf("getblock %s: %w: the node reports height %d, the caller's chain has %d",
+			hash, ErrInvalidResponse, header.Height, expected)
 	}
 
 	if header.TxCount != int64(len(raw.Tx)) {
@@ -315,7 +344,98 @@ func (c *BitcoindClient) GetBlock(ctx context.Context, hash chainhash.Hash) (*Bl
 			hash, ErrInvalidResponse, root, merkle)
 	}
 
+	if expected >= 0 && expected < segwitHeight(c.cfg.Network) {
+		// Before SegWit there is no commitment rule, and no witness data either: a provider could
+		// otherwise attach witness stacks (txid and Merkle root do not cover them) to move the weight.
+		for i := range block.Txs {
+			for _, in := range block.Txs[i].Tx.TxIn {
+				if len(in.Witness) > 0 {
+					return nil, fmt.Errorf("getblock %s: %w: transaction %d has witness data before SegWit activation",
+						hash, ErrInvalidWitnessCommitment, i)
+				}
+			}
+		}
+
+		return block, nil
+	}
+
+	if err := checkWitnessCommitment(block); err != nil {
+		return nil, fmt.Errorf("getblock %s: %w", hash, err)
+	}
+
 	return block, nil
+}
+
+// mainnetSegwitHeight is the height at which SegWit (BIP141) activated on mainnet.
+const mainnetSegwitHeight = 481_824
+
+// segwitHeight is the first height at which the witness commitment rules apply: the other networks
+// supported here started with SegWit active.
+func segwitHeight(network common.Network) int64 {
+	if network == common.NetworkMainnet {
+		return mainnetSegwitHeight
+	}
+
+	return 0
+}
+
+// witnessCommitmentHeader is the prefix of the coinbase output that holds the witness commitment
+// (BIP141): OP_RETURN, a push of 36 bytes, and the tag 0xaa21a9ed.
+var witnessCommitmentHeader = []byte{0x6a, 0x24, 0xaa, 0x21, 0xa9, 0xed}
+
+// checkWitnessCommitment authenticates the witness data of a block, and with it the weight of its
+// transactions: the coinbase commits to the Merkle root of the wtxids (the coinbase's own is
+// zero) together with its witness reserved value (BIP141). A block with a witness commitment must
+// match it; a block without one is valid only when none of its transactions has witness data. The
+// outputs the commitment protects are the node's word no more than the txids are; the prevout
+// values are not authenticated (see Block).
+func checkWitnessCommitment(block *Block) error {
+	coinbase := block.Txs[0].Tx
+
+	var commitment []byte
+
+	for _, out := range coinbase.TxOut { // the last matching output counts
+		if len(out.PkScript) >= len(witnessCommitmentHeader)+chainhash.HashSize &&
+			bytes.HasPrefix(out.PkScript, witnessCommitmentHeader) {
+			commitment = out.PkScript[len(witnessCommitmentHeader) : len(witnessCommitmentHeader)+chainhash.HashSize]
+		}
+	}
+
+	if commitment == nil {
+		for i := range block.Txs {
+			for _, in := range block.Txs[i].Tx.TxIn {
+				if len(in.Witness) > 0 {
+					return fmt.Errorf("%w: transaction %d has witness data but the block has no witness commitment",
+						ErrInvalidWitnessCommitment, i)
+				}
+			}
+		}
+
+		return nil
+	}
+
+	if len(coinbase.TxIn) != 1 || len(coinbase.TxIn[0].Witness) != 1 ||
+		len(coinbase.TxIn[0].Witness[0]) != chainhash.HashSize {
+		return fmt.Errorf("%w: the coinbase has no 32 byte witness reserved value", ErrInvalidWitnessCommitment)
+	}
+
+	wtxids := make([]chainhash.Hash, len(block.Txs))
+	for i := 1; i < len(block.Txs); i++ {
+		wtxids[i] = block.Txs[i].Tx.WitnessHash()
+	}
+
+	root, err := merkleRoot(wtxids)
+	if err != nil {
+		return fmt.Errorf("%w: %w", ErrInvalidWitnessCommitment, err)
+	}
+
+	want := chainhash.DoubleHashH(append(root[:], coinbase.TxIn[0].Witness[0]...))
+	if !bytes.Equal(want[:], commitment) {
+		return fmt.Errorf("%w: the witness data of the block does not match the commitment in its coinbase",
+			ErrInvalidWitnessCommitment)
+	}
+
+	return nil
 }
 
 // checkFee verifies the fee of a non-coinbase transaction against its prevouts: it must be what

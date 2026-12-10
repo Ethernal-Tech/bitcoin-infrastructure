@@ -28,6 +28,8 @@ var (
 	spentUTXOsBucket       = []byte("SpentUTXOs")
 	createdUTXOsBucket     = []byte("CreatedUTXOs")
 	revertedTxsBucket      = []byte("RevertedTxs")
+	confirmedFeeBucket     = []byte("ConfirmedFeeStats")
+	headFeeBucket          = []byte("HeadFeeStats")
 
 	defaultKey = []byte("default")
 	configKey  = []byte("config")
@@ -35,6 +37,7 @@ var (
 	allBuckets = [][]byte{
 		metaBucket, latestBlockPointBucket, confirmedBlocksBucket, blockHeightsBucket, txsBucket,
 		unprocessedTxsBucket, processedTxsBucket, utxosBucket, spentUTXOsBucket, createdUTXOsBucket, revertedTxsBucket,
+		confirmedFeeBucket, headFeeBucket,
 	}
 )
 
@@ -485,6 +488,10 @@ func (bd *BBoltDatabase) ApplyConfirmedBlock(update *indexer.ConfirmedBlockUpdat
 			return fmt.Errorf("block height write error: %w", err)
 		}
 
+		if err := storeFeeStats(tx, update); err != nil {
+			return err
+		}
+
 		return put(tx.Bucket(latestBlockPointBucket), defaultKey, block.Point())
 	})
 	if err != nil {
@@ -575,6 +582,15 @@ func (bd *BBoltDatabase) RevertTo(point indexer.BlockPoint) error {
 		}
 
 		if err := revertUTXOs(tx, point.Height); err != nil {
+			return err
+		}
+
+		if err := deleteFeeStatsAbove(tx, confirmedFeeBucket, point.Height); err != nil {
+			return err
+		}
+
+		// Every head block is above the confirmed chain that was cut, so none stays.
+		if err := deleteFeeStatsAbove(tx, headFeeBucket, indexer.BeforeGenesisHeight); err != nil {
 			return err
 		}
 

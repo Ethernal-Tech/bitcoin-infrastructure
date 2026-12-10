@@ -138,7 +138,8 @@ func TestBlockIndexer_ReorgBelowTheStartHeightBeforeAnyConfirmationReAnchors(t *
 
 	h := start(t, chain, cfg, dbPath(t))
 
-	require.Eventually(t, func() bool { return chain.blockFetches() == 0 && chain.bestHashCalls() >= 2 },
+	// Blocks 3 and 4 are fetched once each, as head blocks for their fee statistics.
+	require.Eventually(t, func() bool { return chain.blockFetches() == 2 && chain.bestHashCalls() >= 2 },
 		10*time.Second, time.Millisecond)
 
 	// Blocks 2..4 are replaced by 2..5; the deposit is on the new chain at height 4.

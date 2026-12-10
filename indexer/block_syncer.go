@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/hashicorp/go-hclog"
@@ -75,6 +76,9 @@ type BlockSyncer struct {
 	config  BlockSyncerConfig
 	logger  hclog.Logger
 
+	// tipHeight is the height of the node's best block as of the current pass, -1 before the first.
+	tipHeight atomic.Int64
+
 	// last is the newest block the handler has been given (or the point it was reset to).
 	last *BlockPoint
 
@@ -91,6 +95,7 @@ type BlockSyncer struct {
 
 var (
 	_ BlockRetriever = (*BlockSyncer)(nil)
+	_ TipHinter      = (*BlockSyncer)(nil)
 	_ ErrorEmitter   = (*BlockSyncer)(nil)
 	_ Closable       = (*BlockSyncer)(nil)
 )
@@ -118,7 +123,7 @@ func NewBlockSyncer(
 
 	ctx, cancel := context.WithCancel(context.Background())
 
-	return &BlockSyncer{
+	syncer := &BlockSyncer{
 		source:   source,
 		handler:  handler,
 		trigger:  trigger,
@@ -130,6 +135,19 @@ func NewBlockSyncer(
 		alerts:   make(chan error, 1),
 		throttle: sleepContext,
 	}
+	syncer.tipHeight.Store(-1)
+
+	if receiver, ok := handler.(AlertReceiver); ok {
+		receiver.SetAlertFunc(syncer.alert)
+	}
+
+	return syncer
+}
+
+// NodeTipHeight implements TipHinter: the height of the node's best block as of the current pass,
+// or -1 before the first one.
+func (s *BlockSyncer) NodeTipHeight() int64 {
+	return s.tipHeight.Load()
 }
 
 // ErrorCh delivers only the fatal error that stopped the syncer (errors.Is(err,
@@ -176,7 +194,7 @@ func (s *BlockSyncer) Close() error {
 
 // GetBlock implements BlockRetriever.
 func (s *BlockSyncer) GetBlock(header BlockHeader) (*provider.Block, error) {
-	return s.source.GetBlock(s.ctx, header.Hash)
+	return s.source.GetBlockAtHeight(s.ctx, header.Hash, header.Height)
 }
 
 // sleepContext waits d and reports whether it was not cut short by ctx.
@@ -309,6 +327,12 @@ func (s *BlockSyncer) syncOnce(ctx context.Context) error {
 	}
 
 	if tip == s.last.Hash {
+		s.tipHeight.Store(s.last.Height) // already at the tip: nothing to roll forward, but the tip is known
+
+		if retrier, ok := s.handler.(IdleRetrier); ok {
+			retrier.RetryMissing(s)
+		}
+
 		return nil
 	}
 
@@ -316,6 +340,8 @@ func (s *BlockSyncer) syncOnce(ctx context.Context) error {
 	if err != nil {
 		return fmt.Errorf("get best block header: %w", err)
 	}
+
+	s.tipHeight.Store(tipHeader.Height)
 
 	ancestor, err := s.findAncestor(ctx)
 	if err != nil {

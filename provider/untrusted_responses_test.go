@@ -109,13 +109,13 @@ func TestAmountBounds(t *testing.T) {
 			return result(map[string]any{"feerate": json.RawMessage("0.00100000"), "blocks": 2}) // 100 sat/vB
 		})
 
-		client, err := provider.NewBitcoindClient(provider.BitcoindConfig{URL: node.URL, MaxFeeRate: 50, Retry: fastRetry})
+		client, err := provider.NewBitcoindClient(provider.BitcoindConfig{Network: "regtest", URL: node.URL, MaxFeeRate: 50, Retry: fastRetry})
 		require.NoError(t, err)
 
 		_, err = client.EstimateFeeRate(context.Background(), 2)
 		require.ErrorIs(t, err, provider.ErrInvalidResponse)
 
-		client, err = provider.NewBitcoindClient(provider.BitcoindConfig{URL: node.URL, MaxFeeRate: 150, Retry: fastRetry})
+		client, err = provider.NewBitcoindClient(provider.BitcoindConfig{Network: "regtest", URL: node.URL, MaxFeeRate: 150, Retry: fastRetry})
 		require.NoError(t, err)
 
 		rate, err := client.EstimateFeeRate(context.Background(), 2)
@@ -184,7 +184,7 @@ func TestResponseSizeCap(t *testing.T) {
 				_, _ = io.WriteString(w, tc.body)
 			}))
 
-			client, err := provider.NewBitcoindClient(provider.BitcoindConfig{URL: srv.URL, MaxResponseBytes: limit, Retry: fastRetry})
+			client, err := provider.NewBitcoindClient(provider.BitcoindConfig{Network: "regtest", URL: srv.URL, MaxResponseBytes: limit, Retry: fastRetry})
 			require.NoError(t, err)
 
 			var raw string

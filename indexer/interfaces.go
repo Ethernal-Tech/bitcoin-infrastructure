@@ -24,7 +24,8 @@ type ChainSource interface {
 	GetBestBlockHash(ctx context.Context) (chainhash.Hash, error)
 	GetBlockHash(ctx context.Context, height int64) (chainhash.Hash, error)
 	GetBlockHeader(ctx context.Context, hash chainhash.Hash) (provider.BlockHeader, error)
-	GetBlock(ctx context.Context, hash chainhash.Hash) (*provider.Block, error)
+	// GetBlockAtHeight fetches a block whose height the caller knows from its own header chain.
+	GetBlockAtHeight(ctx context.Context, hash chainhash.Hash, height int64) (*provider.Block, error)
 }
 
 var _ ChainSource = (*provider.BitcoindClient)(nil)
@@ -78,9 +79,9 @@ type HeadTrigger interface {
 // database object (*bbolt.BBoltDatabase), of the indexer.
 //
 // Every method sees a consistent snapshot. Heights are those of the Bitcoin chain. Only
-// confirmed blocks are stored: a block is in the store once it has ConfirmationBlockCount
-// confirmations, and a deep reorg (which only happens with DeepReorgRevert) removes blocks
-// from it.
+// confirmed blocks are stored (fee statistics of head blocks apart, see FeeStatsStorage): a block
+// is in the store once it has ConfirmationBlockCount confirmations, and a deep reorg (which only
+// happens with DeepReorgRevert) removes blocks from it.
 type StorageHandler interface {
 	// GetLatestConfirmedPoint returns the highest confirmed block, or nil when none is stored.
 	GetLatestConfirmedPoint() (*BlockPoint, error)
@@ -124,7 +125,8 @@ type Database interface {
 	// update.ClaimedInputs must be an output of the UTXO set or created in the block
 	// (ErrStartHeightTooHigh otherwise); on any error nothing is stored.
 	ApplyConfirmedBlock(update *ConfirmedBlockUpdate) ([]*Tx, error)
-	// RevertTo removes every confirmed block above point with its transactions and UTXO changes,
+	// RevertTo removes every confirmed block above point with its transactions, UTXO changes and
+	// fee statistics, removes all head statistics,
 	// and records the removed transactions. Contract: point must be a stored block (its hash must
 	// match; reverting to the latest block is an error, as there is nothing above it), or the
 	// anchor of the store, the block below the first stored one. A revert to the anchor empties the
@@ -154,3 +156,71 @@ type Database interface {
 // reliable way to consume transactions: an error returned here is only logged, as the block is
 // already stored.
 type ConfirmedBlockHandler func(block *Block, relevantTxs []*Tx) error
+
+// FeeStatsStorage is the read API of the per-block fee statistics: of the confirmed blocks and of
+// the head blocks above them. The batcher reads the fee rate through FeeRateSource over it. A
+// database that implements it also implements FeeStatsDatabase for the BlockIndexer.
+type FeeStatsStorage interface {
+	// GetFeeStats returns the fee statistics of the block at height: of the confirmed block, or of
+	// the head block above it. ErrHeightNotIndexed is returned for a height below the first indexed
+	// block and ErrFeeStatsUnavailable when none are stored for the height, or when the stored
+	// statistics are of another block than the confirmed one at that height.
+	GetFeeStats(height int64) (*BlockFeeStats, error)
+	// GetFeeTip returns the newest block the fee statistics cover: the highest head block, or the
+	// latest confirmed block when there is no head block. It is nil when the store holds nothing.
+	GetFeeTip() (*BlockPoint, error)
+	// GetFeeSnapshot reads, in one database snapshot, the fee tip, the latest confirmed block and
+	// the statistics of the window blocks that end at the block feeHeight(tip) returns (ascending
+	// by height). feeHeight runs inside the read transaction: it must be pure and fast, and must not
+	// call the store. An error of feeHeight is returned as it is. ErrFeeStatsUnavailable is returned
+	// when the store has no tip or lacks a block of the window.
+	GetFeeSnapshot(feeHeight func(tip BlockPoint) (int64, error), window uint) (*FeeSnapshot, error)
+}
+
+// FeeSnapshot is a consistent read of the fee statistics.
+type FeeSnapshot struct {
+	// Tip is the fee tip, Confirmed the latest confirmed block (nil when none is stored).
+	Tip       BlockPoint
+	Confirmed *BlockPoint
+	// Stats are the statistics of the window, ascending by height.
+	Stats []*BlockFeeStats
+}
+
+// FeeStatsDatabase is the write API of the fee statistics, implemented by the same database that
+// implements Database. When the database given to NewBlockIndexer does not implement it, the
+// indexer keeps no fee statistics.
+type FeeStatsDatabase interface {
+	FeeStatsStorage
+
+	// SaveHeadFeeStats stores the fee statistics of a head block (a block above the latest
+	// confirmed one), replacing any statistics stored for the same height.
+	SaveHeadFeeStats(stats *BlockFeeStats) error
+	// DeleteHeadFeeStatsAbove removes the head statistics above height (all of them for a height
+	// at or below the latest confirmed block).
+	DeleteHeadFeeStatsAbove(height int64) error
+}
+
+// TipHinter is optionally implemented by the BlockRetriever the syncer hands to the handler.
+// NodeTipHeight is the height of the node's best block as of the current pass, or a negative value
+// when it is not known. The indexer keeps fee statistics only for the blocks near it, so catching
+// up from far below does not fetch every block twice.
+type TipHinter interface {
+	NodeTipHeight() int64
+}
+
+// IdleRetrier is optionally implemented by a BlockSyncerHandler that has work to repeat when the
+// chain does not move: the syncer calls RetryMissing on every pass that finds the node's tip already
+// delivered, so a failure at the newest block is not left until the next block arrives. It must
+// respect its own backoff and must not fail the pass.
+type IdleRetrier interface {
+	RetryMissing(retriever BlockRetriever)
+}
+
+// AlertReceiver is optionally implemented by a BlockSyncerHandler that reports non-fatal problems
+// (a head block whose fee statistics could not be computed). NewBlockSyncer gives it the function
+// that puts an alert on the syncer's AlertCh. That channel holds one alert and drops the oldest
+// unread one for a newer, so a head fee statistics alert may replace, or be replaced by, another
+// alert (such as ErrPersistentPrevoutsUnavailable) when nobody reads fast enough.
+type AlertReceiver interface {
+	SetAlertFunc(alert func(error))
+}

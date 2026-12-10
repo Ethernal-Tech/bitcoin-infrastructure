@@ -179,8 +179,8 @@ type Tx struct {
 	// Fee is in satoshis, 0 for a coinbase.
 	Fee int64 `json:"fee"`
 	// VSize is the virtual size in vbytes (weight / 4, rounded up). It depends on the witness data,
-	// which the block's Merkle root does not commit to, so it is the node's word: it is not part
-	// of what validators are guaranteed to agree on.
+	// which the provider checks against the block's BIP141 witness commitment; the prevout values
+	// behind Fee are the node's word.
 	VSize int64 `json:"vsize"`
 }
 
@@ -258,4 +258,14 @@ type ConfirmedBlockUpdate struct {
 	// the database fails the block with ErrStartHeightTooHigh for one that is neither in its
 	// UTXO set nor created in the block.
 	ClaimedInputs []Outpoint
+	// FeeStats are the fee statistics of the block, stored with it; the BlockIndexer always sets
+	// them. When nil none are stored.
+	FeeStats *BlockFeeStats
+	// HeadFeeStats, when set, are stored in the same database transaction as the head statistics of
+	// the newest block above Block. The head statistics of Block and of the blocks below it are
+	// removed: they are confirmed now.
+	HeadFeeStats *BlockFeeStats
+	// FeeStatsRetention is the number of blocks, Block and those below it, whose confirmed fee
+	// statistics are kept; older ones are deleted in the same transaction. Zero means DefaultFeeStatsRetention.
+	FeeStatsRetention uint64
 }

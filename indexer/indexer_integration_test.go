@@ -39,7 +39,8 @@ func newClient(t *testing.T, node *regtest.Node) *provider.BitcoindClient {
 	t.Helper()
 
 	client, err := provider.NewBitcoindClient(provider.BitcoindConfig{
-		URL: node.RPCURL, User: node.RPCUser, Password: node.RPCPassword,
+		Network: "regtest",
+		URL:     node.RPCURL, User: node.RPCUser, Password: node.RPCPassword,
 		Retry: provider.RetryConfig{RetryCount: 2},
 	})
 	require.NoError(t, err)

@@ -3,6 +3,7 @@ package indexer
 import (
 	"errors"
 	"fmt"
+	"math/bits"
 	"slices"
 	"sync"
 
@@ -62,6 +63,62 @@ type BlockIndexerConfig struct {
 	StartHash string `json:"startHash,omitempty"`
 	// AllowLowConfirmationsOnMainnet permits a ConfirmationBlockCount below 6 on mainnet.
 	AllowLowConfirmationsOnMainnet bool `json:"allowLowConfirmationsOnMainnet"`
+	// FeeStatsLookback is how far below the node's best block (in blocks) fee statistics are still
+	// computed. Blocks further below are not fetched a second time as head blocks and their
+	// confirmed statistics are not stored: fee statistics only matter near the tip. At least
+	// MinFeeStatsLookback(ConfirmationBlockCount), which covers every fee window, rounding threshold,
+	// tip offset and tip lag a FeeRateConfig accepts. Zero means that floor, or DefaultFeeStatsLookback
+	// when it is larger.
+	FeeStatsLookback uint64 `json:"feeStatsLookback"`
+	// FeeStatsRetention is the number of confirmed blocks whose fee statistics are kept; at least
+	// FeeStatsLookback. Zero means DefaultFeeStatsRetention, or FeeStatsLookback when it is larger.
+	FeeStatsRetention uint64 `json:"feeStatsRetention"`
+}
+
+// MaxFeeStatsBlocks is the largest BlockIndexerConfig.FeeStatsLookback and FeeStatsRetention (about
+// 19 years of blocks); larger values are refused, as they would not fit the signed heights.
+const MaxFeeStatsBlocks uint64 = 1_000_000
+
+// DefaultFeeStatsLookback is the default BlockIndexerConfig.FeeStatsLookback for a small
+// confirmation depth.
+const DefaultFeeStatsLookback uint64 = 200
+
+// MinFeeStatsLookback is the smallest BlockIndexerConfig.FeeStatsLookback that is safe with the given
+// confirmation depth: the fee reference block can be as far below the node's tip as the tip lag, the
+// rounding threshold, the tip offset and the window together, at their largest accepted values
+// (MaxFeeTipLag, MaxFeeHeightRoundingThreshold, MaxFeeTipOffset, MaxFeeWindow), plus the depth.
+// FeeRateConfig.Validate refuses values above those maxima, so a FeeRateConfig and a
+// BlockIndexerConfig that pass their checks cannot disagree.
+func MinFeeStatsLookback(confirmationBlockCount uint) uint64 {
+	return uint64(confirmationBlockCount) + uint64(MaxFeeWindow) + MaxFeeHeightRoundingThreshold +
+		MaxFeeTipLag + MaxFeeTipOffset
+}
+
+// ErrHeadFeeStatsUnavailable is the cause of a non-fatal alert: the fee statistics of a block could
+// not be computed. The block is indexed as usual and has no statistics, so the fee rate fails
+// closed until a later block has them.
+var ErrHeadFeeStatsUnavailable = errors.New("fee statistics of a block are unavailable")
+
+// retryState is the backoff of the statistics of one queued block.
+type retryState struct {
+	fails int
+	due   uint64
+}
+
+// maxRetryWait is the longest wait, in roll forwards, between two attempts for a block.
+const maxRetryWait = 16
+
+// retryWait is the number of roll forwards to wait after the fails-th failure: 1, 1, 2, 4, 8, 16, 16...
+func retryWait(fails int) uint64 {
+	if fails <= 2 {
+		return 1
+	}
+
+	if fails >= 2+bits.Len64(maxRetryWait) { // the shift would reach the cap, or wrap
+		return maxRetryWait
+	}
+
+	return min(uint64(1)<<(fails-2), maxRetryWait)
 }
 
 // BlockIndexer is the BlockSyncerHandler that keeps the confirmed view: it holds the last
@@ -74,6 +131,7 @@ type BlockIndexer struct {
 	depth   int
 	scripts map[string]struct{}
 	db      Database
+	feeDB   FeeStatsDatabase // nil when db keeps no fee statistics
 	handler ConfirmedBlockHandler
 	logger  hclog.Logger
 
@@ -83,11 +141,26 @@ type BlockIndexer struct {
 	latest *BlockPoint
 	// queue holds the unconfirmed headers, oldest first; each extends the one before.
 	queue []BlockHeader
+	// headStats holds the statistics computed for the queued blocks, by hash, so that confirming
+	// a block does not compute them again.
+	headStats map[Hash]*BlockFeeStats
+	alert     func(error)
+	// alerted holds the queued blocks whose statistics failure was alerted: a repeated pass over the
+	// same block does not alert again, so such alerts do not hide the syncer's own.
+	alerted map[Hash]struct{}
+	// rowStored holds the queued blocks whose head row is in the database; only these are not retried.
+	rowStored map[Hash]struct{}
+	// retry holds, for the queued blocks whose statistics failed, how often and at which roll forward
+	// the next attempt is due; rolls counts the roll forwards.
+	retry map[Hash]retryState
+	rolls uint64
 }
 
 var (
 	_ BlockSyncerHandler = (*BlockIndexer)(nil)
 	_ AnchorHeighter     = (*BlockIndexer)(nil)
+	_ AlertReceiver      = (*BlockIndexer)(nil)
+	_ IdleRetrier        = (*BlockIndexer)(nil)
 )
 
 // NewBlockIndexer validates the config, checks that the database was filled under the same
@@ -120,6 +193,31 @@ func NewBlockIndexer(
 		!config.AllowLowConfirmationsOnMainnet {
 		return nil, fmt.Errorf("%w: %d confirmations are too few for mainnet (minimum %d)", ErrInvalidConfig,
 			config.ConfirmationBlockCount, MinMainnetConfirmationBlockCount)
+	}
+
+	if config.FeeStatsLookback > MaxFeeStatsBlocks || config.FeeStatsRetention > MaxFeeStatsBlocks {
+		return nil, fmt.Errorf("%w: fee stats lookback %d and retention %d must be at most %d", ErrInvalidConfig,
+			config.FeeStatsLookback, config.FeeStatsRetention, MaxFeeStatsBlocks)
+	}
+
+	floor := MinFeeStatsLookback(config.ConfirmationBlockCount)
+
+	if config.FeeStatsLookback == 0 {
+		config.FeeStatsLookback = max(DefaultFeeStatsLookback, floor)
+	}
+
+	if config.FeeStatsRetention == 0 {
+		config.FeeStatsRetention = max(DefaultFeeStatsRetention, config.FeeStatsLookback)
+	}
+
+	if config.FeeStatsLookback < floor {
+		return nil, fmt.Errorf("%w: fee stats lookback %d is below %d, what %d confirmations and the largest fee window need",
+			ErrInvalidConfig, config.FeeStatsLookback, floor, config.ConfirmationBlockCount)
+	}
+
+	if config.FeeStatsRetention < config.FeeStatsLookback {
+		return nil, fmt.Errorf("%w: fee stats retention %d is below the lookback %d", ErrInvalidConfig,
+			config.FeeStatsRetention, config.FeeStatsLookback)
 	}
 
 	if config.StartHash != "" {
@@ -159,14 +257,25 @@ func NewBlockIndexer(
 		return nil, err
 	}
 
+	feeDB, hasFeeDB := db.(FeeStatsDatabase)
+	if !hasFeeDB {
+		logger.Warn("The database keeps no fee statistics (it does not implement FeeStatsDatabase): " +
+			"the fee rate is not available")
+	}
+
 	return &BlockIndexer{
-		config:  config,
-		params:  params,
-		depth:   int(config.ConfirmationBlockCount),
-		scripts: scripts,
-		db:      db,
-		handler: handler,
-		logger:  logger,
+		feeDB:     feeDB,
+		headStats: map[Hash]*BlockFeeStats{},
+		alerted:   map[Hash]struct{}{},
+		rowStored: map[Hash]struct{}{},
+		retry:     map[Hash]retryState{},
+		config:    config,
+		params:    params,
+		depth:     int(config.ConfirmationBlockCount),
+		scripts:   scripts,
+		db:        db,
+		handler:   handler,
+		logger:    logger,
 	}, nil
 }
 
@@ -183,6 +292,14 @@ func newMeta(config BlockIndexerConfig, scripts map[string]struct{}) Meta {
 		SchemaVersion: SchemaVersion, Network: config.Network.String(), Scripts: encoded, StartHeight: config.StartHeight,
 		ConfirmationBlockCount: config.ConfirmationBlockCount, StartHash: config.StartHash,
 	}
+}
+
+// SetAlertFunc implements AlertReceiver. Call it before the syncer starts.
+func (bi *BlockIndexer) SetAlertFunc(alert func(error)) {
+	bi.mutex.Lock()
+	defer bi.mutex.Unlock()
+
+	bi.alert = alert
 }
 
 // Config returns the configuration with the defaults applied.
@@ -211,8 +328,15 @@ func (bi *BlockIndexer) Reset() (BlockPoint, error) {
 		point = *latest
 	}
 
+	// The head statistics of the previous run may belong to a branch the node has left, and the
+	// syncer replays every block above the latest confirmed one, which recomputes them.
+	if err := bi.dropHeadStatsAbove(point); err != nil {
+		return BlockPoint{}, err
+	}
+
 	bi.latest = &point
 	bi.queue = nil
+	bi.pruneStatsCache()
 
 	return point, nil
 }
@@ -230,7 +354,12 @@ func (bi *BlockIndexer) RollBackward(point BlockPoint) error {
 	if i := slices.IndexFunc(bi.queue, func(h BlockHeader) bool { return h.Point() == point }); i >= 0 {
 		bi.logger.Info("Roll backward to an unconfirmed block", "point", point.String())
 
+		if err := bi.dropHeadStatsAbove(point); err != nil {
+			return err
+		}
+
 		bi.queue = bi.queue[:i+1]
+		bi.pruneStatsCache()
 
 		return nil
 	}
@@ -238,11 +367,16 @@ func (bi *BlockIndexer) RollBackward(point BlockPoint) error {
 	if bi.isLatest(point) {
 		bi.logger.Info("Roll backward to the latest confirmed block", "point", point.String())
 
+		if err := bi.dropHeadStatsAbove(point); err != nil {
+			return err
+		}
+
 		if !bi.latest.HashKnown() && point.HashKnown() {
 			bi.latest = &point // the anchor's hash is known now, so the next block's parent is checked
 		}
 
 		bi.queue = nil
+		bi.pruneStatsCache()
 
 		return nil
 	}
@@ -250,8 +384,9 @@ func (bi *BlockIndexer) RollBackward(point BlockPoint) error {
 	// A pinned start hash names the block at StartHeight. A chain that continues from below it
 	// replaces that block, so the pin is broken: stop before anything is reverted or re-anchored.
 	if bi.config.StartHash != "" && point.Height < bi.config.StartHeight {
-		return fatal("chain continues from %s, below the start height %d whose block is pinned by the start hash %s",
-			point, bi.config.StartHeight, bi.config.StartHash)
+		return bi.failDroppingHead(fatal(
+			"chain continues from %s, below the start height %d whose block is pinned by the start hash %s",
+			point, bi.config.StartHeight, bi.config.StartHash))
 	}
 
 	// Nothing is confirmed and the chain changed below the start height: the anchor block itself
@@ -259,32 +394,95 @@ func (bi *BlockIndexer) RollBackward(point BlockPoint) error {
 	if point.Height == bi.latest.Height && point.Height == bi.AnchorHeight() {
 		bi.logger.Warn("Reorg below the start height; re-anchoring", "to", point.String(), "was", bi.latest.String())
 
+		if err := bi.dropHeadStatsAbove(point); err != nil {
+			return err
+		}
+
 		bi.latest = &point
 		bi.queue = nil
+		bi.pruneStatsCache()
 
 		return nil
 	}
 
 	if point.Height > bi.latest.Height {
-		return fatal("roll backward to %s, a block that is neither confirmed nor queued", point)
+		return bi.failDroppingHead(fatal("roll backward to %s, a block that is neither confirmed nor queued", point))
 	}
 
 	// The new chain replaces a confirmed block.
 	if bi.config.DeepReorgPolicy != DeepReorgRevert {
-		return errors.Join(ErrBlockIndexerFatal, fmt.Errorf("%w: chain continues from %s, below the latest confirmed %s",
-			ErrDeepReorg, point, bi.latest))
+		return bi.failDroppingHead(errors.Join(ErrBlockIndexerFatal,
+			fmt.Errorf("%w: chain continues from %s, below the latest confirmed %s", ErrDeepReorg, point, bi.latest)))
 	}
 
 	bi.logger.Warn("Deep reorg: reverting confirmed blocks", "to", point.String(), "latest", bi.latest.String())
 
 	if err := bi.db.RevertTo(point); err != nil {
-		return errors.Join(ErrBlockIndexerFatal, fmt.Errorf("revert to %s: %w", point, err))
+		return bi.failDroppingHead(errors.Join(ErrBlockIndexerFatal, fmt.Errorf("revert to %s: %w", point, err)))
 	}
 
 	bi.latest = &point
 	bi.queue = nil
+	bi.pruneStatsCache()
 
 	return nil
+}
+
+// dropHeadStatsAbove deletes the head fee statistics of the blocks the new chain replaced: the
+// ones above point. They are recomputed when the new branch is rolled forward.
+func (bi *BlockIndexer) dropHeadStatsAbove(point BlockPoint) error {
+	if bi.feeDB == nil {
+		return nil
+	}
+
+	if err := bi.feeDB.DeleteHeadFeeStatsAbove(point.Height); err != nil {
+		return fmt.Errorf("drop head fee statistics above %s: %w", point, err)
+	}
+
+	return nil
+}
+
+// failDroppingHead returns err (a fatal error of a roll backward) after the head statistics are
+// deleted: the chain left them, and an indexer that stops must not go on serving them. The queue
+// is cleared in memory for the same reason; the process stops anyway.
+func (bi *BlockIndexer) failDroppingHead(err error) error {
+	if dropErr := bi.dropHeadStatsAbove(*bi.latest); dropErr != nil {
+		return errors.Join(err, dropErr)
+	}
+
+	return err
+}
+
+// pruneStatsCache forgets the cached statistics of blocks that are not queued any more.
+func (bi *BlockIndexer) pruneStatsCache() {
+	keep := make(map[Hash]struct{}, len(bi.queue))
+	for _, h := range bi.queue {
+		keep[h.Hash] = struct{}{}
+	}
+
+	for hash := range bi.headStats {
+		if _, ok := keep[hash]; !ok {
+			delete(bi.headStats, hash)
+		}
+	}
+
+	for hash := range bi.alerted {
+		if _, ok := keep[hash]; !ok {
+			delete(bi.alerted, hash)
+		}
+	}
+
+	for hash := range bi.rowStored {
+		if _, ok := keep[hash]; !ok {
+			delete(bi.rowStored, hash)
+		}
+	}
+
+	for hash := range bi.retry {
+		if _, ok := keep[hash]; !ok {
+			delete(bi.retry, hash)
+		}
+	}
 }
 
 // isLatest compares with the latest confirmed point; the hash of the point before the first
@@ -328,19 +526,31 @@ func (bi *BlockIndexer) rollForward(header BlockHeader, retriever BlockRetriever
 		return nil, nil, err
 	}
 
+	bi.rolls++
+
+	bi.retryMissingHeadStats(retriever, bi.depth > 1 && len(bi.queue) >= bi.depth-1)
+
 	// The queue holds depth-1 blocks. With one more the oldest has depth confirmations.
 	if len(bi.queue) < bi.depth-1 {
+		// A head block: only its fee statistics are kept, nothing else of it is used. A failure
+		// leaves the block without a row and does not stop the indexing.
+		bi.storeHeadStats(header, retriever)
+
 		bi.queue = append(bi.queue, header)
 
 		return nil, nil, nil
 	}
 
 	toConfirm := header
+
+	var head *BlockFeeStats
+
 	if bi.depth > 1 {
 		toConfirm = bi.queue[0]
+		head = bi.computeHeadStats(header, retriever)
 	}
 
-	block, txs, err := bi.confirm(toConfirm, retriever)
+	block, txs, err := bi.confirm(toConfirm, head, retriever)
 	if err != nil {
 		return nil, nil, err // nothing was stored and nothing changed in memory: the caller may retry
 	}
@@ -350,6 +560,16 @@ func (bi *BlockIndexer) rollForward(header BlockHeader, retriever BlockRetriever
 
 	if bi.depth > 1 {
 		bi.queue = append(slices.Clone(bi.queue[1:]), header)
+	}
+
+	delete(bi.headStats, toConfirm.Hash)
+	delete(bi.alerted, toConfirm.Hash)
+	delete(bi.rowStored, toConfirm.Hash)
+	delete(bi.retry, toConfirm.Hash)
+
+	if head != nil {
+		bi.rowStored[header.Hash] = struct{}{} // stored with the confirmed block
+		delete(bi.retry, header.Hash)
 	}
 
 	return block, txs, nil
@@ -377,17 +597,142 @@ func (bi *BlockIndexer) checkExtends(header BlockHeader) error {
 	return nil
 }
 
-// confirm fetches the block of header, checks it is the block it was asked for and stores it
-// with its UTXO changes in one database transaction.
-func (bi *BlockIndexer) confirm(header BlockHeader, retriever BlockRetriever) (*Block, []*Tx, error) {
+// fetchBlock gets the block of header and checks it is the block it was asked for.
+func fetchBlock(header BlockHeader, retriever BlockRetriever) (*provider.Block, error) {
 	block, err := retriever.GetBlock(header)
 	if err != nil {
-		return nil, nil, fmt.Errorf("get block %s: %w", header.Point(), err)
+		return nil, fmt.Errorf("get block %s: %w", header.Point(), err)
 	}
 
 	if block.Hash != header.Hash || block.Height != header.Height {
-		return nil, nil, fmt.Errorf("%w: asked for block %s, got (%d, %s)", provider.ErrInvalidResponse,
+		return nil, fmt.Errorf("%w: asked for block %s, got (%d, %s)", provider.ErrInvalidResponse,
 			header.Point(), block.Height, block.Hash)
+	}
+
+	return block, nil
+}
+
+// nearTip reports whether the block at height is close enough to the node's best block to need
+// fee statistics. Without a tip hint every block is.
+func (bi *BlockIndexer) nearTip(height int64, retriever BlockRetriever) bool {
+	hinter, ok := retriever.(TipHinter)
+	if !ok {
+		return true
+	}
+
+	tip := hinter.NodeTipHeight()
+
+	return tip < 0 || tip-height <= int64(bi.config.FeeStatsLookback) //nolint:gosec // beyond int64 is everything
+}
+
+// computeHeadStats fetches the block of a head block header and computes its fee statistics. It
+// returns nil when no statistics are kept or they cannot be computed (then an alert is raised and
+// the block has no row, so the fee rate fails closed). It is called with the lock held.
+func (bi *BlockIndexer) computeHeadStats(header BlockHeader, retriever BlockRetriever) *BlockFeeStats {
+	if bi.feeDB == nil || !bi.nearTip(header.Height, retriever) {
+		return nil
+	}
+
+	if cached := bi.headStats[header.Hash]; cached != nil {
+		return cached
+	}
+
+	block, err := fetchBlock(header, retriever)
+	if err == nil {
+		var stats *BlockFeeStats
+
+		if stats, err = ComputeBlockFeeStats(block); err == nil {
+			bi.headStats[header.Hash] = stats
+
+			return stats
+		}
+	}
+
+	bi.headStatsFailed(header, err)
+
+	return nil
+}
+
+// headStatsFailed logs the failure, alerts once per block and schedules the next attempt.
+func (bi *BlockIndexer) headStatsFailed(header BlockHeader, err error) {
+	bi.logger.Warn("Fee statistics of a head block are unavailable", "block", header.Point().String(), "error", err)
+
+	state := bi.retry[header.Hash]
+	state.fails++
+	state.due = bi.rolls + retryWait(state.fails)
+	bi.retry[header.Hash] = state
+
+	if _, done := bi.alerted[header.Hash]; bi.alert != nil && !done {
+		bi.alerted[header.Hash] = struct{}{}
+
+		bi.alert(fmt.Errorf("%w: %s: %w", ErrHeadFeeStatsUnavailable, header.Point(), err))
+	}
+}
+
+// RetryMissing implements IdleRetrier: a pass that finds the chain unchanged counts like a roll
+// forward for the backoff, and tries again the head blocks (the newest included) that have no row.
+func (bi *BlockIndexer) RetryMissing(retriever BlockRetriever) {
+	bi.mutex.Lock()
+	defer bi.mutex.Unlock()
+
+	if bi.latest == nil {
+		return
+	}
+
+	bi.rolls++
+
+	bi.retryMissingHeadStats(retriever, false)
+}
+
+// retryMissingHeadStats computes again the statistics of the queued blocks that have none (an
+// earlier attempt failed), so a transient failure does not leave the head view with a hole until
+// the block is confirmed. The block that this call confirms is left out. A block that is still
+// failing alerts only once.
+func (bi *BlockIndexer) retryMissingHeadStats(retriever BlockRetriever, confirming bool) {
+	if bi.feeDB == nil {
+		return
+	}
+
+	for i, queued := range bi.queue {
+		if _, stored := bi.rowStored[queued.Hash]; stored || (confirming && i == 0) {
+			continue
+		}
+
+		if state, failed := bi.retry[queued.Hash]; failed && state.due > bi.rolls {
+			continue // backing off
+		}
+
+		bi.storeHeadStats(queued, retriever)
+	}
+}
+
+// storeHeadStats computes and stores the statistics of a head block that joins the queue.
+func (bi *BlockIndexer) storeHeadStats(header BlockHeader, retriever BlockRetriever) {
+	stats := bi.computeHeadStats(header, retriever)
+	if stats == nil {
+		return
+	}
+
+	if err := bi.feeDB.SaveHeadFeeStats(stats); err != nil {
+		bi.headStatsFailed(header, fmt.Errorf("store the head row: %w", err))
+
+		return
+	}
+
+	bi.rowStored[header.Hash] = struct{}{}
+
+	delete(bi.retry, header.Hash)
+}
+
+// confirm fetches the block of header, checks it is the block it was asked for and stores it
+// with its UTXO changes and fee statistics in one database transaction. head, when not nil, are
+// the fee statistics of the newest head block, stored in the same transaction.
+func (bi *BlockIndexer) confirm(
+	header BlockHeader, head *BlockFeeStats, retriever BlockRetriever,
+) (*Block, []*Tx, error) {
+	block, err := fetchBlock(header, retriever)
+	if err != nil {
+		return nil, nil, err
 	}
 
 	allTxs, err := NewTxs(block, bi.params)
@@ -396,6 +741,12 @@ func (bi *BlockIndexer) confirm(header BlockHeader, retriever BlockRetriever) (*
 	}
 
 	update := bi.buildUpdate(header, allTxs)
+	update.HeadFeeStats = head
+	update.FeeStatsRetention = bi.config.FeeStatsRetention
+
+	if bi.feeDB != nil && bi.nearTip(header.Height, retriever) {
+		update.FeeStats = bi.confirmedStats(block)
+	}
 
 	relevant, err := bi.db.ApplyConfirmedBlock(update)
 	if err != nil {
@@ -407,6 +758,28 @@ func (bi *BlockIndexer) confirm(header BlockHeader, retriever BlockRetriever) (*
 	}
 
 	return update.Block, relevant, nil
+}
+
+// confirmedStats returns the fee statistics of a block that is being confirmed: the ones computed
+// when it was a head block, or computed from the block just fetched. nil when they cannot be
+// computed; the block is stored without them.
+func (bi *BlockIndexer) confirmedStats(block *provider.Block) *BlockFeeStats {
+	if cached := bi.headStats[block.Hash]; cached != nil {
+		return cached
+	}
+
+	stats, err := ComputeBlockFeeStats(block)
+	if err != nil {
+		bi.logger.Warn("Fee statistics of a confirmed block are unavailable", "block", block.Height, "error", err)
+
+		if bi.alert != nil {
+			bi.alert(fmt.Errorf("%w: block %d: %w", ErrHeadFeeStatsUnavailable, block.Height, err))
+		}
+
+		return nil
+	}
+
+	return stats
 }
 
 // buildUpdate lists the outputs of the block at the addresses of interest. Outputs come from the

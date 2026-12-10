@@ -133,7 +133,8 @@ func TestBitcoindErrorBodyIsRedactedWhenURLHoldsKey(t *testing.T) {
 				logger := hclog.New(&hclog.LoggerOptions{Output: logs, Level: hclog.Debug})
 
 				client, err := provider.NewBitcoindClient(provider.BitcoindConfig{
-					URL: srv.URL + suffix, Retry: fastRetry, Logger: logger,
+					Network: "regtest",
+					URL:     srv.URL + suffix, Retry: fastRetry, Logger: logger,
 				})
 				require.NoError(t, err)
 
@@ -158,7 +159,7 @@ func TestBitcoindRejectionInBodyIsNotMapped(t *testing.T) {
 		for _, path := range []string{"", "/v1/SECRET%20KEY"} {
 			srv := echoServer(t, http.StatusBadRequest, body)
 
-			client, err := provider.NewBitcoindClient(provider.BitcoindConfig{URL: srv.URL + path, Retry: fastRetry})
+			client, err := provider.NewBitcoindClient(provider.BitcoindConfig{Network: "regtest", URL: srv.URL + path, Retry: fastRetry})
 			require.NoError(t, err)
 
 			txid, err := client.Broadcast(context.Background(), sampleTx(t, 2, 1))
@@ -182,7 +183,7 @@ func TestBitcoindRPCErrorMessageIsRedactedWhenURLHoldsKey(t *testing.T) {
 		return rpcErr(-32601, "no route for /v1/SECRET KEY")
 	})
 
-	client, err := provider.NewBitcoindClient(provider.BitcoindConfig{URL: node.URL + "/v1/SECRET%20KEY", Retry: fastRetry})
+	client, err := provider.NewBitcoindClient(provider.BitcoindConfig{Network: "regtest", URL: node.URL + "/v1/SECRET%20KEY", Retry: fastRetry})
 	require.NoError(t, err)
 
 	_, err = client.GetBestBlockHash(context.Background())

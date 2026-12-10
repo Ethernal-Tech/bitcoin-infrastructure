@@ -12,3 +12,6 @@ var NewZMQHashBlockTriggerWithIdle = newZMQHashBlockTrigger
 func SetThrottle(s *BlockSyncer, throttle func(ctx context.Context, d time.Duration) bool) {
 	s.throttle = throttle
 }
+
+// RetryWait exposes retryWait.
+func RetryWait(fails int) uint64 { return retryWait(fails) }

@@ -11,7 +11,7 @@ Module: `github.com/Ethernal-Tech/bitcoin-infrastructure`, Go 1.27.3.
 | Package | Content |
 |---|---|
 | `common/` | Shared helpers: network parameters for mainnet, testnet4, signet and regtest (`ParseNetwork`, `Network.Params`); `ExecuteWithRetry` from `cardano-infrastructure`; rate limiting for third-party HTTP APIs (`NewRateLimitedHTTPClient`, per-method limits with 429 cool-down in `MutexRPCClient` / `WithRPCLimits`). |
-| `indexer/` | Follows the chain over bitcoind JSON-RPC: `BlockSyncer` (polls `getbestblockhash`, optional ZMQ `hashblock` trigger) feeds `BlockIndexer`, which keeps a confirmation queue (a block is stored at `ConfirmationBlockCount` confirmations, default 6), reorg handling (a reorg inside the queue only trims it; a deeper one is fatal by default or reverts the confirmed view), the UTXO set of the addresses of interest (queryable as of any confirmed height), and an outbox of confirmed transactions. Per-block feerate statistics and the head view come later. |
+| `indexer/` | Follows the chain over bitcoind JSON-RPC: `BlockSyncer` (polls `getbestblockhash`, optional ZMQ `hashblock` trigger) feeds `BlockIndexer`, which keeps a confirmation queue (a block is stored at `ConfirmationBlockCount` confirmations, default 6), reorg handling (a reorg inside the queue only trims it; a deeper one is fatal by default or reverts the confirmed view), the UTXO set of the addresses of interest (queryable as of any confirmed height), and an outbox of confirmed transactions. Per-block feerate statistics for the confirmed blocks and a head view above them (fee statistics only), and `FeeRateSource`, the deterministic base fee rate (see the fee statistics notes). |
 | `indexer/db/bbolt` | bbolt storage for the indexer (`NewDatabase`); the bucket layout and the read API (`indexer.StorageHandler`) are documented in the package. |
 | `wallet/` | BIP340 keys and the two-key `Wallet` (payment and fee) kept in a `secrets` manager, k-of-n `multi_a` Taproot scripts with the NUMS internal key, bech32m addresses for every network, BIP341 script-path sighash and signing, proof of possession. `Batch` with its compact record codec (`EncodeBatch` / `DecodeBatch`: unsigned `b`, per-input amounts and groups, both scripts, optional `cancel_b`), `BitcoinKeyWitness` (per-input signatures of one key), `CreateTxWitness` (a validator signs every input it controls) and `AssembleTxWitnesses` / `AssembleCancelWitnesses` (the relayer verifies each signature and builds the `multi_a` witness stacks). |
 | `sendtx/` | The SKY v1 deposit note (`OP_RETURN` with destination chain, receiver and fees) and its strict codec, `ParseDeposit` (the oracle's deposit validation: one bridge output, one SKY output, bridged amount, refund script), `CreateBridgingTx` / `CreateFundTx` (unsigned PSBT for the user's wallet) and `CreateSendTx` (generic transfer for e2e funding). |
@@ -62,6 +62,17 @@ value of the one output to the bridge address.
 - Redirects are not followed; configure the final URL.
 - `GetTx` and `GetTxStatus` of `BitcoindClient` need the node to run with `-txindex=1`.
 
+### Fee statistics notes
+
+- Per-block fee rate percentiles are weight-weighted as in `getblockstats`, in integer sat/kvB. `FeeRateSource.Reference` gives
+  `H_fee`, the block hash window and `BaseRate = clamp(median P75, MinFeeRate, MaxFeeRate)`; it fails closed (typed errors) when the
+  fee tip lags or is ahead of the node, the node's tip gives another `H_fee`, a window block is not on the node's chain, or
+  statistics are missing.
+- Trust: `provider.GetBlock` authenticates the transactions (Merkle root) and their witness data, hence the weight (BIP141
+  witness commitment). The prevout values, and so the fees, are the word of the validator's own node, like the UTXO indexing:
+  every validator must run its own node or a distinct vetted provider. A lying node can move the rate only within
+  `MinFeeRate`..`MaxFeeRate`, which has no default and must be set by the operator.
+
 ### Indexer notes
 
 ```go
@@ -91,15 +102,16 @@ txs, _ := db.GetUnprocessedConfirmedTxs(0)
 - A block is stored only with the prevout of every input (`getblock` verbosity 3). When the node cannot
   provide them (a pruned block without undo data) nothing is stored and the pass is retried.
 - Two indexers on the same chain agree on the consensus-relevant records of every block they both cover
-  (blocks, txids, outpoints, outputs, prevouts, fees, UTXO set, outbox order). Fields that depend on
-  witness data (`vsize`) are taken from the node and are not part of that guarantee.
+  (blocks, txids, outpoints, outputs, prevouts, fees, UTXO set, outbox order). `vsize` comes from
+  witness data that the provider checks against the block's BIP141 witness commitment; the prevout values behind
+  `fee` are the node's word.
 - The store is read directly through `indexer.StorageHandler`: latest confirmed point, block by height or
   hash, height-hash lookup, UTXOs as of a confirmed height (sorted by txid in display-hex order, then
   vout), transaction by txid. bbolt takes an exclusive lock on the file, so apex-bridge reads through the
   same in-process `*bbolt.BBoltDatabase` as the indexer; a second process cannot open the file.
-- Trust: each validator runs its own fully validating node. Heights, proof of work, retargeting and witness
-  data come from it unchecked (the provider verifies only that blocks hash to their header, the Merkle root
-  and the fees). Spends are found in the indexer's own UTXO set, not from the prevout scripts the node
+- Trust: each validator runs its own fully validating node. Heights, proof of work, retargeting and the prevout
+  values come from it unchecked (the provider verifies that blocks hash to their header, the Merkle root, the
+  witness commitment and that fees match the prevouts). Spends are found in the indexer's own UTXO set, not from the prevout scripts the node
   reports. Proof-of-work verification is a follow-up.
 - Start height: an input that spends a coin of interest the indexer never saw created stops the indexer
   with `ErrStartHeightTooHigh`, on every restart. Either `startHeight` is above that coin (lower it and reindex

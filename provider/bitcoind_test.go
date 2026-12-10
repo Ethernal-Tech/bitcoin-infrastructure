@@ -152,7 +152,7 @@ func requestID(t *testing.T, r *http.Request) string {
 func newTestBitcoind(t *testing.T, url string) *provider.BitcoindClient {
 	t.Helper()
 
-	client, err := provider.NewBitcoindClient(provider.BitcoindConfig{URL: url, Retry: fastRetry})
+	client, err := provider.NewBitcoindClient(provider.BitcoindConfig{Network: "regtest", URL: url, Retry: fastRetry})
 	require.NoError(t, err)
 
 	return client
@@ -197,20 +197,20 @@ func TestBitcoindConfigValidation(t *testing.T) {
 		cfg provider.BitcoindConfig
 		ok  bool
 	}{
-		"plain":            {provider.BitcoindConfig{URL: "http://127.0.0.1:8332"}, true},
-		"basic auth":       {provider.BitcoindConfig{URL: "https://h", User: "u", Password: "p"}, true},
-		"cookie":           {provider.BitcoindConfig{URL: "https://h", CookieFile: cookie}, true},
-		"key in url":       {provider.BitcoindConfig{URL: "https://host.example/v1/key"}, true},
-		"https with tls":   {provider.BitcoindConfig{URL: "https://h", TLS: provider.TLSConfig{InsecureSkipVerify: true}}, true},
+		"plain":            {provider.BitcoindConfig{Network: "regtest", URL: "http://127.0.0.1:8332"}, true},
+		"basic auth":       {provider.BitcoindConfig{Network: "regtest", URL: "https://h", User: "u", Password: "p"}, true},
+		"cookie":           {provider.BitcoindConfig{Network: "regtest", URL: "https://h", CookieFile: cookie}, true},
+		"key in url":       {provider.BitcoindConfig{Network: "regtest", URL: "https://host.example/v1/key"}, true},
+		"https with tls":   {provider.BitcoindConfig{Network: "regtest", URL: "https://h", TLS: provider.TLSConfig{InsecureSkipVerify: true}}, true},
 		"empty url":        {provider.BitcoindConfig{}, false},
-		"not a url":        {provider.BitcoindConfig{URL: "::"}, false},
-		"wrong scheme":     {provider.BitcoindConfig{URL: "ftp://h"}, false},
-		"no host":          {provider.BitcoindConfig{URL: "http://"}, false},
-		"both auth":        {provider.BitcoindConfig{URL: "http://h", User: "u", Password: "p", CookieFile: cookie}, false},
-		"password no user": {provider.BitcoindConfig{URL: "http://h", Password: "p"}, false},
-		"tls on http":      {provider.BitcoindConfig{URL: "http://h", TLS: provider.TLSConfig{InsecureSkipVerify: true}}, false},
-		"negative rps":     {provider.BitcoindConfig{URL: "http://h", RPS: -1}, false},
-		"missing ca file":  {provider.BitcoindConfig{URL: "https://h", TLS: provider.TLSConfig{CAFile: "/nonexistent.pem"}}, false},
+		"not a url":        {provider.BitcoindConfig{Network: "regtest", URL: "::"}, false},
+		"wrong scheme":     {provider.BitcoindConfig{Network: "regtest", URL: "ftp://h"}, false},
+		"no host":          {provider.BitcoindConfig{Network: "regtest", URL: "http://"}, false},
+		"both auth":        {provider.BitcoindConfig{Network: "regtest", URL: "http://h", User: "u", Password: "p", CookieFile: cookie}, false},
+		"password no user": {provider.BitcoindConfig{Network: "regtest", URL: "http://h", Password: "p"}, false},
+		"tls on http":      {provider.BitcoindConfig{Network: "regtest", URL: "http://h", TLS: provider.TLSConfig{InsecureSkipVerify: true}}, false},
+		"negative rps":     {provider.BitcoindConfig{Network: "regtest", URL: "http://h", RPS: -1}, false},
+		"missing ca file":  {provider.BitcoindConfig{Network: "regtest", URL: "https://h", TLS: provider.TLSConfig{CAFile: "/nonexistent.pem"}}, false},
 	} {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
@@ -230,7 +230,7 @@ func TestBitcoindConfigValidation(t *testing.T) {
 func TestBitcoindConfigStringHidesSecrets(t *testing.T) {
 	t.Parallel()
 
-	cfg := provider.BitcoindConfig{URL: "https://node.example/secret-api-key", User: "alice", Password: "hunter2"}
+	cfg := provider.BitcoindConfig{Network: "regtest", URL: "https://node.example/secret-api-key", User: "alice", Password: "hunter2"}
 
 	for _, s := range []string{cfg.String(), fmt.Sprintf("%v", cfg), fmt.Sprintf("%+v", cfg), fmt.Sprintf("%#v", cfg)} {
 		require.NotContains(t, s, "hunter2")
@@ -252,7 +252,7 @@ func TestBitcoindAuthHeader(t *testing.T) {
 		t.Parallel()
 
 		client, err := provider.NewBitcoindClient(
-			provider.BitcoindConfig{URL: node.URL, User: "alice", Password: "s3cret", Retry: fastRetry})
+			provider.BitcoindConfig{Network: "regtest", URL: node.URL, User: "alice", Password: "s3cret", Retry: fastRetry})
 		require.NoError(t, err)
 
 		_, err = client.GetBestBlockHash(context.Background())
@@ -269,7 +269,7 @@ func TestBitcoindAuthHeader(t *testing.T) {
 		cookie := filepath.Join(t.TempDir(), ".cookie")
 		require.NoError(t, os.WriteFile(cookie, []byte("__cookie__:first\n"), 0o600))
 
-		client, err := provider.NewBitcoindClient(provider.BitcoindConfig{URL: node.URL, CookieFile: cookie, Retry: fastRetry})
+		client, err := provider.NewBitcoindClient(provider.BitcoindConfig{Network: "regtest", URL: node.URL, CookieFile: cookie, Retry: fastRetry})
 		require.NoError(t, err)
 
 		_, err = client.GetBestBlockHash(context.Background())
@@ -300,7 +300,8 @@ func TestBitcoindAuthHeader(t *testing.T) {
 		t.Parallel()
 
 		client, err := provider.NewBitcoindClient(provider.BitcoindConfig{
-			URL: node.URL, CookieFile: filepath.Join(t.TempDir(), "missing"), Retry: fastRetry,
+			Network: "regtest",
+			URL:     node.URL, CookieFile: filepath.Join(t.TempDir(), "missing"), Retry: fastRetry,
 		})
 		require.NoError(t, err)
 
@@ -488,7 +489,8 @@ func TestBitcoindRetries(t *testing.T) {
 
 		node := newMockNode(t, func(rpcCall, int) rpcReply { return rpcReply{Status: http.StatusBadGateway, RawBody: "x"} })
 		client, err := provider.NewBitcoindClient(provider.BitcoindConfig{
-			URL: node.URL, Retry: provider.RetryConfig{RetryCount: 1, RetryWait: time.Millisecond},
+			Network: "regtest",
+			URL:     node.URL, Retry: provider.RetryConfig{RetryCount: 1, RetryWait: time.Millisecond},
 		})
 		require.NoError(t, err)
 
@@ -611,7 +613,8 @@ func TestBitcoindContext(t *testing.T) {
 		t.Cleanup(srv.Close)
 
 		client, err := provider.NewBitcoindClient(provider.BitcoindConfig{
-			URL: srv.URL, Retry: provider.RetryConfig{Timeout: 100 * time.Millisecond, RetryCount: 3, RetryWait: time.Millisecond},
+			Network: "regtest",
+			URL:     srv.URL, Retry: provider.RetryConfig{Timeout: 100 * time.Millisecond, RetryCount: 3, RetryWait: time.Millisecond},
 		})
 		require.NoError(t, err)
 
@@ -651,7 +654,7 @@ func TestBitcoindTLS(t *testing.T) {
 	t.Run("unknown certificate is refused by default", func(t *testing.T) {
 		t.Parallel()
 
-		err := get(t, provider.BitcoindConfig{})
+		err := get(t, provider.BitcoindConfig{Network: "regtest"})
 		require.Error(t, err)
 		require.NotContains(t, err.Error(), srv.URL)
 	})
@@ -659,13 +662,13 @@ func TestBitcoindTLS(t *testing.T) {
 	t.Run("CA file", func(t *testing.T) {
 		t.Parallel()
 
-		require.NoError(t, get(t, provider.BitcoindConfig{TLS: provider.TLSConfig{CAFile: caFile}}))
+		require.NoError(t, get(t, provider.BitcoindConfig{Network: "regtest", TLS: provider.TLSConfig{CAFile: caFile}}))
 	})
 
 	t.Run("insecure skip verify", func(t *testing.T) {
 		t.Parallel()
 
-		require.NoError(t, get(t, provider.BitcoindConfig{TLS: provider.TLSConfig{InsecureSkipVerify: true}}))
+		require.NoError(t, get(t, provider.BitcoindConfig{Network: "regtest", TLS: provider.TLSConfig{InsecureSkipVerify: true}}))
 	})
 
 	t.Run("CA file without a certificate", func(t *testing.T) {
@@ -674,7 +677,7 @@ func TestBitcoindTLS(t *testing.T) {
 		empty := filepath.Join(t.TempDir(), "empty.pem")
 		require.NoError(t, os.WriteFile(empty, []byte("not pem"), 0o600))
 
-		_, err := provider.NewBitcoindClient(provider.BitcoindConfig{URL: srv.URL, TLS: provider.TLSConfig{CAFile: empty}})
+		_, err := provider.NewBitcoindClient(provider.BitcoindConfig{Network: "regtest", URL: srv.URL, TLS: provider.TLSConfig{CAFile: empty}})
 		require.ErrorIs(t, err, provider.ErrInvalidConfig)
 	})
 }
@@ -697,7 +700,7 @@ func TestBitcoindRateLimit(t *testing.T) {
 
 	node := newMockNode(t, func(rpcCall, int) rpcReply { return result(strings.Repeat("ab", 32)) })
 
-	client, err := provider.NewBitcoindClient(provider.BitcoindConfig{URL: node.URL, RPS: 10, Retry: fastRetry})
+	client, err := provider.NewBitcoindClient(provider.BitcoindConfig{Network: "regtest", URL: node.URL, RPS: 10, Retry: fastRetry})
 	require.NoError(t, err)
 
 	start := time.Now().UTC()

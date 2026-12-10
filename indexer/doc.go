@@ -40,9 +40,10 @@
 // # What is trusted
 //
 // Each validator must run its own fully validating node (or a provider it trusts as much): the
-// indexer takes from it the heights, the proof of work and the retarget of the headers, the
-// witness data and the prevouts. The provider checks that a block hashes to its header, that the
-// transactions give the Merkle root and that fees match the prevouts; nothing here verifies proof
+// indexer takes from it the heights, the proof of work and the retarget of the headers, and the
+// prevouts (so the fees). The provider checks that a block hashes to its header, that the
+// transactions give the Merkle root, that the witness data matches the BIP141 witness commitment
+// and that fees match the prevouts; nothing here verifies proof
 // of work. BlockIndexerConfig.StartHash only pins the block at the start height, so a node on the
 // wrong chain is caught at the start; with StartHash set, a reorg of the anchor (the block below
 // the start height) or of the start block itself is fatal, never reverted: at once when the
@@ -69,8 +70,8 @@
 // block and index order, keyed by fixed-width big-endian encodings and hold no wall-clock time.
 // Two indexers that cover the same blocks agree on all of that, whatever heights they started at,
 // provided the first block they index is at or below the first block that pays an address of
-// interest. Fields that depend on witness data (Tx.VSize) are the node's word, as the Merkle root
-// does not commit to witnesses, and are not part of that guarantee.
+// interest. Tx.VSize comes from witness data that the provider checks against the block's witness
+// commitment; the prevout values behind Tx.Fee are the node's word.
 //
 // # Read API
 //
@@ -82,10 +83,51 @@
 // open the file. The outbox is Database.GetUnprocessedConfirmedTxs and
 // MarkConfirmedTxsProcessed. See the bucket layout in indexer/db/bbolt.
 //
+// # Head view and the fee rate
+//
+// Next to the confirmed view the indexer keeps per-block fee statistics for the blocks above the
+// confirmed height (the unconfirmed queue, the "head view"), keyed by height and block hash. The
+// head view exists for the fee rate only: head blocks are never used for UTXOs, deposits, the
+// outbox or batch confirmation, and nothing but BlockFeeStats is stored for them. A head block is
+// fetched once when it joins the queue (getblock with verbosity 3) and once more when it is
+// confirmed, but only within FeeStatsLookback blocks of the node's tip: catching up from far below
+// fetches each block once. A head block whose statistics cannot be computed is alerted on AlertCh
+// (ErrHeadFeeStatsUnavailable), has no row and does not stop the indexing. Confirmed statistics
+// older than FeeStatsRetention blocks are pruned. The statistics of a confirmed block are stored
+// with the block, in the same database
+// transaction, and the head row of that block is dropped. RollBackward deletes the head statistics
+// above the common ancestor, and they are computed again for the blocks of the new branch; a start
+// of the indexer drops them all and the replay of the unconfirmed blocks recomputes them. A deep
+// reorg that reverts confirmed blocks also removes their statistics. With a confirmation depth of
+// 1 there is no head: the tip block is confirmed at once.
+//
+// ComputeBlockFeeStats gives the weight-weighted fee rate percentiles (10, 25, 50, 75, 90) exactly
+// as Bitcoin Core's getblockstats defines them, in sat/kvB integers: floor(fee * 4000 / weight) per
+// transaction (the coinbase is left out), so floor(percentile / 1000) is the sat/vB value
+// getblockstats reports. A block without transactions besides the coinbase has all zeros. A block
+// whose prevouts are missing gives no statistics (fail closed): the call is repeated and nothing is
+// stored. A database written before fee statistics existed opens as it is (the new buckets are
+// added); its old confirmed blocks have no statistics and GetFeeStats answers
+// ErrFeeStatsUnavailable for them.
+//
+// FeeRateSource is what the batcher calls. H_fee = roundDown(tip, HeightRoundingThreshold) -
+// TipOffset, where tip is the newest block with statistics (GetFeeTip); the base rate is the
+// 75th percentile of the block at H_fee clamped to [MinFeeRate, MaxFeeRate], all integers in
+// sat/kvB, so validators that see the same block at H_fee compute the same rate whatever height
+// they started at or whether they restarted. The base rate is the median P75 of Window blocks
+// (default 1) ending at H_fee; Reference reads the tip and the window in one database snapshot and,
+// with a chain source, fails when the fee tip lags the node by more than MaxTipLag or a window
+// block is not the node's block at its height. MaxFeeRate has no default. FeeRateSource.Reference also
+// returns the hash of the
+// block at H_fee: the batcher must check that it is on its own best chain. IsNearRoundingBoundary
+// is the no-batch-period rule (the pattern of getNumberWithRoundingThresholdRoundDown): near a
+// boundary Reference fails with ErrNonActiveFeePeriod. A missing block, missing statistics or an
+// H_fee below the first indexed block is a typed error (ErrFeeStatsUnavailable,
+// ErrHeightNotIndexed), never a default rate. Validators that see different blocks at H_fee
+// (a reorg of that height) sign different transactions, and the missing quorum only costs time.
+//
 // # Extension points
 //
 // ConfirmedBlockHandler is called after each confirmed block with the block and its relevant
-// transactions. A head view that follows the tip (for fee statistics) is another
-// BlockSyncerHandler over the same ChainSource with a store of its own and a confirmation depth of
-// one; it shares nothing with the confirmed view and must never feed UTXOs or deposits.
+// transactions.
 package indexer

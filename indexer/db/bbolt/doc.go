@@ -16,6 +16,11 @@
 //	SpentUTXOs        spentHeight+txid+vout     -> indexer.UTXO  (spend history, with SpentHeight and SpentBy)
 //	CreatedUTXOs      height+txid+vout          -> 1 (index of the outputs a block created, for reverts)
 //	RevertedTxs       txid (32 bytes)           -> indexer.RevertedTx (deleted when the tx confirms again)
+//	ConfirmedFeeStats height (8 bytes)          -> indexer.BlockFeeStats (fee rate percentiles of a confirmed block)
+//	HeadFeeStats      height+hash (8+32 bytes)  -> indexer.BlockFeeStats (blocks above the confirmed one; fees only)
+//
+// The two fee statistics buckets are added to a database that lacks them when it is opened; the
+// blocks stored before have no statistics.
 //
 // Hash keys hold the bytes of the usual hex form of the hash (the reverse of the internal byte
 // order), so the keys of the UTXOs sort the way their hex strings do. Records hold no wall-clock
