@@ -79,6 +79,10 @@ type ChildParams struct {
 	Candidates []Input
 	// ChangeScript receives what the boost does not pay as fee.
 	ChangeScript []byte
+	// MaxFee is the most the boost may pay, in satoshis. It is required (above zero) so that a
+	// wrong or hostile feerate estimate cannot drain a relayer UTXO into the fee: a boost that
+	// would pay more fails with ErrFeeTooHigh.
+	MaxFee int64
 	// IncrementalRelayFee is DefaultIncrementalRelayFee (sat/kvB) when zero.
 	IncrementalRelayFee int64
 	// MinRelayFee is DefaultMinRelayFee (sat/kvB) when zero: the child alone pays at least it.
@@ -87,7 +91,9 @@ type ChildParams struct {
 	// boost evicts it and has to pay for it and for its own relay.
 	SiblingFee int64
 	// ReplacedFee is, when the parent is sent as a package that replaces transactions of the
-	// mempool (cancel_b replacing b and its boost), the total fee of everything it replaces.
+	// mempool (cancel_b replacing b), the total fee of everything it replaces: b and every
+	// descendant of b in the mempool (its boost child, or a receiver's child). Use ReplacedFee
+	// to add them up. Core refuses the replacement if this is short.
 	ReplacedFee int64
 }
 
@@ -141,6 +147,10 @@ func BuildChild(p ChildParams) (*Child, error) {
 		}
 	}
 
+	if err := rejectDuplicates(candidates); err != nil {
+		return nil, err
+	}
+
 	slices.SortFunc(candidates, func(a, b Input) int {
 		if c := cmp.Compare(b.Utxo.Value, a.Utxo.Value); c != 0 {
 			return c
@@ -148,10 +158,6 @@ func BuildChild(p ChildParams) (*Child, error) {
 
 		return compareOutPoints(a.Utxo.OutPoint, b.Utxo.OutPoint)
 	})
-
-	if err := rejectDuplicates(candidates); err != nil {
-		return nil, err
-	}
 
 	anchorIndex := uint32(anchor) //nolint:gosec // anchor is an index of TxOut
 	anchorPoint := *wire.NewOutPoint(&parentHash, anchorIndex)
@@ -182,6 +188,8 @@ func (p *ChildParams) validate() (anchor int, err error) {
 			ErrInvalidParams, p.Parent.Tx.Version)
 	case p.Parent.VSize < 1 || p.Parent.VSize > maxPayoutVSize || p.Parent.Fee < 0 || p.Parent.Fee > maxSatoshi:
 		return 0, fmt.Errorf("%w: parent size %d vB, fee %d sat", ErrInvalidParams, p.Parent.VSize, p.Parent.Fee)
+	case p.MaxFee < 1 || p.MaxFee > maxSatoshi:
+		return 0, fmt.Errorf("%w: maximum fee %d sat", ErrInvalidParams, p.MaxFee)
 	case p.TargetFeeRate < 1 || p.TargetFeeRate > MaxBaseFeeRate:
 		return 0, fmt.Errorf("%w: target fee rate %d sat/kvB is outside 1..%d",
 			ErrInvalidParams, p.TargetFeeRate, MaxBaseFeeRate)
@@ -197,8 +205,7 @@ func (p *ChildParams) validate() (anchor int, err error) {
 		return 0, fmt.Errorf("change script: %w", err)
 	}
 
-	anchor = slices.IndexFunc(p.Parent.Tx.TxOut, func(o *wire.TxOut) bool { return IsAnchorScript(o.PkScript) })
-	if anchor < 0 {
+	if anchor = anchorIndex(p.Parent.Tx); anchor < 0 {
 		return 0, ErrNoAnchor
 	}
 
@@ -260,6 +267,10 @@ func (p *ChildParams) attempt(anchorPoint wire.OutPoint, anchorOut *wire.TxOut, 
 		fee = max(fee, p.ReplacedFee+feeAtRate(packageVSize, p.IncrementalRelayFee)-p.Parent.Fee)
 	}
 
+	if fee > p.MaxFee {
+		return nil, false, fmt.Errorf("%w: the boost would pay %d sat, the maximum is %d sat", ErrFeeTooHigh, fee, p.MaxFee)
+	}
+
 	child.Fee = fee
 
 	change := total - fee
@@ -272,14 +283,56 @@ func (p *ChildParams) attempt(anchorPoint wire.OutPoint, anchorOut *wire.TxOut, 
 	return child, true, nil
 }
 
-func rejectDuplicates(sorted []Input) error {
-	for i := 1; i < len(sorted); i++ {
-		if sorted[i].Utxo.OutPoint == sorted[i-1].Utxo.OutPoint {
-			return fmt.Errorf("%w: %s", ErrDuplicateUtxo, sorted[i].Utxo.OutPoint)
+// rejectDuplicates refuses an outpoint listed twice, whatever the values given with it.
+func rejectDuplicates(inputs []Input) error {
+	points := make([]wire.OutPoint, len(inputs))
+	for i, in := range inputs {
+		points[i] = in.Utxo.OutPoint
+	}
+
+	slices.SortFunc(points, compareOutPoints)
+
+	for i := 1; i < len(points); i++ {
+		if points[i] == points[i-1] {
+			return fmt.Errorf("%w: %s", ErrDuplicateUtxo, points[i])
 		}
 	}
 
 	return nil
+}
+
+// ReplacedFee adds up the fees of the transactions a replacement evicts: the batch and every one
+// of its descendants in the relayer's mempool (a boost child, a receiver's child). Pass the
+// result as ChildParams.ReplacedFee when cancel_b is sent as a package. A negative fee is an
+// error, and so is a total above the supply.
+func ReplacedFee(fees ...int64) (int64, error) {
+	var total int64
+
+	for _, f := range fees {
+		if f < 0 {
+			return 0, fmt.Errorf("%w: negative fee %d", ErrInvalidParams, f)
+		}
+
+		var err error
+		if total, err = addAmounts(total, f); err != nil {
+			return 0, err
+		}
+	}
+
+	return total, nil
+}
+
+// anchorIndex returns the index of the protocol anchor of a payout or cancel: the last
+// pay-to-anchor output. The builders put it right before the tag, after every receiver, so an
+// anchor-shaped output a receiver might have sent itself never comes after it. -1 without one.
+func anchorIndex(tx *wire.MsgTx) int {
+	for i := len(tx.TxOut) - 1; i >= 0; i-- {
+		if IsAnchorScript(tx.TxOut[i].PkScript) {
+			return i
+		}
+	}
+
+	return -1
 }
 
 // Package is a parent and the child that boosts it, to be submitted together
@@ -288,7 +341,8 @@ type Package struct {
 	Parent, Child *wire.MsgTx
 }
 
-// NewPackage checks that child is a TRUC transaction that spends the P2A anchor of parent, and
+// NewPackage checks that child is a TRUC transaction that spends the protocol anchor of parent
+// (its last P2A output), and
 // returns the pair.
 func NewPackage(parent, child *wire.MsgTx) (*Package, error) {
 	if parent == nil || child == nil {
@@ -300,11 +354,10 @@ func NewPackage(parent, child *wire.MsgTx) (*Package, error) {
 			ErrInvalidParams, parent.Version, child.Version, wallet.BatchTxVersion)
 	}
 
-	hash := parent.TxHash()
+	hash, anchor := parent.TxHash(), anchorIndex(parent)
 
 	for _, in := range child.TxIn {
-		op := in.PreviousOutPoint
-		if op.Hash == hash && int(op.Index) < len(parent.TxOut) && IsAnchorScript(parent.TxOut[op.Index].PkScript) {
+		if anchor >= 0 && in.PreviousOutPoint.Hash == hash && int(in.PreviousOutPoint.Index) == anchor {
 			return &Package{Parent: parent, Child: child}, nil
 		}
 	}

@@ -100,10 +100,11 @@ func TestBuildBatchFeeIsExactAndOnlyFromFeeInputs(t *testing.T) {
 
 		fee, cancelFee, err := txbuilder.Fees(batch)
 		require.NoError(t, err)
-		require.Equal(t, ceilFee(vsize, rate, 120), fee, "rate %d", rate)
+		// never below the minimum relay rate of 1 sat/vB
+		require.Equal(t, max(ceilFee(vsize, rate, 120), int64(vsize)), fee, "rate %d", rate)
 
 		floor := fee + (int64(cancelVSize)*txbuilder.DefaultIncrementalRelayFee+999)/1000
-		require.Equal(t, max(ceilFee(cancelVSize, rate, 175), floor), cancelFee, "rate %d", rate)
+		require.Equal(t, max(ceilFee(cancelVSize, rate, 175), int64(cancelVSize), floor), cancelFee, "rate %d", rate)
 
 		// bridging side: inputs - receivers - fee receivers = bridging change
 		var bridgingIn, feeIn int64
@@ -250,13 +251,11 @@ func TestBuildBatchBridgingChange(t *testing.T) {
 	t.Parallel()
 
 	for _, tc := range []struct {
-		name         string
-		bridgingIn   int64
-		wantChange   bool
-		feeChangeAdd int64 // how much more the fee change holds than with no remainder
+		name       string
+		bridgingIn int64
+		wantChange bool
 	}{
 		{name: "exact", bridgingIn: 77_000},
-		{name: "dust remainder goes to the fee change", bridgingIn: 77_000 + 329, feeChangeAdd: 329},
 		{name: "remainder at dust is an output", bridgingIn: 77_000 + 330, wantChange: true},
 		{name: "large remainder", bridgingIn: 90_000, wantChange: true},
 	} {
@@ -286,8 +285,65 @@ func TestBuildBatchBridgingChange(t *testing.T) {
 		require.NoError(t, err)
 
 		feeChange := batch.Tx.TxOut[len(batch.Tx.TxOut)-3].Value
-		require.Equal(t, int64(1_000_000+2_000)+tc.feeChangeAdd-fee-240, feeChange, tc.name)
+		require.Equal(t, int64(1_000_000+2_000)-fee-240, feeChange, tc.name)
 	}
+}
+
+// TestBuildBatchNeverLeavesADustRemainderOnTheBridgingSide: the bridging address loses exactly
+// the receivers and the fee receivers. A remainder between 0 and dust is neither an output nor
+// a gift to the fee address: more UTXOs are selected so that the change reaches dust.
+func TestBuildBatchNeverLeavesADustRemainderOnTheBridgingSide(t *testing.T) {
+	t.Parallel()
+
+	// need is 77,000: 1 sat short of an output, and exactly 1 sat above need
+	for _, remainder := range []int64{1, 100, 329} {
+		p := payoutParams(t)
+		p.BridgingUtxos = []provider.Utxo{testUtxo("a", 0, 77_000+remainder), testUtxo("b", 0, 50_000)}
+
+		batch := mustBuild(t, p)
+		requireBridgingExact(t, batch, p, 77_000)
+
+		// the selection took both UTXOs, and the change is the larger remainder
+		require.Len(t, batch.Tx.TxIn, 3, "remainder %d", remainder)
+		require.Equal(t, 77_000+remainder+50_000-77_000, batch.Tx.TxOut[2].Value)
+	}
+
+	// with nothing more to select the build fails with a typed error: it is not given to the fee
+	p := payoutParams(t)
+	p.BridgingUtxos = []provider.Utxo{testUtxo("only", 0, 77_000+329)}
+
+	_, err := txbuilder.BuildBatch(p)
+	require.ErrorIs(t, err, txbuilder.ErrBridgingChangeDust)
+
+	// a UTXO that costs more to spend than it holds does not help either
+	p.BridgingUtxos = append(p.BridgingUtxos, testUtxo("tiny", 0, 200))
+
+	_, err = txbuilder.BuildBatch(p)
+	require.ErrorIs(t, err, txbuilder.ErrBridgingChangeDust)
+}
+
+// requireBridgingExact checks that the bridging side loses exactly need and the fee side pays
+// the whole network fee.
+func requireBridgingExact(t *testing.T, batch *wallet.Batch, p txbuilder.BatchParams, need int64) {
+	t.Helper()
+
+	var bridgingIn int64
+
+	for i, g := range batch.Groups {
+		if g == wallet.GroupBridging {
+			bridgingIn += batch.Amounts[i]
+		}
+	}
+
+	var bridgingOut int64
+
+	for _, o := range batch.Tx.TxOut {
+		if bytes.Equal(o.PkScript, p.Bridge.PkScript()) {
+			bridgingOut += o.Value
+		}
+	}
+
+	require.Equal(t, need, bridgingIn-bridgingOut, "the bridging address loses exactly the receivers and fee receivers")
 }
 
 func TestBuildBatchFeePool(t *testing.T) {
@@ -526,7 +582,7 @@ func TestBuildBatchEffectiveValue(t *testing.T) {
 	require.ErrorIs(t, err, txbuilder.ErrInsufficientFunds)
 
 	// one satoshi above the cost is worth spending
-	p.BridgingUtxos = []provider.Utxo{testUtxo("ok", 0, 76_900), testUtxo("edge", 0, 322)}
+	p.BridgingUtxos = []provider.Utxo{testUtxo("ok", 0, 76_900), testUtxo("edge", 0, 500)}
 
 	batch = mustBuild(t, p)
 	require.Len(t, batch.Tx.TxIn, 3)
@@ -658,7 +714,8 @@ func TestBuildBatchTooManyOutputs(t *testing.T) {
 	}
 
 	_, err := txbuilder.BuildBatch(p)
-	require.ErrorIs(t, err, txbuilder.ErrTooManyInputs, "300 outputs leave no room for an input")
+	require.ErrorIs(t, err, txbuilder.ErrTooManyOutputs, "300 outputs leave no room for an input")
+	require.NotErrorIs(t, err, txbuilder.ErrTooManyInputs)
 }
 
 func TestBuildBatchRejectsNonStandardAndDustReceivers(t *testing.T) {

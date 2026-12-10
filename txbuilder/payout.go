@@ -46,14 +46,21 @@ type BatchParams struct {
 	BatchID uint64
 	// Height is the reference height H, written into nLockTime of the batch.
 	Height uint32
-	// SigningHeight is H_b, the head height at signing. cancel_b is final CancelAfterBlocks
-	// blocks after it.
+	// SigningHeight is H_b, the head height at signing, and at least Height (cancel_b must
+	// never be final before b). nLockTime of cancel_b is SigningHeight + CancelAfterBlocks: it
+	// enters the mempool once the tip has reached that height and can be mined in the next block
+	// at the earliest, H_b + 7 with the default.
 	SigningHeight uint32
-	// BaseFeeRate is the base fee rate in sat/kvB, between 1 and MaxBaseFeeRate. The batch pays
-	// BatchFeeMultiplierPct percent of it and the cancel CancelFeeMultiplierPct percent.
+	// BaseFeeRate is the base fee rate in sat/kvB, between 1 and MaxBaseFeeRate. The caller has
+	// already clamped it to its configured minimum and maximum rate; the builder only refuses
+	// values outside 1..MaxBaseFeeRate. The batch pays BatchFeeMultiplierPct percent of it and
+	// the cancel CancelFeeMultiplierPct percent, never less than MinRelayFee.
 	BaseFeeRate int64
+	// MinRelayFee is the lowest rate in sat/kvB any transaction of the pair pays. A zero value
+	// means DefaultMinRelayFee (1000).
+	MinRelayFee int64
 	// IncrementalRelayFee is the incremental relay fee in sat/kvB that the cancel must add on
-	// top of the batch fee to replace it. DefaultIncrementalRelayFee when zero.
+	// top of the batch fee to replace it. A zero value means DefaultIncrementalRelayFee.
 	IncrementalRelayFee int64
 	// BatchFeeMultiplierPct is DefaultBatchFeeMultiplierPct (120) when zero.
 	BatchFeeMultiplierPct int64
@@ -66,6 +73,8 @@ type BatchParams struct {
 	MaxFeeUtxoCount int
 	// MinBridgingInputs asks the coin selection to pad the batch with further bridging UTXOs
 	// up to this many inputs (consolidation), as far as the input limit allows. 0 for none.
+	// Padding is best effort: when it makes the fee pool insufficient the batch is built
+	// without it.
 	MinBridgingInputs int
 
 	// Receivers are the payouts. They are aggregated per scriptPubKey and sorted.
@@ -78,7 +87,9 @@ type BatchParams struct {
 	// are not part of BridgingUtxos.
 	ReservedBridgingInputs []provider.Utxo
 	// BridgingUtxos and FeeUtxos are the confirmed UTXOs of the bridging and the fee address,
-	// in any order. Confirmed is not checked: the caller passes the confirmed view.
+	// in any order. A UTXO that is not Confirmed is refused (ErrInvalidParams). Order inside a
+	// group is by outpoint: the transaction id as displayed (hex of the reversed hash), then
+	// the index; anything that must reproduce the batch (the oracle) has to use that order.
 	BridgingUtxos []provider.Utxo
 	FeeUtxos      []provider.Utxo
 
@@ -96,6 +107,7 @@ type config struct {
 func (p BatchParams) normalize() (*config, error) {
 	c := &config{BatchParams: p}
 
+	c.MinRelayFee = cmp.Or(c.MinRelayFee, DefaultMinRelayFee)
 	c.IncrementalRelayFee = cmp.Or(c.IncrementalRelayFee, DefaultIncrementalRelayFee)
 	c.BatchFeeMultiplierPct = cmp.Or(c.BatchFeeMultiplierPct, DefaultBatchFeeMultiplierPct)
 	c.CancelFeeMultiplierPct = cmp.Or(c.CancelFeeMultiplierPct, DefaultCancelFeeMultiplierPct)
@@ -108,6 +120,11 @@ func (p BatchParams) normalize() (*config, error) {
 	case c.BaseFeeRate < 1 || c.BaseFeeRate > MaxBaseFeeRate:
 		return nil, fmt.Errorf("%w: base fee rate %d sat/kvB is outside 1..%d",
 			ErrInvalidParams, c.BaseFeeRate, MaxBaseFeeRate)
+	case c.MinRelayFee < 0 || c.MinRelayFee > MaxBaseFeeRate:
+		return nil, fmt.Errorf("%w: minimum relay fee %d sat/kvB", ErrInvalidParams, c.MinRelayFee)
+	case c.Height > c.SigningHeight:
+		return nil, fmt.Errorf("%w: reference height %d is above the signing height %d: cancel_b would be final"+
+			" before b", ErrInvalidParams, c.Height, c.SigningHeight)
 	case c.IncrementalRelayFee < 0 || c.IncrementalRelayFee > MaxBaseFeeRate:
 		return nil, fmt.Errorf("%w: incremental relay fee %d sat/kvB", ErrInvalidParams, c.IncrementalRelayFee)
 	case c.BatchFeeMultiplierPct < pctDivisor || c.BatchFeeMultiplierPct > maxMultiplierPct:
@@ -158,35 +175,68 @@ func maxInputs(outputVSize, usedWU, inputWU int) int {
 	return max(budgetWU/inputWU, 0)
 }
 
+// ReceiverOutputBudget returns the virtual bytes a batch has left for its receiver outputs: the
+// TRUC limit of 10,000 vB less the fixed part, the two change outputs, the anchor, the tag, and
+// one bridging and one fee input. Sum OutputVSize of the aggregated receivers and compare; for
+// P2TR receivers (43 vB) the cap is the budget divided by 43. The batcher splits the receivers
+// over several batches when they do not fit, which BuildBatch reports as ErrTooManyOutputs.
+// The figure assumes at most 252 outputs, as the count then takes one byte.
+func ReceiverOutputBudget(bridge, fee *wallet.MultiATaprootScript) int {
+	return receiverBudget(InputWeight(bridge), InputWeight(fee), 1)
+}
+
+// receiverBudget is ReceiverOutputBudget for a batch with the given number of outputs in all.
+func receiverBudget(bridgeWU, feeWU, outputs int) int {
+	countExtra := wire.VarIntSerializeSize(uint64(outputs)) - 1 //nolint:gosec // outputs is not negative
+	fixed := payoutOverheadVSize + countExtra + 2*p2trOutputVSize + anchorVSize + tagVSize
+	budgetWU := (maxPayoutVSize-fixed)*weightPerByte - bridgeWU - feeWU
+
+	return max(budgetWU/weightPerByte, 0)
+}
+
 // BuildBatch builds the payout batch b and its pre-signed cancel_b as one wallet.Batch, the
 // record every validator signs. The same parameters give the same bytes on every machine.
 //
 // Inputs are the bridging UTXOs chosen by the Cardano-style coin selection, then the fee UTXOs,
 // each group sorted by outpoint. Outputs, in order: the receivers aggregated per script and
-// sorted by (script, amount); the bridging change when it reaches dust (a smaller remainder
-// goes to the fee change); one fee change; the P2A anchor of AnchorValue; the SKYB tag. The
-// bridging side pays exactly the receivers and the fee receivers, so the network fee comes only
-// from the fee inputs. The fee is ceil(vsize x base rate x multiplier) with the exact vsize of
-// the signed transaction.
+// sorted by (script, amount); the bridging change when there is one; one fee change; the P2A
+// anchor of AnchorValue; the SKYB tag. The bridging side pays exactly the receivers and the fee
+// receivers, so the network fee comes only from the fee inputs: when the selection would leave
+// a remainder between 0 and the dust limit, it is repeated for a larger amount so that the
+// change reaches dust (ErrBridgingChangeDust when no such selection exists). The fee is
+// ceil(vsize x base rate x multiplier) with the exact vsize of the signed transaction, and at
+// least MinRelayFee.
 //
 // Fee inputs are added one at a time (up to MaxFeeUtxoCount, largest first) until the fee pool
 // pays b and cancel_b; if they never do, the error wraps ErrFeePoolInsufficient. Other errors
 // wrap ErrNonStandardScript, ErrDustOutput, ErrInsufficientFunds, ErrTooManyInputs,
-// ErrDuplicateUtxo or ErrInvalidParams.
+// ErrTooManyOutputs, ErrBridgingChangeDust, ErrDuplicateUtxo or ErrInvalidParams.
 func BuildBatch(p BatchParams) (*wallet.Batch, error) {
 	cfg, err := p.normalize()
 	if err != nil {
 		return nil, err
 	}
 
-	receivers, err := aggregateReceivers(p.Receivers)
+	batch, err := cfg.build()
+	if err != nil && cfg.MinBridgingInputs > 0 && errors.Is(err, ErrFeePoolInsufficient) {
+		// consolidation padding is best effort: it must not be what stops a payout
+		cfg.MinBridgingInputs = 0
+
+		return cfg.build()
+	}
+
+	return batch, err
+}
+
+func (cfg *config) build() (*wallet.Batch, error) {
+	receivers, err := cfg.aggregateReceivers()
 	if err != nil {
 		return nil, err
 	}
 
 	var feeReceivers int64
 
-	for _, amount := range p.FeeReceivers {
+	for _, amount := range cfg.FeeReceivers {
 		if amount < 0 {
 			return nil, fmt.Errorf("%w: negative fee receiver amount", ErrInvalidParams)
 		}
@@ -196,22 +246,30 @@ func BuildBatch(p BatchParams) (*wallet.Batch, error) {
 		}
 	}
 
-	bridging, reserved, fees, err := prepareUtxos(p)
+	bridging, reserved, fees, err := prepareUtxos(cfg.BatchParams)
 	if err != nil {
 		return nil, err
 	}
 
 	var receiversOut int64
 
-	outputVSize := 2 * p2trOutputVSize // bridging change and fee change
+	receiversVSize := 0
 
 	for _, r := range receivers {
 		if receiversOut, err = addAmounts(receiversOut, r.Amount); err != nil {
 			return nil, err
 		}
 
-		outputVSize += OutputVSize(r.PkScript)
+		receiversVSize += OutputVSize(r.PkScript)
 	}
+
+	// receivers, two changes, the anchor and the tag
+	if budget := receiverBudget(cfg.batchWU, cfg.feeWU, len(receivers)+4); receiversVSize > budget {
+		return nil, fmt.Errorf("%w: %d receiver outputs take %d vB, at most %d vB fit one batch",
+			ErrTooManyOutputs, len(receivers), receiversVSize, budget)
+	}
+
+	outputVSize := 2*p2trOutputVSize + receiversVSize // with the bridging change and the fee change
 
 	need, err := addAmounts(receiversOut, feeReceivers)
 	if err != nil {
@@ -221,6 +279,7 @@ func BuildBatch(p BatchParams) (*wallet.Batch, error) {
 	// An input is worth spending only when it adds less in fees than it holds.
 	minValue := ceilDiv(int64(cfg.batchWU)*cfg.BaseFeeRate*cfg.BatchFeeMultiplierPct,
 		weightPerByte*vbytesPerKvB*pctDivisor)
+	bridgeDust := DustThreshold(cfg.Bridge.PkScript())
 
 	var poolErr error
 
@@ -229,6 +288,18 @@ func BuildBatch(p BatchParams) (*wallet.Batch, error) {
 		limit := min(maxInputs(outputVSize, nFee*cfg.feeWU, cfg.batchWU), wallet.MaxWitnessSignatures)
 
 		selected, err := selectBridging(bridging, reserved, need, limit, cfg.MinBridgingInputs, minValue)
+		if err == nil {
+			// the bridging address loses exactly the receivers and the fee receivers: a remainder
+			// below dust is no output and no fee, so more is selected until the change is dust
+			if remainder := sumValues(selected) - need; remainder > 0 && remainder < bridgeDust {
+				selected, err = selectBridging(bridging, reserved, need+bridgeDust, limit, cfg.MinBridgingInputs, minValue)
+				if err != nil {
+					err = fmt.Errorf("%w: %d sat would be left over, below the dust limit of %d sat: %w",
+						ErrBridgingChangeDust, remainder, bridgeDust, err)
+				}
+			}
+		}
+
 		if err != nil {
 			if poolErr != nil {
 				return nil, poolErr
@@ -256,12 +327,23 @@ func BuildBatch(p BatchParams) (*wallet.Batch, error) {
 	return nil, poolErr
 }
 
-// aggregateReceivers merges the receivers per script and sorts them by (script, amount),
-// without map iteration. Every merged output must be a standard output above dust.
-func aggregateReceivers(in []Receiver) ([]Receiver, error) {
-	sorted := make([]Receiver, 0, len(in))
+func sumValues(utxos []provider.Utxo) int64 {
+	var sum int64
 
-	for i, r := range in {
+	for _, u := range utxos {
+		sum += u.Value
+	}
+
+	return sum
+}
+
+// aggregateReceivers merges the receivers per script and sorts them by (script, amount),
+// without map iteration. Every merged output must be a standard output above dust and none may
+// pay to the bridging or the fee address itself.
+func (cfg *config) aggregateReceivers() ([]Receiver, error) {
+	sorted := make([]Receiver, 0, len(cfg.Receivers))
+
+	for i, r := range cfg.Receivers {
 		if len(r.PkScript) == 0 {
 			return nil, fmt.Errorf("%w: receiver %d has no script", ErrInvalidParams, i)
 		}
@@ -299,6 +381,10 @@ func aggregateReceivers(in []Receiver) ([]Receiver, error) {
 	}
 
 	for _, r := range out {
+		if bytes.Equal(r.PkScript, cfg.Bridge.PkScript()) || bytes.Equal(r.PkScript, cfg.Fee.PkScript()) {
+			return nil, fmt.Errorf("%w: receiver %x is the bridging or the fee address", ErrInvalidParams, r.PkScript)
+		}
+
 		if err := ValidateOutput(r.PkScript, r.Amount); err != nil {
 			return nil, fmt.Errorf("receiver %x: %w", r.PkScript, err)
 		}
@@ -321,6 +407,10 @@ func prepareUtxos(p BatchParams) (bridging, reserved, fees []provider.Utxo, err 
 		for _, u := range list {
 			if u.Value < 1 || u.Value > maxSatoshi {
 				return nil, nil, nil, fmt.Errorf("%w: UTXO %s has value %d", ErrInvalidParams, u.OutPoint, u.Value)
+			}
+
+			if !u.Confirmed {
+				return nil, nil, nil, fmt.Errorf("%w: UTXO %s is not confirmed", ErrInvalidParams, u.OutPoint)
 			}
 
 			all = append(all, u.OutPoint)
@@ -352,42 +442,28 @@ func prepareUtxos(p BatchParams) (bridging, reserved, fees []provider.Utxo, err 
 
 // assemble builds b and cancel_b for one choice of inputs.
 //
-// Two passes, as the Cardano batcher does: a draft with a fee of zero is measured with the
-// batch's own signed-size computation, the fee follows from that size, the fee change is set,
-// and the result is measured again; the larger fee wins.
+// The signed size of a transaction does not depend on the values of its outputs (they take eight
+// bytes whatever they are), so one measurement of a draft whose fee change pays no fee fixes the
+// fee, and the fee change is set from it.
 func (c *config) assemble(
 	receivers []Receiver, bridgingIns, feeIns []provider.Utxo, feeReceivers int64,
 ) (*wallet.Batch, error) {
-	var bridgingIn, feeIn, receiversOut int64
-
-	for _, u := range bridgingIns {
-		bridgingIn += u.Value
-	}
-
-	for _, u := range feeIns {
-		feeIn += u.Value
-	}
+	var receiversOut int64
 
 	for _, r := range receivers {
 		receiversOut += r.Amount
 	}
 
+	bridgingIn, feeIn := sumValues(bridgingIns), sumValues(feeIns)
+
+	// the selection leaves no remainder below dust, so the change is an output or nothing
 	bridgingChange := bridgingIn - receiversOut - feeReceivers
-	if bridgingChange < 0 {
+	if bridgingChange < 0 || (bridgingChange > 0 && bridgingChange < DustThreshold(c.Bridge.PkScript())) {
 		return nil, fmt.Errorf("%w: the bridging inputs hold %d sat, the batch pays %d sat",
 			ErrInsufficientFunds, bridgingIn, receiversOut+feeReceivers)
 	}
 
-	// A bridging remainder that is dust would be an unrelayable output: it goes to the fee change.
-	bridgeDust := DustThreshold(c.Bridge.PkScript())
-
-	var dustToFee int64
-
-	if bridgingChange < bridgeDust {
-		dustToFee, bridgingChange = bridgingChange, 0
-	}
-
-	pool := feeIn + feeReceivers + dustToFee
+	pool := feeIn + feeReceivers
 	feeDust := DustThreshold(c.Fee.PkScript())
 
 	if pool < AnchorValue+feeDust {
@@ -431,45 +507,28 @@ func (c *config) assemble(
 	batch.Tx.AddTxOut(wire.NewTxOut(AnchorValue, AnchorScript()))
 	batch.Tx.AddTxOut(wire.NewTxOut(0, BatchTagScript(c.BatchID)))
 
-	feeAt := func(vsize int) int64 { return feeCeil(vsize, c.BaseFeeRate, c.BatchFeeMultiplierPct) }
-
-	setFee := func(fee int64) error {
-		if pool-AnchorValue-fee < feeDust {
-			return fmt.Errorf("%w: a fee of %d sat leaves %d sat of the fee pool, the anchor of %d sat"+
-				" and a fee change of at least %d sat do not fit",
-				ErrFeePoolInsufficient, fee, pool, AnchorValue, feeDust)
-		}
-
-		batch.Tx.TxOut[feeChangeIndex].Value = pool - AnchorValue - fee
-
-		return nil
-	}
-
-	// pass 1: the draft pays no fee; its size sets the first fee
+	// the draft pays no fee: the fee change is the whole pool less the anchor
 	vsize, _, err := batch.SignedVSize()
 	if err != nil {
 		return nil, fmt.Errorf("measure batch: %w", err)
 	}
 
-	fee := feeAt(vsize)
-	if err := setFee(fee); err != nil {
-		return nil, err
+	fee := max(feeCeil(vsize, c.BaseFeeRate, c.BatchFeeMultiplierPct), feeAtRate(vsize, c.MinRelayFee))
+
+	if pool-AnchorValue-fee < feeDust {
+		return nil, fmt.Errorf("%w: a fee of %d sat leaves %d sat of the fee pool, the anchor of %d sat"+
+			" and a fee change of at least %d sat do not fit",
+			ErrFeePoolInsufficient, fee, pool, AnchorValue, feeDust)
 	}
 
-	// pass 2: measured again with the fee change in place; the larger fee wins
-	if vsize, _, err = batch.SignedVSize(); err != nil {
-		return nil, fmt.Errorf("measure batch: %w", err)
-	}
-
-	if err := setFee(max(fee, feeAt(vsize))); err != nil {
-		return nil, err
-	}
+	batch.Tx.TxOut[feeChangeIndex].Value = pool - AnchorValue - fee
 
 	cancel, err := BuildCancel(batch, CancelParams{
 		BatchID:                c.BatchID,
 		SigningHeight:          c.SigningHeight,
 		CancelAfterBlocks:      c.CancelAfterBlocks,
 		BaseFeeRate:            c.BaseFeeRate,
+		MinRelayFee:            c.MinRelayFee,
 		CancelFeeMultiplierPct: c.CancelFeeMultiplierPct,
 		IncrementalRelayFee:    c.IncrementalRelayFee,
 	})

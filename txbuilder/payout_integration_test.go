@@ -279,7 +279,8 @@ func TestIntegrationBatchSizeAndFeeMatchBitcoind(t *testing.T) {
 
 			p := f.batchParams(t, []int64{100_000, 100_000, 100_000}, receivers)
 			// built far enough back that cancel_b is final already, so that Core can measure it
-			p.SigningHeight = p.Height - txbuilder.DefaultCancelAfterBlocks
+			p.Height -= txbuilder.DefaultCancelAfterBlocks
+			p.SigningHeight = p.Height
 
 			batch := mustBuild(t, p)
 			require.Len(t, batch.Tx.TxOut, len(receivers)+4)
@@ -505,7 +506,7 @@ func TestIntegrationCancelWaitsForItsLockTimeThenReplacesTheBatch(t *testing.T) 
 	parent, err := txbuilder.CancelParent(batch)
 	require.NoError(t, err)
 
-	_, child := f.boost(t, parent, txbuilder.ChildParams{TargetFeeRate: 20_000})
+	_, child := f.boost(t, parent, txbuilder.ChildParams{MaxFee: testMaxFee, TargetFeeRate: 20_000})
 	send(t, node, child)
 	node.Mine(t, 1)
 
@@ -577,6 +578,10 @@ func (f *regtestFixture) boost(
 	t.Helper()
 
 	params.Parent = *parent
+	if params.MaxFee == 0 {
+		params.MaxFee = testMaxFee
+	}
+
 	params.ChangeScript = pkScript(t, f.node.NewAddress(t))
 	params.Candidates = []txbuilder.Input{f.relayerInput(t, 1_000_000)}
 
@@ -632,7 +637,7 @@ func TestIntegrationBoostUnsticksAStuckBatch(t *testing.T) {
 
 	const target = 10_000 // sat/kvB
 
-	child, signedChild := f.boost(t, parent, txbuilder.ChildParams{TargetFeeRate: target})
+	child, signedChild := f.boost(t, parent, txbuilder.ChildParams{MaxFee: testMaxFee, TargetFeeRate: target})
 
 	// the child spends the anchor of b: Core takes it as a TRUC child
 	results := testAccept(t, node, signedChild)
@@ -678,7 +683,7 @@ func TestIntegrationBoostSubmitsWithItsParentAsAPackage(t *testing.T) {
 	parent, err := txbuilder.BatchParent(batch)
 	require.NoError(t, err)
 
-	child, signedChild := f.boost(t, parent, txbuilder.ChildParams{TargetFeeRate: 10_000})
+	child, signedChild := f.boost(t, parent, txbuilder.ChildParams{MaxFee: testMaxFee, TargetFeeRate: 10_000})
 
 	pkg, err := txbuilder.NewPackage(signed, signedChild)
 	require.NoError(t, err)
@@ -751,7 +756,7 @@ func TestIntegrationBoostEvictsAReceiversPinChild(t *testing.T) {
 	require.NoError(t, err)
 
 	child, signedChild := f.boost(t, parent, txbuilder.ChildParams{
-		TargetFeeRate: 10_000, SiblingFee: pinFee, IncrementalRelayFee: 1_000,
+		MaxFee: testMaxFee, TargetFeeRate: 10_000, SiblingFee: pinFee, IncrementalRelayFee: 1_000,
 	})
 
 	// the boost pays for the target rate and also for the pin it evicts
@@ -765,4 +770,200 @@ func TestIntegrationBoostEvictsAReceiversPinChild(t *testing.T) {
 	node.Mine(t, 1)
 	require.False(t, inMempool(t, node, signed))
 	require.False(t, inMempool(t, node, signedChild))
+}
+
+// pinChild spends output 0 of b (the only receiver, a wallet address) in a TRUC child that pays
+// the given fee, and sends it.
+func (f *regtestFixture) pinChild(t *testing.T, b *wire.MsgTx, fee int64) *wire.MsgTx {
+	t.Helper()
+
+	var raw string
+
+	f.node.WalletCall(t, "createrawtransaction", &raw,
+		[]map[string]any{{"txid": b.TxHash().String(), "vout": 0}},
+		[]map[string]json.Number{{f.node.NewAddress(t): json.Number(regtest.FormatBTC(b.TxOut[0].Value - fee))}},
+		0, true, 3)
+
+	var pin struct {
+		Hex      string `json:"hex"`
+		Complete bool   `json:"complete"`
+	}
+
+	f.node.WalletCall(t, "signrawtransactionwithwallet", &pin, raw, []map[string]any{{
+		"txid": b.TxHash().String(), "vout": 0,
+		"scriptPubKey": hex.EncodeToString(b.TxOut[0].PkScript),
+		"amount":       json.Number(regtest.FormatBTC(b.TxOut[0].Value)),
+	}})
+	require.True(t, pin.Complete)
+
+	tx := decodeTx(t, pin.Hex)
+	send(t, f.node, tx)
+
+	return tx
+}
+
+type packageResult struct {
+	PackageMsg string   `json:"package_msg"`
+	Replaced   []string `json:"replaced-transactions"`
+}
+
+// cancelPackage sends cancel_b with the boost that pays for everything cancel_b evicts, as one
+// package, and checks that the evicted transactions are exactly the expected ones.
+func (f *regtestFixture) cancelPackage(
+	t *testing.T, batch *wallet.Batch, signedCancel *wire.MsgTx, replacedFee int64, evicted ...*wire.MsgTx,
+) {
+	t.Helper()
+
+	parent, err := txbuilder.CancelParent(batch)
+	require.NoError(t, err)
+
+	child, signedChild := f.boost(t, parent, txbuilder.ChildParams{
+		TargetFeeRate: 20_000, ReplacedFee: replacedFee,
+	})
+	require.Greater(t, child.Fee, replacedFee-parent.Fee, "the package pays for what it evicts")
+
+	pkg, err := txbuilder.NewPackage(signedCancel, signedChild)
+	require.NoError(t, err)
+
+	var result packageResult
+
+	raws := make([]string, 0, 2)
+	for _, tx := range pkg.Txs() {
+		raws = append(raws, txHex(t, tx))
+	}
+
+	f.node.Call(t, "submitpackage", &result, raws)
+	require.Equal(t, "success", result.PackageMsg)
+
+	for _, tx := range evicted {
+		require.Contains(t, result.Replaced, tx.TxHash().String())
+		require.False(t, inMempool(t, f.node, tx), "evicted")
+	}
+
+	require.Len(t, result.Replaced, len(evicted))
+	require.True(t, inMempool(t, f.node, signedCancel))
+	require.True(t, inMempool(t, f.node, signedChild))
+
+	f.node.Mine(t, 1)
+	require.False(t, inMempool(t, f.node, signedCancel))
+	require.False(t, inMempool(t, f.node, signedChild))
+}
+
+// stuckAtLockTime builds b, sends it and mines until cancel_b is final, with b still in the
+// mempool because it pays less than the miner's floor.
+func (f *regtestFixture) stuckAtLockTime(
+	t *testing.T, between func(batch *wallet.Batch, signed *wire.MsgTx),
+) (batch *wallet.Batch, signed, signedCancel *wire.MsgTx) {
+	t.Helper()
+
+	p := f.batchParams(t, []int64{300_000, 200_000}, []txbuilder.Receiver{
+		{PkScript: pkScript(t, f.node.NewAddress(t)), Amount: 400_000},
+	})
+	batch = mustBuild(t, p)
+	signed, signedCancel = f.signPair(t, batch)
+
+	send(t, f.node, signed)
+	between(batch, signed)
+
+	lockTime := p.SigningHeight + txbuilder.DefaultCancelAfterBlocks
+
+	for tip := f.node.BlockCount(t); tip < int64(lockTime); tip++ {
+		f.node.Mine(t, 1)
+	}
+
+	require.True(t, inMempool(t, f.node, signed), "b is still stuck")
+
+	return batch, signed, signedCancel
+}
+
+// TestIntegrationCancelReplacesABoostedBatch is the path that keeps funds from being stuck: b
+// and the relayer's boost are in the mempool, the cancel's lock time has come, cancel_b alone
+// cannot replace them (it pays less than both), and the package of cancel_b and a child that
+// pays for everything evicted can.
+func TestIntegrationCancelReplacesABoostedBatch(t *testing.T) {
+	t.Parallel()
+
+	node := regtest.StartLocal(t, stuckNodeArgs...)
+	f := newRegtestFixture(t, node, 4)
+
+	var boost *txbuilder.Child
+
+	var signedBoost *wire.MsgTx
+
+	batch, signed, signedCancel := f.stuckAtLockTime(t, func(batch *wallet.Batch, signed *wire.MsgTx) {
+		parent, err := txbuilder.BatchParent(batch)
+		require.NoError(t, err)
+
+		// a boost that still leaves the package under the miner's floor
+		boost, signedBoost = f.boost(t, parent, txbuilder.ChildParams{TargetFeeRate: 2_000})
+		send(t, node, signedBoost)
+	})
+
+	res := accept(t, node, signedCancel)
+	require.False(t, res.Allowed, "cancel_b alone pays less than b and its boost")
+	require.Contains(t, res.RejectReason, "insufficient fee")
+
+	parent, err := txbuilder.BatchParent(batch)
+	require.NoError(t, err)
+
+	replaced, err := txbuilder.ReplacedFee(parent.Fee, boost.Fee)
+	require.NoError(t, err)
+
+	f.cancelPackage(t, batch, signedCancel, replaced, signed, signedBoost)
+}
+
+// TestIntegrationCancelReplacesABatchWithAReceiversPin: a receiver's child (paying well) sits on
+// b, so no boost fits; the package evicts b and the pin.
+func TestIntegrationCancelReplacesABatchWithAReceiversPin(t *testing.T) {
+	t.Parallel()
+
+	node := regtest.StartLocal(t, stuckNodeArgs...)
+	f := newRegtestFixture(t, node, 4)
+
+	const pinFee = 1_500
+
+	var pin *wire.MsgTx
+
+	batch, signed, signedCancel := f.stuckAtLockTime(t, func(_ *wallet.Batch, signed *wire.MsgTx) {
+		pin = f.pinChild(t, signed, pinFee)
+	})
+
+	// b and the pin together stay under the miner's floor of 5 sat/vB
+	require.True(t, inMempool(t, node, pin))
+
+	res := accept(t, node, signedCancel)
+	require.False(t, res.Allowed)
+	require.Contains(t, res.RejectReason, "insufficient fee")
+
+	parent, err := txbuilder.BatchParent(batch)
+	require.NoError(t, err)
+
+	replaced, err := txbuilder.ReplacedFee(parent.Fee, pinFee)
+	require.NoError(t, err)
+
+	f.cancelPackage(t, batch, signedCancel, replaced, signed, pin)
+}
+
+// TestIntegrationFeeFloorIsAcceptedByBitcoind: a base rate whose batch rate is under the relay
+// minimum still gives transactions Core relays, at the floor of 1 sat/vB.
+func TestIntegrationFeeFloorIsAcceptedByBitcoind(t *testing.T) {
+	t.Parallel()
+
+	node := regtest.Start(t)
+	f := newRegtestFixture(t, node, 4)
+
+	p := f.batchParams(t, []int64{100_000}, []txbuilder.Receiver{{PkScript: p2tr(0x55), Amount: 50_000}})
+	p.BaseFeeRate = 500
+	p.Height -= txbuilder.DefaultCancelAfterBlocks
+	p.SigningHeight = p.Height
+
+	batch := mustBuild(t, p)
+	signed, signedCancel := f.signPair(t, batch)
+
+	res := accept(t, node, signed)
+	require.True(t, res.Allowed, "b: %s", res.RejectReason)
+	require.Equal(t, int64(res.VSize), res.feeSats(t), "1 sat/vB")
+
+	res = accept(t, node, signedCancel)
+	require.True(t, res.Allowed, "cancel_b: %s", res.RejectReason)
 }

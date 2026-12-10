@@ -14,12 +14,16 @@ type CancelParams struct {
 	// BatchID goes into the SKYC tag.
 	BatchID uint64
 	// SigningHeight is H_b, the head height at signing. nLockTime is SigningHeight +
-	// CancelAfterBlocks.
+	// CancelAfterBlocks: cancel_b enters the mempool once the tip has reached it and is mined
+	// in the next block at the earliest.
 	SigningHeight uint32
 	// CancelAfterBlocks is DefaultCancelAfterBlocks (6) when zero.
 	CancelAfterBlocks uint32
-	// BaseFeeRate is the base fee rate in sat/kvB.
+	// BaseFeeRate is the base fee rate in sat/kvB, 1 to MaxBaseFeeRate. The caller has already
+	// clamped it to its configured rates; the builder does not.
 	BaseFeeRate int64
+	// MinRelayFee is the lowest rate in sat/kvB cancel_b pays; DefaultMinRelayFee when zero.
+	MinRelayFee int64
 	// CancelFeeMultiplierPct is DefaultCancelFeeMultiplierPct (175) when zero.
 	CancelFeeMultiplierPct int64
 	// IncrementalRelayFee is the incremental relay fee in sat/kvB; DefaultIncrementalRelayFee
@@ -32,11 +36,13 @@ type CancelParams struct {
 // It is version 3, final only from block SigningHeight + CancelAfterBlocks (nLockTime, with an
 // nSequence that enforces it) and has the outputs: fee change, the P2A anchor, the SKYC tag.
 //
-// The fee is max(ceil(multiplier x base rate x vsize), fee(b) + ceil(incremental x vsize)), the
-// second term being what Bitcoin Core requires of a replacement of b (BIP125 rules 3 and 4).
+// The fee is max(ceil(multiplier x base rate x vsize), ceil(min relay fee x vsize), fee(b) +
+// ceil(incremental x vsize)), the last term being what Bitcoin Core requires of a replacement of
+// b (BIP125 rules 3 and 4). A batch that does not pass Validate is refused (ErrInvalidParams).
 // fee(b) is read from b itself. The error wraps ErrFeePoolInsufficient when b's fee inputs
 // cannot pay it, the anchor and a fee change at or above dust.
 func BuildCancel(b *wallet.Batch, p CancelParams) (*wire.MsgTx, error) {
+	p.MinRelayFee = cmp.Or(p.MinRelayFee, DefaultMinRelayFee)
 	p.CancelAfterBlocks = cmp.Or(p.CancelAfterBlocks, DefaultCancelAfterBlocks)
 	p.CancelFeeMultiplierPct = cmp.Or(p.CancelFeeMultiplierPct, DefaultCancelFeeMultiplierPct)
 	p.IncrementalRelayFee = cmp.Or(p.IncrementalRelayFee, DefaultIncrementalRelayFee)
@@ -47,6 +53,8 @@ func BuildCancel(b *wallet.Batch, p CancelParams) (*wire.MsgTx, error) {
 	case p.BaseFeeRate < 1 || p.BaseFeeRate > MaxBaseFeeRate:
 		return nil, fmt.Errorf("%w: base fee rate %d sat/kvB is outside 1..%d",
 			ErrInvalidParams, p.BaseFeeRate, MaxBaseFeeRate)
+	case p.MinRelayFee < 0 || p.MinRelayFee > MaxBaseFeeRate:
+		return nil, fmt.Errorf("%w: minimum relay fee %d sat/kvB", ErrInvalidParams, p.MinRelayFee)
 	case p.CancelFeeMultiplierPct < pctDivisor || p.CancelFeeMultiplierPct > maxMultiplierPct ||
 		p.IncrementalRelayFee < 0 || p.IncrementalRelayFee > MaxBaseFeeRate:
 		return nil, fmt.Errorf("%w: cancel multiplier %d%% or incremental relay fee %d sat/kvB",
@@ -59,6 +67,10 @@ func BuildCancel(b *wallet.Batch, p CancelParams) (*wire.MsgTx, error) {
 	// the batch, without any cancel it may carry, is the base of the draft and of the fee floor
 	base := *b
 	base.Cancel = nil
+
+	if err := base.Validate(); err != nil {
+		return nil, fmt.Errorf("%w: %w", ErrInvalidParams, err)
+	}
 
 	feeB, err := batchFee(&base)
 	if err != nil {
@@ -108,6 +120,7 @@ func BuildCancel(b *wallet.Batch, p CancelParams) (*wire.MsgTx, error) {
 
 	fee := max(
 		feeCeil(vsize, p.BaseFeeRate, p.CancelFeeMultiplierPct),
+		feeAtRate(vsize, p.MinRelayFee),
 		feeB+feeAtRate(vsize, p.IncrementalRelayFee),
 	)
 
@@ -150,6 +163,10 @@ func batchFee(b *wallet.Batch) (int64, error) {
 func Fees(b *wallet.Batch) (fee, cancelFee int64, err error) {
 	if b == nil || b.Tx == nil {
 		return 0, 0, fmt.Errorf("%w: no batch", ErrInvalidParams)
+	}
+
+	if err := b.Validate(); err != nil {
+		return 0, 0, fmt.Errorf("%w: %w", ErrInvalidParams, err)
 	}
 
 	if fee, err = batchFee(b); err != nil {

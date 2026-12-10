@@ -90,6 +90,9 @@ func p2sh(b byte) []byte {
 	return append(s, 0x87)
 }
 
+// testMaxFee is a cap on a boost fee that no test reaches.
+const testMaxFee = 1_000_000_000
+
 // payoutParams is a small valid batch: 3 bridging UTXOs, one fee UTXO, two receivers.
 func payoutParams(t *testing.T) txbuilder.BatchParams {
 	t.Helper()

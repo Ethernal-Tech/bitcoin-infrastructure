@@ -87,7 +87,7 @@ func TestBuildChildMatchesTheMeasuredBoost(t *testing.T) {
 	input := relayerInput("relayer", 1_000_000)
 
 	child, err := txbuilder.BuildChild(txbuilder.ChildParams{
-		Parent: *parent, TargetFeeRate: 6_038, Candidates: []txbuilder.Input{input}, ChangeScript: p2tr(0x88),
+		Parent: *parent, MaxFee: testMaxFee, TargetFeeRate: 6_038, Candidates: []txbuilder.Input{input}, ChangeScript: p2tr(0x88),
 	})
 	require.NoError(t, err)
 
@@ -139,7 +139,7 @@ func TestBuildChildFeeTerms(t *testing.T) {
 
 	build := func(mutate func(p *txbuilder.ChildParams)) *txbuilder.Child {
 		p := txbuilder.ChildParams{
-			Parent: *parent, TargetFeeRate: 1_000, ChangeScript: p2tr(0x88),
+			Parent: *parent, MaxFee: testMaxFee, TargetFeeRate: 1_000, ChangeScript: p2tr(0x88),
 			Candidates: []txbuilder.Input{relayerInput("relayer", 10_000_000)},
 		}
 		mutate(&p)
@@ -202,7 +202,7 @@ func TestBuildChildCoinSelection(t *testing.T) {
 
 	build := func(target int64, in ...txbuilder.Input) (*txbuilder.Child, error) {
 		return txbuilder.BuildChild(txbuilder.ChildParams{
-			Parent: *parent, TargetFeeRate: target, Candidates: in, ChangeScript: p2tr(0x88),
+			Parent: *parent, MaxFee: testMaxFee, TargetFeeRate: target, Candidates: in, ChangeScript: p2tr(0x88),
 		})
 	}
 
@@ -258,7 +258,7 @@ func TestBuildChildSkipsUnconfirmedUtxos(t *testing.T) {
 	unconfirmed.Utxo.Confirmed = false
 
 	p := txbuilder.ChildParams{
-		Parent: *parent, TargetFeeRate: 2_000, Candidates: []txbuilder.Input{unconfirmed}, ChangeScript: p2tr(0x88),
+		Parent: *parent, MaxFee: testMaxFee, TargetFeeRate: 2_000, Candidates: []txbuilder.Input{unconfirmed}, ChangeScript: p2tr(0x88),
 	}
 
 	// a TRUC child may have only the batch as unconfirmed ancestor
@@ -292,13 +292,13 @@ func TestBuildChildStaysWithinTheTRUCChildSize(t *testing.T) {
 	// 6 inputs of 148 vB fit under 1,000 vB but hold too little for a 100 sat/vB boost; the 7th
 	// would make the child too large
 	_, err = txbuilder.BuildChild(txbuilder.ChildParams{
-		Parent: *parent, TargetFeeRate: 100_000, Candidates: candidates, ChangeScript: p2tr(0x88),
+		Parent: *parent, MaxFee: testMaxFee, TargetFeeRate: 100_000, Candidates: candidates, ChangeScript: p2tr(0x88),
 	})
 	require.ErrorIs(t, err, txbuilder.ErrTooLarge)
 
 	// at 20 sat/vB the boost needs all 6 inputs (5 leave 123 sat of change), 983 vB, below the limit
 	child, err := txbuilder.BuildChild(txbuilder.ChildParams{
-		Parent: *parent, TargetFeeRate: 20_000, Candidates: candidates, ChangeScript: p2tr(0x88),
+		Parent: *parent, MaxFee: testMaxFee, TargetFeeRate: 20_000, Candidates: candidates, ChangeScript: p2tr(0x88),
 	})
 	require.NoError(t, err)
 	require.LessOrEqual(t, child.VSize, txbuilder.MaxChildVSize)
@@ -315,7 +315,7 @@ func TestBuildChildRejectsInvalidInput(t *testing.T) {
 	require.NoError(t, err)
 
 	good := txbuilder.ChildParams{
-		Parent: *parent, TargetFeeRate: 2_000, ChangeScript: p2tr(0x88),
+		Parent: *parent, MaxFee: testMaxFee, TargetFeeRate: 2_000, ChangeScript: p2tr(0x88),
 		Candidates: []txbuilder.Input{relayerInput("relayer", 1_000_000)},
 	}
 
@@ -374,7 +374,7 @@ func TestBuildChildSpendsTheCancelAnchor(t *testing.T) {
 	require.NoError(t, err)
 
 	child, err := txbuilder.BuildChild(txbuilder.ChildParams{
-		Parent: *parent, TargetFeeRate: 7_000, ChangeScript: p2tr(0x88),
+		Parent: *parent, MaxFee: testMaxFee, TargetFeeRate: 7_000, ChangeScript: p2tr(0x88),
 		Candidates: []txbuilder.Input{relayerInput("relayer", 1_000_000)},
 		// cancel_b replaces b: its fee and the incremental fee of the package
 		ReplacedFee: 443, IncrementalRelayFee: 100,
@@ -397,7 +397,7 @@ func TestNewPackage(t *testing.T) {
 	require.NoError(t, err)
 
 	child, err := txbuilder.BuildChild(txbuilder.ChildParams{
-		Parent: *parent, TargetFeeRate: 5_000, ChangeScript: p2tr(0x88),
+		Parent: *parent, MaxFee: testMaxFee, TargetFeeRate: 5_000, ChangeScript: p2tr(0x88),
 		Candidates: []txbuilder.Input{relayerInput("relayer", 1_000_000)},
 	})
 	require.NoError(t, err)

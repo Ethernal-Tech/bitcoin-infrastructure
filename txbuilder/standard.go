@@ -93,13 +93,18 @@ func isFutureWitnessProgram(pkScript []byte) bool {
 // ValidateOutput checks a payment output the way relay policy does: the script must be a
 // standard type (P2PKH, P2SH, P2WPKH, P2WSH, P2TR or a future witness version) and the value
 // must reach the dust limit of its class at the default dust relay fee of 3 sat/vB (546, 540,
-// 294, 330 and 330 sat; 240 to 480 for future versions, by program size). It returns an error
+// 294, 330 and 330 sat; 240 to 480 for future versions, by program size). The pay-to-anchor
+// script is a future witness version but never a payment: it is refused. It returns an error
 // wrapping ErrNonStandardScript or ErrDustOutput. The batch builder applies it to every
 // receiver and the oracle applies it when it validates a request, so both agree.
 func ValidateOutput(pkScript []byte, value int64) error {
 	class := ClassifyScript(pkScript)
 	if class == ClassNonStandard {
 		return fmt.Errorf("%w: %x", ErrNonStandardScript, pkScript)
+	}
+
+	if IsAnchorScript(pkScript) {
+		return fmt.Errorf("%w: the pay-to-anchor script is not a payment output", ErrNonStandardScript)
 	}
 
 	if limit := DustThreshold(pkScript); value < limit {

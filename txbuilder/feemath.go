@@ -25,7 +25,8 @@ const (
 	// assumes. It is Bitcoin Core's historical default; a node that runs a lower one accepts the
 	// replacement too.
 	DefaultIncrementalRelayFee = 1000
-	// DefaultMinRelayFee is the minimum relay fee rate, in sat/kvB.
+	// DefaultMinRelayFee is the minimum relay fee rate, in sat/kvB. No transaction of the
+	// builders pays less than this rate, whatever the base rate: a node would not relay it.
 	DefaultMinRelayFee = 1000
 	// MaxBaseFeeRate is the highest base fee rate accepted, in sat/kvB (10,000 sat/vB, the
 	// ceiling of the fee estimates of the provider package). It also keeps every fee product
@@ -50,6 +51,16 @@ var (
 	// ErrTooManyInputs means the transaction would need more inputs than the TRUC size limit
 	// (or the signature limit of a witness) allows.
 	ErrTooManyInputs = errors.New("too many inputs for one transaction")
+	// ErrTooManyOutputs means the receivers alone do not fit the TRUC size limit of a batch
+	// (10,000 vB) together with its fixed outputs and at least one bridging and one fee input.
+	// The batcher splits the receivers over several batches; see ReceiverOutputBudget.
+	ErrTooManyOutputs = errors.New("too many receiver outputs for one transaction")
+	// ErrBridgingChangeDust means the bridging side cannot pay the receivers without leaving a
+	// remainder below dust: the bridging address must lose exactly what the receivers and the
+	// fee receivers add up to, so such a remainder can neither be an output nor go to the fee.
+	ErrBridgingChangeDust = errors.New("bridging remainder below dust")
+	// ErrFeeTooHigh means a boost would pay more than the cap the caller set (ChildParams.MaxFee).
+	ErrFeeTooHigh = errors.New("fee above the maximum")
 	// ErrDuplicateUtxo means an outpoint appears twice in the inputs of a builder.
 	ErrDuplicateUtxo = errors.New("duplicate UTXO")
 )
