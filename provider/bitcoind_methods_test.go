@@ -961,3 +961,53 @@ func TestBitcoindConfigRequiresASupportedNetwork(t *testing.T) {
 		require.NoError(t, err, "network %q", network)
 	}
 }
+
+// Before SegWit activation a block has no witness data: a provider that attaches witness stacks
+// (the txid and the Merkle root do not cover them) to change the weights is refused, while a
+// commitment-looking output without witness data stays ordinary data.
+func TestBitcoindGetBlockAtHeightRefusesWitnessDataBeforeActivation(t *testing.T) {
+	t.Parallel()
+
+	blk := newTestBlock(t, goodPrevout([]byte{0x51, 0x20, 1, 2, 3}))
+
+	lookalike := wire.NewMsgTx(2)
+	lookalike.AddTxIn(wire.NewTxIn(wire.NewOutPoint(&chainhash.Hash{}, wire.MaxPrevOutIndex), []byte{1, 2}, nil))
+	lookalike.AddTxOut(wire.NewTxOut(5_000_000_000, []byte{0x51}))
+	lookalike.AddTxOut(wire.NewTxOut(0, append([]byte{0x6a, 0x24, 0xaa, 0x21, 0xa9, 0xed}, make([]byte, 32)...)))
+
+	for name, withWitness := range map[string]bool{"no witness": false, "injected witness": true} {
+		spend := blk.spend.Copy()
+		if !withWitness {
+			for _, in := range spend.TxIn {
+				in.Witness = nil
+			}
+		} else {
+			require.NotEmpty(t, spend.TxIn[0].Witness, "the fixture carries witness data")
+		}
+
+		hash, header := testHeader(t, 400_000, hashOf(t, strings.Repeat("0b", 32)),
+			pairMerkle(lookalike.TxHash(), spend.TxHash()), 1)
+		header["nTx"] = 2
+		header["tx"] = []any{
+			map[string]any{"txid": lookalike.TxHash().String(), "hex": serialize(t, lookalike)},
+			map[string]any{
+				"txid": spend.TxHash().String(), "hex": serialize(t, spend), "fee": json.RawMessage("0.00002345"),
+				"vin": blk.json["tx"].([]any)[1].(map[string]any)["vin"],
+			},
+		}
+
+		node := newMockNode(t, func(rpcCall, int) rpcReply { return result(header) })
+
+		client, err := provider.NewBitcoindClient(provider.BitcoindConfig{
+			URL: node.URL, Retry: fastRetry, Network: common.NetworkMainnet,
+		})
+		require.NoError(t, err)
+
+		_, err = client.GetBlockAtHeight(context.Background(), hash, 400_000)
+		if withWitness {
+			require.ErrorIs(t, err, provider.ErrInvalidWitnessCommitment, name)
+		} else {
+			require.NoError(t, err, name)
+		}
+	}
+}

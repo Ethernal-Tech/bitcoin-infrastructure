@@ -345,7 +345,18 @@ func (c *BitcoindClient) getBlock(ctx context.Context, hash chainhash.Hash, expe
 	}
 
 	if expected >= 0 && expected < segwitHeight(c.cfg.Network) {
-		return block, nil // before SegWit there is no witness data and no commitment rule
+		// Before SegWit there is no commitment rule, and no witness data either: a provider could
+		// otherwise attach witness stacks (txid and Merkle root do not cover them) to move the weight.
+		for i := range block.Txs {
+			for _, in := range block.Txs[i].Tx.TxIn {
+				if len(in.Witness) > 0 {
+					return nil, fmt.Errorf("getblock %s: %w: transaction %d has witness data before SegWit activation",
+						hash, ErrInvalidWitnessCommitment, i)
+				}
+			}
+		}
+
+		return block, nil
 	}
 
 	if err := checkWitnessCommitment(block); err != nil {
