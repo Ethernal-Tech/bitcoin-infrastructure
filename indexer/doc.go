@@ -40,9 +40,10 @@
 // # What is trusted
 //
 // Each validator must run its own fully validating node (or a provider it trusts as much): the
-// indexer takes from it the heights, the proof of work and the retarget of the headers, the
-// witness data and the prevouts. The provider checks that a block hashes to its header, that the
-// transactions give the Merkle root and that fees match the prevouts; nothing here verifies proof
+// indexer takes from it the heights, the proof of work and the retarget of the headers, and the
+// prevouts (so the fees). The provider checks that a block hashes to its header, that the
+// transactions give the Merkle root, that the witness data matches the BIP141 witness commitment
+// and that fees match the prevouts; nothing here verifies proof
 // of work. BlockIndexerConfig.StartHash only pins the block at the start height, so a node on the
 // wrong chain is caught at the start; with StartHash set, a reorg of the anchor (the block below
 // the start height) or of the start block itself is fatal, never reverted: at once when the
@@ -69,8 +70,8 @@
 // block and index order, keyed by fixed-width big-endian encodings and hold no wall-clock time.
 // Two indexers that cover the same blocks agree on all of that, whatever heights they started at,
 // provided the first block they index is at or below the first block that pays an address of
-// interest. Fields that depend on witness data (Tx.VSize) are the node's word, as the Merkle root
-// does not commit to witnesses, and are not part of that guarantee.
+// interest. Tx.VSize comes from witness data that the provider checks against the block's witness
+// commitment; the prevout values behind Tx.Fee are the node's word.
 //
 // # Read API
 //

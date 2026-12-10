@@ -253,12 +253,13 @@ func TestDatabase_ConfirmedFeeStatsOlderThanTheRetentionArePruned(t *testing.T) 
 		applyOK(t, db, up)
 	}
 
-	for height := int64(5); height <= 8; height++ {
+	// Retention 3 keeps exactly 3 rows: 10, 11 and 12.
+	for height := int64(5); height <= 9; height++ {
 		_, err := db.GetFeeStats(height)
 		require.ErrorIs(t, err, indexer.ErrFeeStatsUnavailable, "height %d", height)
 	}
 
-	for height := int64(9); height <= 12; height++ {
+	for height := int64(10); height <= 12; height++ {
 		_, err := db.GetFeeStats(height)
 		require.NoError(t, err, "height %d", height)
 	}

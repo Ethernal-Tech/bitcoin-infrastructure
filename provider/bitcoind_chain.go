@@ -240,9 +240,10 @@ func (c *BitcoindClient) GetBlockHeader(ctx context.Context, hash chainhash.Hash
 // in it is the requested one and the 80-byte header rebuilt from version, previous hash, Merkle
 // root, time, bits and nonce hashes to it), nTx equals the number of transactions, every
 // transaction hashes to its reported txid, those txids give the header's Merkle root, and each
-// fee equals prevouts minus outputs. Not verified: the proof of work of the header, the height,
-// confirmations and nextblockhash, the values and scripts of the prevouts (they are the node's
-// word; GetBlock only keeps them consistent with the fee), and the witness data. A block that is
+// fee equals prevouts minus outputs, and the witness data (hence the weight) matches the BIP141
+// witness commitment of the coinbase. Not verified: the proof of work of the header, the height,
+// confirmations and nextblockhash, and the values and scripts of the prevouts (they are the node's
+// word; GetBlock only keeps them consistent with the fee). A block that is
 // not on the best chain any more is ErrNotOnBestChain. bitcoind leaves the prevouts out when it
 // has no undo data for the block (a pruned block); GetBlock then fails with
 // ErrPrevoutsUnavailable instead of returning a block the indexer cannot use.

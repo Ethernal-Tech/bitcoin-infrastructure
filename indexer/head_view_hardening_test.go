@@ -379,19 +379,19 @@ func TestHeadView_OldConfirmedStatsArePruned(t *testing.T) {
 	_, err := h.db.GetFeeStats(76)
 	require.ErrorIs(t, err, indexer.ErrFeeStatsUnavailable)
 
-	// 30 more blocks: confirmed 288 keeps the statistics of 98..288, the ones below are pruned.
+	// 30 more blocks: confirmed 288 keeps exactly 190 rows, 99..288, the ones below are pruned.
 	for range 30 {
 		chain.mine(t)
 	}
 
 	waitConfirmed(t, h.db, 288)
 
-	for _, height := range []int64{77, 90, 97} {
+	for _, height := range []int64{77, 90, 98} {
 		_, err := h.db.GetFeeStats(height)
 		require.ErrorIs(t, err, indexer.ErrFeeStatsUnavailable, "height %d is pruned", height)
 	}
 
-	for _, height := range []int64{98, 150, 288} {
+	for _, height := range []int64{99, 150, 288} {
 		feeStatsAt(t, h.db, height)
 	}
 

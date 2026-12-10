@@ -295,14 +295,15 @@ func storeFeeStats(tx *bolt.Tx, update *indexer.ConfirmedBlockUpdate) error {
 	return nil
 }
 
-// pruneConfirmedFeeStats deletes the confirmed statistics more than retention blocks below height.
+// pruneConfirmedFeeStats keeps the confirmed statistics of exactly retention blocks: the block at
+// height and the retention-1 below it; older rows are deleted.
 func pruneConfirmedFeeStats(tx *bolt.Tx, height int64, retention uint64) error {
 	if retention == 0 {
 		retention = indexer.DefaultFeeStatsRetention
 	}
 
 	bucket := tx.Bucket(confirmedFeeBucket)
-	limit := height - int64(retention)
+	limit := height - int64(retention) + 1
 
 	var doomed [][]byte
 
