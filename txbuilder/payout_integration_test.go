@@ -264,7 +264,7 @@ func TestIntegrationBatchSizeAndFeeMatchBitcoind(t *testing.T) {
 		t.Run(fmt.Sprintf("n=%d", validators), func(t *testing.T) {
 			t.Parallel()
 
-			node := regtest.Start(t)
+			node := regtest.StartLocal(t)
 			f := newRegtestFixture(t, node, validators)
 
 			receivers := []txbuilder.Receiver{
@@ -315,7 +315,7 @@ func TestIntegrationBatchSizeAndFeeMatchBitcoind(t *testing.T) {
 func TestIntegrationDustTableMatchesBitcoind(t *testing.T) {
 	t.Parallel()
 
-	node := regtest.Start(t)
+	node := regtest.StartLocal(t)
 	f := newRegtestFixture(t, node, 4)
 
 	p := f.batchParams(t, []int64{100_000}, []txbuilder.Receiver{{PkScript: p2tr(0x55), Amount: 50_000}})
@@ -376,7 +376,7 @@ func TestIntegrationDustTableMatchesBitcoind(t *testing.T) {
 func TestIntegrationTRUCInputCapIsTheLargestBatchBitcoindAccepts(t *testing.T) {
 	t.Parallel()
 
-	node := regtest.Start(t)
+	node := regtest.StartLocal(t)
 	f := newRegtestFixture(t, node, 4)
 
 	total := txbuilder.MaxInputsPerBatch(4, f.bridge)
@@ -949,7 +949,7 @@ func TestIntegrationCancelReplacesABatchWithAReceiversPin(t *testing.T) {
 func TestIntegrationFeeFloorIsAcceptedByBitcoind(t *testing.T) {
 	t.Parallel()
 
-	node := regtest.Start(t)
+	node := regtest.StartLocal(t)
 	f := newRegtestFixture(t, node, 4)
 
 	p := f.batchParams(t, []int64{100_000}, []txbuilder.Receiver{{PkScript: p2tr(0x55), Amount: 50_000}})
