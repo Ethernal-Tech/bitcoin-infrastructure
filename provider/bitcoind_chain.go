@@ -11,6 +11,8 @@ import (
 	"strconv"
 	"time"
 
+	"github.com/Ethernal-Tech/bitcoin-infrastructure/common"
+
 	"github.com/btcsuite/btcd/chainhash/v2"
 	"github.com/btcsuite/btcd/wire/v2"
 )
@@ -317,11 +319,28 @@ func (c *BitcoindClient) GetBlock(ctx context.Context, hash chainhash.Hash) (*Bl
 			hash, ErrInvalidResponse, root, merkle)
 	}
 
+	if block.Height < segwitHeight(c.cfg.Network) {
+		return block, nil // before SegWit there is no witness data and no commitment rule
+	}
+
 	if err := checkWitnessCommitment(block); err != nil {
 		return nil, fmt.Errorf("getblock %s: %w", hash, err)
 	}
 
 	return block, nil
+}
+
+// mainnetSegwitHeight is the height at which SegWit (BIP141) activated on mainnet.
+const mainnetSegwitHeight = 481_824
+
+// segwitHeight is the first height at which the witness commitment rules apply: the other networks
+// supported here started with SegWit active.
+func segwitHeight(network common.Network) int64 {
+	if network == common.NetworkMainnet {
+		return mainnetSegwitHeight
+	}
+
+	return 0
 }
 
 // witnessCommitmentHeader is the prefix of the coinbase output that holds the witness commitment

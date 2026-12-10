@@ -186,7 +186,24 @@ func feeTip(tx *bolt.Tx) (*indexer.BlockPoint, error) {
 		return &point, nil
 	}
 
-	return latestPoint(tx)
+	// No head row: the newest confirmed block that has validated statistics. A confirmed block
+	// without a row (stored before statistics, far below the tip, or after a failure) does not
+	// count, as it would understate the lag of the statistics.
+	cursor := tx.Bucket(confirmedFeeBucket).Cursor()
+	for k, _ := cursor.Last(); k != nil; k, _ = cursor.Prev() {
+		stats, err := feeStatsAt(tx, keyHeight(k))
+		if err == nil {
+			point := stats.Point()
+
+			return &point, nil
+		}
+
+		if !errors.Is(err, indexer.ErrFeeStatsUnavailable) && !errors.Is(err, indexer.ErrHeightNotIndexed) {
+			return nil, err
+		}
+	}
+
+	return nil, nil //nolint:nilnil // no statistics at all
 }
 
 func decodeFeeStats(data []byte, stats *indexer.BlockFeeStats) error {

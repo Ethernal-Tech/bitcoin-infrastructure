@@ -365,3 +365,37 @@ func TestDatabase_FeeSnapshotReadsTipAndWindowTogether(t *testing.T) {
 	_, err = db.GetFeeSnapshot(func(indexer.BlockPoint) (int64, error) { return 9, nil }, 6)
 	require.ErrorIs(t, err, indexer.ErrFeeStatsUnavailable, "the window is not complete")
 }
+
+// The fee tip is the newest block with validated statistics: a confirmed block without a row does
+// not count, or the lag of the statistics would be understated.
+func TestDatabase_FeeTipIgnoresConfirmedBlocksWithoutStats(t *testing.T) {
+	t.Parallel()
+
+	db := openDB(t, filepath.Join(t.TempDir(), "db"))
+
+	for height := int64(5); height <= 8; height++ {
+		applyOK(t, db, updateWithStats(height, indexer.FeeRateSatPerKvB(1000*height)))
+	}
+
+	applyOK(t, db, update(9)) // confirmed, no statistics
+
+	tip, err := db.GetFeeTip()
+	require.NoError(t, err)
+	require.Equal(t, &indexer.BlockPoint{Height: 8, Hash: h(9)}, tip)
+
+	snap, err := db.GetFeeSnapshot(func(tip indexer.BlockPoint) (int64, error) { return tip.Height, nil }, 1)
+	require.NoError(t, err)
+	require.EqualValues(t, 8, snap.Tip.Height)
+	require.EqualValues(t, 9, snap.Confirmed.Height, "the confirmed point is still the latest block")
+
+	// Only blocks without rows: no tip.
+	empty := openDB(t, filepath.Join(t.TempDir(), "empty"))
+	applyOK(t, empty, update(5))
+
+	tip, err = empty.GetFeeTip()
+	require.NoError(t, err)
+	require.Nil(t, tip)
+
+	_, err = empty.GetFeeSnapshot(func(tip indexer.BlockPoint) (int64, error) { return tip.Height, nil }, 1)
+	require.ErrorIs(t, err, indexer.ErrFeeStatsUnavailable)
+}

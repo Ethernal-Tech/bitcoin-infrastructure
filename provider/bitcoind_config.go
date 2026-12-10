@@ -16,6 +16,8 @@ import (
 	"strings"
 	"time"
 
+	"github.com/Ethernal-Tech/bitcoin-infrastructure/common"
+
 	"github.com/hashicorp/go-hclog"
 )
 
@@ -91,6 +93,12 @@ type BitcoindConfig struct {
 	// and takes far longer than other calls. Default 5 minutes. A scan that runs out of time is
 	// aborted on the node and not retried.
 	ScanTimeout time.Duration `json:"scanTimeout"`
+	// Network is the chain the node follows. It decides from which height the BIP141 witness
+	// commitment is enforced in GetBlock (mainnet: 481824; the other networks from the genesis
+	// block). Before SegWit activated a coinbase output that looks like a commitment is ordinary
+	// data. Empty enforces the commitment at every height, which is only right for networks that
+	// started with SegWit; set it on mainnet.
+	Network common.Network `json:"network"`
 	// MaxFeeRate is the fee rate in sat/vB above which an estimate is refused as invalid.
 	// DefaultMaxFeeRate when zero.
 	MaxFeeRate FeeRate `json:"maxFeeRate"`

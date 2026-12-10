@@ -10,6 +10,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/Ethernal-Tech/bitcoin-infrastructure/common"
+
 	"github.com/btcsuite/btcd/chainhash/v2"
 	"github.com/btcsuite/btcd/wire/v2"
 	"github.com/stretchr/testify/require"
@@ -876,4 +878,50 @@ func TestBitcoindGetBlockWithoutWitnessDataNeedsNoCommitment(t *testing.T) {
 
 	_, err := newTestBitcoind(t, node.URL).GetBlock(context.Background(), hash)
 	require.NoError(t, err)
+}
+
+// Before SegWit activated on mainnet an output that starts like a witness commitment is ordinary
+// data; from the activation height the same block is refused (the commitment is wrong).
+func TestBitcoindGetBlockWitnessCommitmentIsEnforcedFromSegwitActivation(t *testing.T) {
+	t.Parallel()
+
+	blk := newTestBlock(t, goodPrevout([]byte{0x51, 0x20, 1, 2, 3}))
+
+	lookalike := wire.NewMsgTx(2)
+	lookalike.AddTxIn(wire.NewTxIn(wire.NewOutPoint(&chainhash.Hash{}, wire.MaxPrevOutIndex), []byte{1, 2}, nil))
+	lookalike.AddTxOut(wire.NewTxOut(5_000_000_000, []byte{0x51}))
+	lookalike.AddTxOut(wire.NewTxOut(0, append([]byte{0x6a, 0x24, 0xaa, 0x21, 0xa9, 0xed}, make([]byte, 32)...)))
+
+	spend := blk.spend.Copy()
+	for _, in := range spend.TxIn {
+		in.Witness = nil
+	}
+
+	for height, wantErr := range map[int64]bool{400_000: false, 481_823: false, 481_824: true, 840_000: true} {
+		hash, header := testHeader(t, height, hashOf(t, strings.Repeat("0b", 32)),
+			pairMerkle(lookalike.TxHash(), spend.TxHash()), 1)
+		header["nTx"] = 2
+		header["tx"] = []any{
+			map[string]any{"txid": lookalike.TxHash().String(), "hex": serialize(t, lookalike)},
+			blk.json["tx"].([]any)[1],
+		}
+		header["tx"].([]any)[1] = map[string]any{
+			"txid": spend.TxHash().String(), "hex": serialize(t, spend), "fee": json.RawMessage("0.00002345"),
+			"vin": blk.json["tx"].([]any)[1].(map[string]any)["vin"],
+		}
+
+		node := newMockNode(t, func(rpcCall, int) rpcReply { return result(header) })
+
+		client, err := provider.NewBitcoindClient(provider.BitcoindConfig{
+			URL: node.URL, Retry: fastRetry, Network: common.NetworkMainnet,
+		})
+		require.NoError(t, err)
+
+		_, err = client.GetBlock(context.Background(), hash)
+		if wantErr {
+			require.ErrorIs(t, err, provider.ErrInvalidWitnessCommitment, "height %d", height)
+		} else {
+			require.NoError(t, err, "height %d", height)
+		}
+	}
 }
