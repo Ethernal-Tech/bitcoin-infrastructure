@@ -123,6 +123,11 @@ func feeRateSatPerKvB(fee, weight int64) (FeeRateSatPerKvB, error) {
 // group of equal sat/vB rates either way). The fee comes from the prevouts the provider already
 // checked against the block's outputs.
 //
+// Trust: the weight comes from transactions that the provider authenticated (Merkle root and BIP141
+// witness commitment); the prevout values, and so the fees, are the node's word, like the UTXO
+// indexing. Validators must run their own node or a distinct vetted provider; a lying node can
+// move the rate only within the configured MinFeeRate and MaxFeeRate.
+//
 // A non-coinbase transaction whose prevouts are missing makes it fail with
 // provider.ErrPrevoutsUnavailable: statistics are never computed from a partial block.
 func ComputeBlockFeeStats(block *provider.Block) (*BlockFeeStats, error) {

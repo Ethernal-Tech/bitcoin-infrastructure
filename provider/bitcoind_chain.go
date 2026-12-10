@@ -39,7 +39,8 @@ type BlockHeader struct {
 // that the transaction hashes to Txid and is part of the block (Merkle root), and that Fee is
 // what Prevouts minus the outputs of Tx come to. It cannot check that Prevouts are the outputs
 // the inputs really spend (that takes the UTXO set or the funding transactions) or the witness
-// data (not committed to by the Merkle root, only by the coinbase's witness commitment).
+// data (not committed to by the Merkle root, only by the coinbase's witness commitment, which
+// GetBlock checks too, so the weight is authenticated). The prevout values are the node's word.
 type BlockTx struct {
 	Tx *wire.MsgTx
 	// Txid is Tx.TxHash().
@@ -315,7 +316,70 @@ func (c *BitcoindClient) GetBlock(ctx context.Context, hash chainhash.Hash) (*Bl
 			hash, ErrInvalidResponse, root, merkle)
 	}
 
+	if err := checkWitnessCommitment(block); err != nil {
+		return nil, fmt.Errorf("getblock %s: %w", hash, err)
+	}
+
 	return block, nil
+}
+
+// witnessCommitmentHeader is the prefix of the coinbase output that holds the witness commitment
+// (BIP141): OP_RETURN, a push of 36 bytes, and the tag 0xaa21a9ed.
+var witnessCommitmentHeader = []byte{0x6a, 0x24, 0xaa, 0x21, 0xa9, 0xed}
+
+// checkWitnessCommitment authenticates the witness data of a block, and with it the weight of its
+// transactions: the coinbase commits to the Merkle root of the wtxids (the coinbase's own is
+// zero) together with its witness reserved value (BIP141). A block with a witness commitment must
+// match it; a block without one is valid only when none of its transactions has witness data. The
+// outputs the commitment protects are the node's word no more than the txids are; the prevout
+// values are not authenticated (see Block).
+func checkWitnessCommitment(block *Block) error {
+	coinbase := block.Txs[0].Tx
+
+	var commitment []byte
+
+	for _, out := range coinbase.TxOut { // the last matching output counts
+		if len(out.PkScript) >= len(witnessCommitmentHeader)+chainhash.HashSize &&
+			bytes.HasPrefix(out.PkScript, witnessCommitmentHeader) {
+			commitment = out.PkScript[len(witnessCommitmentHeader) : len(witnessCommitmentHeader)+chainhash.HashSize]
+		}
+	}
+
+	if commitment == nil {
+		for i := range block.Txs {
+			for _, in := range block.Txs[i].Tx.TxIn {
+				if len(in.Witness) > 0 {
+					return fmt.Errorf("%w: transaction %d has witness data but the block has no witness commitment",
+						ErrInvalidWitnessCommitment, i)
+				}
+			}
+		}
+
+		return nil
+	}
+
+	if len(coinbase.TxIn) != 1 || len(coinbase.TxIn[0].Witness) != 1 ||
+		len(coinbase.TxIn[0].Witness[0]) != chainhash.HashSize {
+		return fmt.Errorf("%w: the coinbase has no 32 byte witness reserved value", ErrInvalidWitnessCommitment)
+	}
+
+	wtxids := make([]chainhash.Hash, len(block.Txs))
+	for i := 1; i < len(block.Txs); i++ {
+		wtxids[i] = block.Txs[i].Tx.WitnessHash()
+	}
+
+	root, err := merkleRoot(wtxids)
+	if err != nil {
+		return fmt.Errorf("%w: %w", ErrInvalidWitnessCommitment, err)
+	}
+
+	want := chainhash.DoubleHashH(append(root[:], coinbase.TxIn[0].Witness[0]...))
+	if !bytes.Equal(want[:], commitment) {
+		return fmt.Errorf("%w: the witness data of the block does not match the commitment in its coinbase",
+			ErrInvalidWitnessCommitment)
+	}
+
+	return nil
 }
 
 // checkFee verifies the fee of a non-coinbase transaction against its prevouts: it must be what

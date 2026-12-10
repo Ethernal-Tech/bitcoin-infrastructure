@@ -46,6 +46,9 @@ var (
 	// range: a block that does not hash to its id, a transaction that is not the one asked
 	// for, an amount above the Bitcoin supply, a fee rate above the configured cap.
 	ErrInvalidResponse = errors.New("invalid response")
+	// ErrInvalidWitnessCommitment means the witness data of a block does not match the commitment in
+	// its coinbase, or a block with witness data has none (BIP141). It wraps ErrInvalidResponse.
+	ErrInvalidWitnessCommitment = fmt.Errorf("%w: witness commitment", ErrInvalidResponse)
 	// ErrMethodNotFound means the endpoint does not offer the RPC method, as with hosted
 	// providers that leave out submitpackage or verbosity-3 blocks.
 	ErrMethodNotFound = errors.New("rpc method not found")

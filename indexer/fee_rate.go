@@ -54,6 +54,10 @@ var (
 	// ErrFeeTipAhead is returned when the indexer's fee tip is above the node's best block: the node's
 	// chain went down (a reorg to fewer blocks) and the indexer has not seen it yet.
 	ErrFeeTipAhead = errors.New("fee tip is ahead of the node")
+	// ErrFeeHeightMismatch is returned when the node's best block gives another H_fee than the fee tip
+	// does: a tolerated lag crossed a rounding boundary, so validators at different tips would pick
+	// different reference blocks.
+	ErrFeeHeightMismatch = errors.New("the node's tip and the fee tip give different reference heights")
 	// ErrFeeBlockNotOnNodeChain is returned when the node's block at a window height is not the one
 	// the fee statistics were computed from: the statistics are of an orphaned block.
 	ErrFeeBlockNotOnNodeChain = errors.New("fee statistics block is not on the node's best chain")
@@ -251,9 +255,12 @@ type FeeChainSource interface {
 }
 
 // FeeRateSource gives the deterministic base fee rate from the fee statistics of the indexer: the
-// confirmed and the head view. Two sources over indexers that saw the same chain return the same
-// reference whichever height they started at, as the statistics of a block depend on that block
-// only.
+// confirmed and the head view. Two sources over indexers whose nodes serve the same chain return the
+// same reference whichever height they started at: the statistics of a block depend on that block
+// only. The block's transactions and weight are authenticated by the provider (Merkle root and
+// witness commitment), but the prevout values, and so the fees, are the word of the validator's own
+// node, as the UTXO set is: each validator must run its own node or a distinct vetted provider. A
+// lying node can move the rate only within [MinFeeRate, MaxFeeRate], which is what MaxFeeRate is for.
 type FeeRateSource struct {
 	stats  FeeStatsStorage
 	chain  FeeChainSource
@@ -410,6 +417,30 @@ func (s *FeeRateSource) checkNode(ctx context.Context, snap *FeeSnapshot) error 
 	if lag := header.Height - snap.Tip.Height; uint64(lag) > s.config.MaxTipLag { //nolint:gosec // not negative here
 		return fmt.Errorf("%w: fee tip %d, node tip %d, at most %d blocks may lag", ErrFeeTipStale,
 			snap.Tip.Height, header.Height, s.config.MaxTipLag)
+	}
+
+	// The node's tip must give the same H_fee as the fee tip (and not be in the no-batch period), or a
+	// permitted lag could put this validator on another reference block than one that is at the tip.
+	nodeFeeHeight, err := s.feeHeight(BlockPoint{Height: header.Height, Hash: best})
+	if err != nil {
+		return fmt.Errorf("node tip %d: %w", header.Height, err)
+	}
+
+	if want := snap.Stats[len(snap.Stats)-1].Height; nodeFeeHeight != want {
+		return fmt.Errorf("%w: node tip %d gives %d, fee tip %d gives %d", ErrFeeHeightMismatch,
+			header.Height, nodeFeeHeight, snap.Tip.Height, want)
+	}
+
+	// The fee tip itself must be the node's block at its height: a reorg of the blocks above the window
+	// does not touch the window but is a different chain.
+	tipHash, err := s.chain.GetBlockHash(ctx, snap.Tip.Height)
+	if err != nil {
+		return fmt.Errorf("get block hash at %d: %w", snap.Tip.Height, err)
+	}
+
+	if tipHash != snap.Tip.Hash {
+		return fmt.Errorf("%w: fee tip %s at height %d, node has %s", ErrFeeBlockNotOnNodeChain, snap.Tip.Hash,
+			snap.Tip.Height, tipHash)
 	}
 
 	for _, stats := range snap.Stats {

@@ -264,9 +264,20 @@ func statsAt(height int64, p75 indexer.FeeRateSatPerKvB) *indexer.BlockFeeStats 
 // nodeAgreeing is the chain of a node that has the blocks of stats.
 func nodeAgreeing(tip int64, stats map[int64]*indexer.BlockFeeStats) *stubChain {
 	c := &stubChain{tip: tip, hashes: map[int64]indexer.Hash{}}
+	for h := tip - 12; h <= tip; h++ {
+		c.hashes[h] = indexer.Hash{} // the tip blocks of the stub storage have the zero hash
+	}
+
 	for h, st := range stats {
 		c.hashes[h] = st.Hash
 	}
+
+	return c
+}
+
+func nodeAgreeingTip(tip int64, hash indexer.Hash, stats map[int64]*indexer.BlockFeeStats) *stubChain {
+	c := nodeAgreeing(tip, stats)
+	c.hashes[tip] = hash
 
 	return c
 }
@@ -299,7 +310,7 @@ func TestFeeRateSource_ReferenceClampsTheP75(t *testing.T) {
 			src, err := indexer.NewFeeRateSource(&stubFeeStats{
 				tip: &indexer.BlockPoint{Height: 99, Hash: indexer.Hash{99}}, stats: stats,
 				confirmed: &indexer.BlockPoint{Height: 90},
-			}, nodeAgreeing(99, stats), cfg)
+			}, nodeAgreeingTip(99, indexer.Hash{99}, stats), cfg)
 			require.NoError(t, err)
 
 			ref, err := src.Reference(t.Context())
@@ -502,66 +513,99 @@ func TestFeeRateSource_ChecksTheNodeChain(t *testing.T) {
 	t.Parallel()
 
 	stats := map[int64]*indexer.BlockFeeStats{93: statsAt(93, 3000), 94: statsAt(94, 4000), 95: statsAt(95, 5000)}
-	reader := &stubFeeStats{tip: &indexer.BlockPoint{Height: 99}, stats: stats}
+	reader := &stubFeeStats{tip: &indexer.BlockPoint{Height: 97}, stats: stats}
 	cfg := indexer.FeeRateConfig{MaxFeeRate: maxRate, Window: 3}
 
-	good := nodeAgreeing(101, stats) // the node is 2 blocks ahead: within MaxTipLag
-	src, err := indexer.NewFeeRateSource(reader, good, cfg)
-	require.NoError(t, err)
+	newSource := func(node *stubChain, cfg indexer.FeeRateConfig) *indexer.FeeRateSource {
+		src, err := indexer.NewFeeRateSource(reader, node, cfg)
+		require.NoError(t, err)
 
-	ref, err := src.Reference(t.Context())
+		return src
+	}
+
+	// The node is 2 blocks ahead (99): within MaxTipLag, same H_fee.
+	ref, err := newSource(nodeAgreeing(99, stats), cfg).Reference(t.Context())
 	require.NoError(t, err)
 	require.EqualValues(t, 4000, ref.BaseRate)
 
-	// A stale tip: the node is 3 blocks ahead.
-	stale := nodeAgreeing(102, stats)
-	src, err = indexer.NewFeeRateSource(reader, stale, cfg)
-	require.NoError(t, err)
-
-	ref, err = src.Reference(t.Context())
+	// A stale tip: the node is 3 blocks ahead (100).
+	ref, err = newSource(nodeAgreeing(100, stats), cfg).Reference(t.Context())
 	require.ErrorIs(t, err, indexer.ErrFeeTipStale)
 	require.Nil(t, ref)
 
-	// The node is behind the indexer: its chain went down in a reorg the indexer has not seen yet.
-	for _, nodeTip := range []int64{98, 50} {
-		src, err = indexer.NewFeeRateSource(reader, nodeAgreeing(nodeTip, stats), cfg)
-		require.NoError(t, err)
-
-		ref, err = src.Reference(t.Context())
-		require.ErrorIs(t, err, indexer.ErrFeeTipAhead, "node tip %d, fee tip 99", nodeTip)
-		require.Nil(t, ref)
-	}
-
 	// A larger lag is accepted when configured.
 	cfg.MaxTipLag = 3
-	src, err = indexer.NewFeeRateSource(reader, stale, cfg)
+	_, err = newSource(nodeAgreeing(100, stats), cfg).Reference(t.Context())
 	require.NoError(t, err)
 
-	_, err = src.Reference(t.Context())
-	require.NoError(t, err)
+	// The node is behind the indexer: its chain went down in a reorg the indexer has not seen yet.
+	for _, nodeTip := range []int64{96, 50} {
+		ref, err = newSource(nodeAgreeing(nodeTip, stats), cfg).Reference(t.Context())
+		require.ErrorIs(t, err, indexer.ErrFeeTipAhead, "node tip %d, fee tip 97", nodeTip)
+		require.Nil(t, ref)
+	}
 
 	// The node has another block at one height of the window (any of them, not only H_fee).
 	for _, height := range []int64{93, 94, 95} {
 		other := nodeAgreeing(99, stats)
 		other.hashes[height] = indexer.Hash{0xFF}
 
-		src, err = indexer.NewFeeRateSource(reader, other, cfg)
-		require.NoError(t, err)
-
-		ref, err = src.Reference(t.Context())
+		ref, err = newSource(other, cfg).Reference(t.Context())
 		require.ErrorIs(t, err, indexer.ErrFeeBlockNotOnNodeChain, "height %d", height)
 		require.Nil(t, ref)
 	}
+
+	// The fee tip's own block is not the node's: a reorg of the blocks above the window.
+	other := nodeAgreeing(99, stats)
+	other.hashes[97] = indexer.Hash{0xFF}
+
+	ref, err = newSource(other, cfg).Reference(t.Context())
+	require.ErrorIs(t, err, indexer.ErrFeeBlockNotOnNodeChain)
+	require.Nil(t, ref)
 
 	// The node does not know the height at all.
 	missing := nodeAgreeing(99, stats)
 	delete(missing.hashes, 94)
 
-	src, err = indexer.NewFeeRateSource(reader, missing, cfg)
+	_, err = newSource(missing, cfg).Reference(t.Context())
+	require.ErrorIs(t, err, provider.ErrNotFound)
+}
+
+// A lag the config allows must not move the reference block across a rounding boundary: a node tip
+// of 96 with the fee tip at 94 would give H_fee 89, while a validator at 97 uses 95.
+func TestFeeRateSource_TheNodeTipMustGiveTheSameReferenceHeight(t *testing.T) {
+	t.Parallel()
+
+	stats := map[int64]*indexer.BlockFeeStats{89: statsAt(89, 1000), 95: statsAt(95, 5000)}
+	cfg := indexer.FeeRateConfig{MaxFeeRate: maxRate, MaxTipLag: 3}
+
+	// The indexer lags at 94 (H_fee 89). Node tip 96 is in the no-batch period: no rate.
+	lagging := &stubFeeStats{tip: &indexer.BlockPoint{Height: 94}, stats: stats}
+
+	src, err := indexer.NewFeeRateSource(lagging, nodeAgreeing(96, stats), cfg)
 	require.NoError(t, err)
 
-	_, err = src.Reference(t.Context())
-	require.ErrorIs(t, err, provider.ErrNotFound)
+	ref, err := src.Reference(t.Context())
+	require.ErrorIs(t, err, indexer.ErrNonActiveFeePeriod)
+	require.Nil(t, ref)
+
+	// Node tip 97 is active and gives H_fee 95, not 89: the lagging validator must not sign.
+	src, err = indexer.NewFeeRateSource(lagging, nodeAgreeing(97, stats), cfg)
+	require.NoError(t, err)
+
+	ref, err = src.Reference(t.Context())
+	require.ErrorIs(t, err, indexer.ErrFeeHeightMismatch)
+	require.Nil(t, ref)
+
+	// A validator whose indexer is at 97 gets 95.
+	current := &stubFeeStats{tip: &indexer.BlockPoint{Height: 97}, stats: stats}
+
+	src, err = indexer.NewFeeRateSource(current, nodeAgreeing(97, stats), cfg)
+	require.NoError(t, err)
+
+	ref, err = src.Reference(t.Context())
+	require.NoError(t, err)
+	require.EqualValues(t, 95, ref.Height)
 }
 
 func TestFeeRateSource_RequiresTheStatsAndTheChainSource(t *testing.T) {
