@@ -95,6 +95,14 @@ func (s *sizer) addInput(pkScript []byte) error {
 	return nil
 }
 
+// addAnchorInput adds an input spending a pay-to-anchor output: it carries no signature, only
+// the empty witness stack (one byte, the item count 0), and it makes the transaction segwit.
+func (s *sizer) addAnchorInput() {
+	s.inWeight += txInBaseWeight + 1
+	s.nIn++
+	s.witness = true
+}
+
 // vsize returns the estimated virtual size of the transaction with the inputs added so far,
 // its outputs and, when extraOut is not nil, one more output.
 func (s *sizer) vsize(extraOut []byte) int {
@@ -141,5 +149,6 @@ func DustThreshold(pkScript []byte) int64 {
 func isWitnessProgram(pkScript []byte) bool {
 	return txscript.IsPayToWitnessPubKeyHash(pkScript) ||
 		txscript.IsPayToWitnessScriptHash(pkScript) ||
-		txscript.IsPayToTaproot(pkScript)
+		txscript.IsPayToTaproot(pkScript) ||
+		isFutureWitnessProgram(pkScript)
 }
