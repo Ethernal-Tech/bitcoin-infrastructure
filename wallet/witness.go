@@ -50,6 +50,10 @@ func (w *BitcoinKeyWitness) Encode() ([]byte, error) {
 			ErrInvalidWitness, len(w.Signatures), MaxWitnessSignatures)
 	}
 
+	if _, err := w.PubKey.parse(); err != nil {
+		return nil, fmt.Errorf("%w: %w", ErrInvalidWitness, err)
+	}
+
 	var buf bytes.Buffer
 
 	buf.Write(w.PubKey[:])

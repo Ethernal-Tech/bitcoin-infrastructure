@@ -5,6 +5,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"math"
 	"slices"
 
 	"github.com/btcsuite/btcd/chainhash/v2"
@@ -338,6 +339,10 @@ func validateBatchTx(tx *wire.MsgTx, name string) error {
 	for i, in := range tx.TxIn {
 		if in == nil {
 			return fmt.Errorf("%w: input %d of %s is nil", ErrInvalidBatch, i, name)
+		}
+
+		if in.PreviousOutPoint.Hash == (chainhash.Hash{}) && in.PreviousOutPoint.Index == math.MaxUint32 {
+			return fmt.Errorf("%w: input %d of %s has a null previous outpoint", ErrInvalidBatch, i, name)
 		}
 
 		if len(in.SignatureScript) != 0 || len(in.Witness) != 0 {
