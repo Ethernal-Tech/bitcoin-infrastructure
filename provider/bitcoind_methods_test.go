@@ -917,12 +917,32 @@ func TestBitcoindGetBlockWitnessCommitmentIsEnforcedFromSegwitActivation(t *test
 		})
 		require.NoError(t, err)
 
-		_, err = client.GetBlock(context.Background(), hash)
+		// The caller's own height decides.
+		_, err = client.GetBlockAtHeight(context.Background(), hash, height)
 		if wantErr {
 			require.ErrorIs(t, err, provider.ErrInvalidWitnessCommitment, "height %d", height)
 		} else {
 			require.NoError(t, err, "height %d", height)
 		}
+
+		// Without a height the commitment is never skipped, on any network.
+		_, err = client.GetBlock(context.Background(), hash)
+		require.ErrorIs(t, err, provider.ErrInvalidWitnessCommitment, "plain GetBlock at reported height %d", height)
+
+		// A hostile node reports a pre-activation height for a block the caller knows is later:
+		// refused as a height mismatch, the commitment is not skipped on the node's say-so.
+		if height >= 481_824 {
+			low := header["height"]
+			header["height"] = 400_000
+			_, err = client.GetBlockAtHeight(context.Background(), hash, height)
+			require.ErrorIs(t, err, provider.ErrInvalidResponse, "height %d", height)
+
+			header["height"] = low
+		}
+
+		// A node that reports another height than the caller's is refused on any height.
+		_, err = client.GetBlockAtHeight(context.Background(), hash, height+1)
+		require.ErrorIs(t, err, provider.ErrInvalidResponse, "mismatch at %d", height)
 	}
 }
 

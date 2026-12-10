@@ -24,7 +24,8 @@ type ChainSource interface {
 	GetBestBlockHash(ctx context.Context) (chainhash.Hash, error)
 	GetBlockHash(ctx context.Context, height int64) (chainhash.Hash, error)
 	GetBlockHeader(ctx context.Context, hash chainhash.Hash) (provider.BlockHeader, error)
-	GetBlock(ctx context.Context, hash chainhash.Hash) (*provider.Block, error)
+	// GetBlockAtHeight fetches a block whose height the caller knows from its own header chain.
+	GetBlockAtHeight(ctx context.Context, hash chainhash.Hash, height int64) (*provider.Block, error)
 }
 
 var _ ChainSource = (*provider.BitcoindClient)(nil)

@@ -237,7 +237,7 @@ func (c *fakeChain) GetBlockHeader(_ context.Context, hash chainhash.Hash) (prov
 	return block.header, nil
 }
 
-func (c *fakeChain) GetBlock(_ context.Context, hash chainhash.Hash) (*provider.Block, error) {
+func (c *fakeChain) GetBlockAtHeight(_ context.Context, hash chainhash.Hash, _ int64) (*provider.Block, error) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 

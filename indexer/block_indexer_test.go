@@ -451,7 +451,7 @@ type chainRetriever struct{ chain *fakeChain }
 func retrieverOf(c *fakeChain) chainRetriever { return chainRetriever{c} }
 
 func (r chainRetriever) GetBlock(h indexer.BlockHeader) (*provider.Block, error) {
-	return r.chain.GetBlock(context.Background(), h.Hash)
+	return r.chain.GetBlockAtHeight(context.Background(), h.Hash, h.Height)
 }
 
 func TestBlockIndexer_ConfigValidation(t *testing.T) {

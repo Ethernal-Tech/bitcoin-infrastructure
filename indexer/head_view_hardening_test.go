@@ -254,7 +254,7 @@ type headFailureChain struct {
 	calls map[indexer.Hash]int
 }
 
-func (c *headFailureChain) GetBlock(ctx context.Context, hash indexer.Hash) (*provider.Block, error) {
+func (c *headFailureChain) GetBlockAtHeight(ctx context.Context, hash indexer.Hash, height int64) (*provider.Block, error) {
 	c.mu.Lock()
 	c.calls[hash]++
 	first := c.calls[hash] == 1
@@ -264,7 +264,7 @@ func (c *headFailureChain) GetBlock(ctx context.Context, hash indexer.Hash) (*pr
 		return nil, c.err
 	}
 
-	return c.fakeChain.GetBlock(ctx, hash)
+	return c.fakeChain.GetBlockAtHeight(ctx, hash, height)
 }
 
 // A head block whose statistics cannot be computed is logged and alerted, has no row (the fee rate

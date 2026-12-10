@@ -194,7 +194,7 @@ func (s *BlockSyncer) Close() error {
 
 // GetBlock implements BlockRetriever.
 func (s *BlockSyncer) GetBlock(header BlockHeader) (*provider.Block, error) {
-	return s.source.GetBlock(s.ctx, header.Hash)
+	return s.source.GetBlockAtHeight(s.ctx, header.Hash, header.Height)
 }
 
 // sleepContext waits d and reports whether it was not cut short by ctx.

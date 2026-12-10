@@ -243,13 +243,33 @@ func (c *BitcoindClient) GetBlockHeader(ctx context.Context, hash chainhash.Hash
 // root, time, bits and nonce hashes to it), nTx equals the number of transactions, every
 // transaction hashes to its reported txid, those txids give the header's Merkle root, and each
 // fee equals prevouts minus outputs, and the witness data (hence the weight) matches the BIP141
-// witness commitment of the coinbase. Not verified: the proof of work of the header, the height,
-// confirmations and nextblockhash, and the values and scripts of the prevouts (they are the node's
+// witness commitment of the coinbase (always enforced here: the height is not known to the caller;
+// use GetBlockAtHeight when the caller knows it from its own header chain). Not verified: the proof
+// of work of the header, the height, confirmations and nextblockhash, and the values and scripts of
+// the prevouts (they are the node's
 // word; GetBlock only keeps them consistent with the fee). A block that is
 // not on the best chain any more is ErrNotOnBestChain. bitcoind leaves the prevouts out when it
 // has no undo data for the block (a pruned block); GetBlock then fails with
 // ErrPrevoutsUnavailable instead of returning a block the indexer cannot use.
 func (c *BitcoindClient) GetBlock(ctx context.Context, hash chainhash.Hash) (*Block, error) {
+	return c.getBlock(ctx, hash, -1)
+}
+
+// GetBlockAtHeight is GetBlock for a caller that knows the height of the block from its own chain
+// linkage (previous hashes verified back to an anchor), not from the node. A block the node reports
+// at another height is ErrInvalidResponse. The height, not the node's answer, decides whether the
+// witness commitment applies: it is skipped only for a height below the SegWit activation of the
+// configured network. Plain GetBlock never skips it.
+func (c *BitcoindClient) GetBlockAtHeight(ctx context.Context, hash chainhash.Hash, height int64) (*Block, error) {
+	if height < 0 {
+		return nil, fmt.Errorf("getblock %s: %w: negative expected height %d", hash, ErrInvalidResponse, height)
+	}
+
+	return c.getBlock(ctx, hash, height)
+}
+
+// getBlock fetches and checks a block; expected is the caller's own height for it, or -1.
+func (c *BitcoindClient) getBlock(ctx context.Context, hash chainhash.Hash, expected int64) (*Block, error) {
 	var raw rawBlock
 	if err := c.call(ctx, "getblock", &raw, hash.String(), blockVerbosityWithPrevouts); err != nil {
 		return nil, notFoundOnCode(err, rpcCodeInvalidAddressOrKey)
@@ -262,6 +282,11 @@ func (c *BitcoindClient) GetBlock(ctx context.Context, hash chainhash.Hash) (*Bl
 
 	if header.Confirmations < 1 {
 		return nil, fmt.Errorf("getblock %s: %w", hash, ErrNotOnBestChain)
+	}
+
+	if expected >= 0 && header.Height != expected {
+		return nil, fmt.Errorf("getblock %s: %w: the node reports height %d, the caller's chain has %d",
+			hash, ErrInvalidResponse, header.Height, expected)
 	}
 
 	if header.TxCount != int64(len(raw.Tx)) {
@@ -319,7 +344,7 @@ func (c *BitcoindClient) GetBlock(ctx context.Context, hash chainhash.Hash) (*Bl
 			hash, ErrInvalidResponse, root, merkle)
 	}
 
-	if block.Height < segwitHeight(c.cfg.Network) {
+	if expected >= 0 && expected < segwitHeight(c.cfg.Network) {
 		return block, nil // before SegWit there is no witness data and no commitment rule
 	}
 
