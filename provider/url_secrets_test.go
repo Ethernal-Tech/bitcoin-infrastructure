@@ -134,7 +134,8 @@ func TestBitcoindRPCClassificationOnSecretURL(t *testing.T) {
 
 	node := newMockNode(t, func(rpcCall, int) rpcReply { return rpcErr(-28, "Loading block index... /v1/KEY") })
 	client, err := provider.NewBitcoindClient(provider.BitcoindConfig{
-		URL: node.URL + "/v1/KEY", Retry: provider.RetryConfig{Timeout: time.Second, RetryCount: 1, RetryWait: time.Millisecond},
+		Network: "regtest",
+		URL:     node.URL + "/v1/KEY", Retry: provider.RetryConfig{Timeout: time.Second, RetryCount: 1, RetryWait: time.Millisecond},
 	})
 	require.NoError(t, err)
 
@@ -296,7 +297,8 @@ func TestBitcoindErrorExcerptIsCompleteForSlowBody(t *testing.T) {
 	})}
 
 	client, err := provider.NewBitcoindClient(provider.BitcoindConfig{
-		URL: "http://127.0.0.1:1", HTTPClient: httpClient, Retry: fastRetry,
+		Network: "regtest",
+		URL:     "http://127.0.0.1:1", HTTPClient: httpClient, Retry: fastRetry,
 	})
 	require.NoError(t, err)
 

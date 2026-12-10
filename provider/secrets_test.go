@@ -97,7 +97,8 @@ func TestSecretsAreRedacted(t *testing.T) {
 	)
 
 	bitcoindCfg := provider.BitcoindConfig{
-		URL: "https://node.example:8332/v2/" + key + "?token=" + key, User: user, Password: password,
+		Network: "regtest",
+		URL:     "https://node.example:8332/v2/" + key + "?token=" + key, User: user, Password: password,
 	}
 	esploraCfg := provider.EsploraConfig{BaseURL: "https://api.example/" + key + "/api"}
 
@@ -144,8 +145,8 @@ func TestSecretsAreRedacted(t *testing.T) {
 	// Redaction is for output only: a config is still read as written.
 	var read provider.BitcoindConfig
 
-	require.NoError(t, json.Unmarshal([]byte(`{"url":"https://h/k","user":"u","password":"p","rps":3}`), &read))
-	require.Equal(t, provider.BitcoindConfig{URL: "https://h/k", User: "u", Password: "p", RPS: 3}, read)
+	require.NoError(t, json.Unmarshal([]byte(`{"network":"regtest","url":"https://h/k","user":"u","password":"p","rps":3}`), &read))
+	require.Equal(t, provider.BitcoindConfig{Network: "regtest", URL: "https://h/k", User: "u", Password: "p", RPS: 3}, read)
 }
 
 func TestInsecureHTTPIsRefused(t *testing.T) {
@@ -155,17 +156,17 @@ func TestInsecureHTTPIsRefused(t *testing.T) {
 		cfg provider.BitcoindConfig
 		ok  bool
 	}{
-		"remote http with basic auth":  {provider.BitcoindConfig{URL: "http://node.example:8332", User: "u", Password: "p"}, false},
-		"remote http with userinfo":    {provider.BitcoindConfig{URL: "http://u:p@node.example:8332"}, false},
-		"remote http with a key path":  {provider.BitcoindConfig{URL: "http://node.example/KEY"}, false},
-		"remote http with a key query": {provider.BitcoindConfig{URL: "http://node.example/?apikey=KEY"}, false},
-		"remote http with a cookie":    {provider.BitcoindConfig{URL: "http://node.example", CookieFile: "/x"}, false},
-		"remote http opted in":         {provider.BitcoindConfig{URL: "http://node.example", User: "u", Password: "p", AllowInsecureHTTP: true}, true},
-		"remote http without secrets":  {provider.BitcoindConfig{URL: "http://node.example:8332"}, true},
-		"loopback ip":                  {provider.BitcoindConfig{URL: "http://127.0.0.1:8332", User: "u", Password: "p"}, true},
-		"loopback ipv6":                {provider.BitcoindConfig{URL: "http://[::1]:8332", User: "u", Password: "p"}, true},
-		"localhost":                    {provider.BitcoindConfig{URL: "http://localhost:8332/key", User: "u", Password: "p"}, true},
-		"remote https":                 {provider.BitcoindConfig{URL: "https://node.example/KEY", User: "u", Password: "p"}, true},
+		"remote http with basic auth":  {provider.BitcoindConfig{Network: "regtest", URL: "http://node.example:8332", User: "u", Password: "p"}, false},
+		"remote http with userinfo":    {provider.BitcoindConfig{Network: "regtest", URL: "http://u:p@node.example:8332"}, false},
+		"remote http with a key path":  {provider.BitcoindConfig{Network: "regtest", URL: "http://node.example/KEY"}, false},
+		"remote http with a key query": {provider.BitcoindConfig{Network: "regtest", URL: "http://node.example/?apikey=KEY"}, false},
+		"remote http with a cookie":    {provider.BitcoindConfig{Network: "regtest", URL: "http://node.example", CookieFile: "/x"}, false},
+		"remote http opted in":         {provider.BitcoindConfig{Network: "regtest", URL: "http://node.example", User: "u", Password: "p", AllowInsecureHTTP: true}, true},
+		"remote http without secrets":  {provider.BitcoindConfig{Network: "regtest", URL: "http://node.example:8332"}, true},
+		"loopback ip":                  {provider.BitcoindConfig{Network: "regtest", URL: "http://127.0.0.1:8332", User: "u", Password: "p"}, true},
+		"loopback ipv6":                {provider.BitcoindConfig{Network: "regtest", URL: "http://[::1]:8332", User: "u", Password: "p"}, true},
+		"localhost":                    {provider.BitcoindConfig{Network: "regtest", URL: "http://localhost:8332/key", User: "u", Password: "p"}, true},
+		"remote https":                 {provider.BitcoindConfig{Network: "regtest", URL: "https://node.example/KEY", User: "u", Password: "p"}, true},
 	} {
 		_, err := provider.NewBitcoindClient(tc.cfg)
 		if tc.ok {
@@ -209,7 +210,8 @@ func TestRedirectsAreNotFollowed(t *testing.T) {
 	t.Cleanup(redirector.Close)
 
 	client, err := provider.NewBitcoindClient(provider.BitcoindConfig{
-		URL: redirector.URL, User: "u", Password: "secret", Retry: fastRetry,
+		Network: "regtest",
+		URL:     redirector.URL, User: "u", Password: "secret", Retry: fastRetry,
 	})
 	require.NoError(t, err)
 
@@ -236,7 +238,8 @@ func TestInsecureSkipVerifyIsLogged(t *testing.T) {
 	logger := hclog.New(&hclog.LoggerOptions{Output: logs, Level: hclog.Debug})
 
 	_, err := provider.NewBitcoindClient(provider.BitcoindConfig{
-		URL: "https://node.example/SECRETKEY123", TLS: provider.TLSConfig{InsecureSkipVerify: true}, Logger: logger,
+		Network: "regtest",
+		URL:     "https://node.example/SECRETKEY123", TLS: provider.TLSConfig{InsecureSkipVerify: true}, Logger: logger,
 	})
 	require.NoError(t, err)
 	require.Contains(t, logs.String(), "certificate verification is turned off")
@@ -248,7 +251,7 @@ func TestInsecureSkipVerifyIsLogged(t *testing.T) {
 func TestRedactedConfigIsRefused(t *testing.T) {
 	t.Parallel()
 
-	bitcoind := provider.BitcoindConfig{URL: "https://node.example/SECRETKEY123", User: "alice", Password: "hunter2"}
+	bitcoind := provider.BitcoindConfig{Network: "regtest", URL: "https://node.example/SECRETKEY123", User: "alice", Password: "hunter2"}
 	esplora := provider.EsploraConfig{BaseURL: "https://api.example/SECRETKEY123/api"}
 
 	raw, err := json.Marshal(bitcoind)
@@ -273,16 +276,16 @@ func TestRedactedConfigIsRefused(t *testing.T) {
 
 	// each secret on its own
 	for name, cfg := range map[string]provider.BitcoindConfig{
-		"user":     {URL: "https://node.example", User: "[redacted]", Password: "p"},
-		"password": {URL: "https://node.example", User: "u", Password: "[redacted]"},
-		"url":      {URL: "https://node.example/[redacted]"},
+		"user":     {Network: "regtest", URL: "https://node.example", User: "[redacted]", Password: "p"},
+		"password": {Network: "regtest", URL: "https://node.example", User: "u", Password: "[redacted]"},
+		"url":      {Network: "regtest", URL: "https://node.example/[redacted]"},
 	} {
 		_, err = provider.NewBitcoindClient(cfg)
 		require.ErrorIs(t, err, provider.ErrInvalidConfig, name)
 	}
 
 	// a URL without secret parts stays valid through the round trip
-	plain, err := json.Marshal(provider.BitcoindConfig{URL: "https://node.example:8332"})
+	plain, err := json.Marshal(provider.BitcoindConfig{Network: "regtest", URL: "https://node.example:8332"})
 	require.NoError(t, err)
 
 	var plainRead provider.BitcoindConfig

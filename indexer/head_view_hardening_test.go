@@ -289,22 +289,8 @@ func TestHeadView_HeadFailureDoesNotStallTheConfirmedChain(t *testing.T) {
 			waitConfirmed(t, h.db, 4)
 			requireNoFatal(t, h)
 
-			// The first head fetch of every block failed. The row of block 5 was computed again when
-			// block 6 arrived; the newest block 6 has none yet, so the fee tip is 5.
-			_, err := h.db.GetFeeStats(6)
-			require.ErrorIs(t, err, indexer.ErrFeeStatsUnavailable)
-
-			tip, err := h.db.GetFeeTip()
-			require.NoError(t, err)
-			require.EqualValues(t, 5, tip.Height)
-
-			src, err := indexer.NewFeeRateSource(h.db, chain, indexer.FeeRateConfig{MaxFeeRate: maxRate})
-			require.NoError(t, err)
-
-			_, err = src.Reference(t.Context())
-			require.Error(t, err, "closed, no default rate")
-
-			// The confirmed blocks have their statistics, computed when they were confirmed.
+			// The first head fetch of every block failed; the rows are filled in by the retries, and the
+			// confirmed blocks have their statistics in any case.
 			require.Equal(t, rateOf(1200), feeStatsAt(t, h.db, 3).P75())
 
 			select {
@@ -874,4 +860,81 @@ func TestBlockSyncer_NodeTipHeightIsKnownAfterANoOpSync(t *testing.T) {
 	h2 := start(t, chain, cfg, path) // Reset returns the node's tip: nothing to roll forward
 
 	require.Eventually(t, func() bool { return h2.syncer.NodeTipHeight() == 3 }, 10*time.Second, time.Millisecond)
+}
+
+// A head block whose fetch failed is retried while the chain is idle: the tip block must not stay
+// without statistics until the next block arrives.
+func TestHeadView_MissingStatsOfTheTipAreRetriedWhileTheChainIsIdle(t *testing.T) {
+	t.Parallel()
+
+	addr, _ := testAddress(t, 1)
+	chain := newFakeChain(t)
+	mineFees(t, chain, 1000, 1100, 1200, 1300, 1400, 1500) // 1..6, then no more blocks
+
+	wrapped := &headFailureChain{fakeChain: chain, err: provider.ErrNotOnBestChain, calls: map[indexer.Hash]int{}}
+	h := start(t, wrapped, testConfig(addr), dbPath(t))
+
+	require.Eventually(t, func() bool {
+		stats, err := h.db.GetFeeStats(6)
+
+		return err == nil && stats.P75() == rateOf(1500)
+	}, 10*time.Second, 5*time.Millisecond, "the tip row appears with no new block")
+
+	requireNoFatal(t, h)
+
+	tip, err := h.db.GetFeeTip()
+	require.NoError(t, err)
+	require.EqualValues(t, 6, tip.Height)
+}
+
+// The idle retry follows the same backoff as the roll-forward retry: a block that keeps failing is
+// not fetched on every pass.
+func TestHeadView_IdleRetryBacksOff(t *testing.T) {
+	t.Parallel()
+
+	addr, _ := testAddress(t, 1)
+	chain := newFakeChain(t)
+	mineFees(t, chain, 1000, 1100, 1200, 1300, 1400, 1500, 1600, 1700) // 1..8
+
+	cfg := testConfig(addr)
+	cfg.ConfirmationBlockCount = 4
+
+	d := drive(t, chain, cfg)
+	d.forward(t, 0, 2)
+
+	tipHash := d.header(t, 3).Hash
+	calls := 0
+	failing := map[indexer.Hash]bool{tipHash: true}
+	counting := idleCountingRetriever{selectiveRetriever{retrieverOf(chain), failing}, &calls}
+
+	require.NoError(t, d.idx.RollForward(d.header(t, 3), counting))
+
+	base := calls
+
+	for range 40 {
+		d.idx.RetryMissing(counting)
+	}
+
+	// Waits of 1, 1, 2, 4, 8, 16 passes: far fewer than one fetch per pass.
+	require.Greater(t, calls, base)
+	require.Less(t, calls-base, 10)
+
+	delete(failing, tipHash)
+
+	for range 20 {
+		d.idx.RetryMissing(counting)
+	}
+
+	require.Equal(t, rateOf(1200), feeStatsAt(t, d.fee, 3).P75())
+}
+
+type idleCountingRetriever struct {
+	selectiveRetriever
+	calls *int
+}
+
+func (r idleCountingRetriever) GetBlock(h indexer.BlockHeader) (*provider.Block, error) {
+	*r.calls++
+
+	return r.selectiveRetriever.GetBlock(h)
 }

@@ -33,6 +33,7 @@ func newBitcoindClient(t *testing.T, node *regtest.Node) *provider.BitcoindClien
 	t.Helper()
 
 	client, err := provider.NewBitcoindClient(provider.BitcoindConfig{
+		Network:  "regtest",
 		URL:      node.RPCURL,
 		User:     node.RPCUser,
 		Password: node.RPCPassword,

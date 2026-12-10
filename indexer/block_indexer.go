@@ -160,6 +160,7 @@ var (
 	_ BlockSyncerHandler = (*BlockIndexer)(nil)
 	_ AnchorHeighter     = (*BlockIndexer)(nil)
 	_ AlertReceiver      = (*BlockIndexer)(nil)
+	_ IdleRetrier        = (*BlockIndexer)(nil)
 )
 
 // NewBlockIndexer validates the config, checks that the database was filled under the same
@@ -527,7 +528,7 @@ func (bi *BlockIndexer) rollForward(header BlockHeader, retriever BlockRetriever
 
 	bi.rolls++
 
-	bi.retryMissingHeadStats(retriever)
+	bi.retryMissingHeadStats(retriever, bi.depth > 1 && len(bi.queue) >= bi.depth-1)
 
 	// The queue holds depth-1 blocks. With one more the oldest has depth confirmations.
 	if len(bi.queue) < bi.depth-1 {
@@ -668,16 +669,29 @@ func (bi *BlockIndexer) headStatsFailed(header BlockHeader, err error) {
 	}
 }
 
+// RetryMissing implements IdleRetrier: a pass that finds the chain unchanged counts like a roll
+// forward for the backoff, and tries again the head blocks (the newest included) that have no row.
+func (bi *BlockIndexer) RetryMissing(retriever BlockRetriever) {
+	bi.mutex.Lock()
+	defer bi.mutex.Unlock()
+
+	if bi.latest == nil {
+		return
+	}
+
+	bi.rolls++
+
+	bi.retryMissingHeadStats(retriever, false)
+}
+
 // retryMissingHeadStats computes again the statistics of the queued blocks that have none (an
 // earlier attempt failed), so a transient failure does not leave the head view with a hole until
 // the block is confirmed. The block that this call confirms is left out. A block that is still
 // failing alerts only once.
-func (bi *BlockIndexer) retryMissingHeadStats(retriever BlockRetriever) {
+func (bi *BlockIndexer) retryMissingHeadStats(retriever BlockRetriever, confirming bool) {
 	if bi.feeDB == nil {
 		return
 	}
-
-	confirming := bi.depth > 1 && len(bi.queue) >= bi.depth-1
 
 	for i, queued := range bi.queue {
 		if _, stored := bi.rowStored[queued.Hash]; stored || (confirming && i == 0) {

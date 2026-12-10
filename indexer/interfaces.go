@@ -207,6 +207,14 @@ type TipHinter interface {
 	NodeTipHeight() int64
 }
 
+// IdleRetrier is optionally implemented by a BlockSyncerHandler that has work to repeat when the
+// chain does not move: the syncer calls RetryMissing on every pass that finds the node's tip already
+// delivered, so a failure at the newest block is not left until the next block arrives. It must
+// respect its own backoff and must not fail the pass.
+type IdleRetrier interface {
+	RetryMissing(retriever BlockRetriever)
+}
+
 // AlertReceiver is optionally implemented by a BlockSyncerHandler that reports non-fatal problems
 // (a head block whose fee statistics could not be computed). NewBlockSyncer gives it the function
 // that puts an alert on the syncer's AlertCh. That channel holds one alert and drops the oldest

@@ -925,3 +925,19 @@ func TestBitcoindGetBlockWitnessCommitmentIsEnforcedFromSegwitActivation(t *test
 		}
 	}
 }
+
+// The network is required and must be a supported one: an empty or unknown value would apply the
+// wrong SegWit activation rule to mainnet blocks.
+func TestBitcoindConfigRequiresASupportedNetwork(t *testing.T) {
+	t.Parallel()
+
+	for _, network := range []common.Network{"", "testnet3", "MAINNET", "dogenet"} {
+		_, err := provider.NewBitcoindClient(provider.BitcoindConfig{URL: "http://127.0.0.1:8332", Network: network})
+		require.ErrorIs(t, err, provider.ErrInvalidConfig, "network %q", network)
+	}
+
+	for _, network := range common.SupportedNetworks() {
+		_, err := provider.NewBitcoindClient(provider.BitcoindConfig{URL: "http://127.0.0.1:8332", Network: network})
+		require.NoError(t, err, "network %q", network)
+	}
+}

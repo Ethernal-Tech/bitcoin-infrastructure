@@ -42,7 +42,8 @@ func newRegtestEnv(t *testing.T) *regtestEnv {
 	// parallel subtests here and other packages' tests scan at the same moment, so GetUtxos
 	// needs a long "scan already in progress" retry budget (about 30 s).
 	prov, err := provider.NewBitcoindClient(provider.BitcoindConfig{
-		URL: node.RPCURL, User: node.RPCUser, Password: node.RPCPassword,
+		Network: "regtest",
+		URL:     node.RPCURL, User: node.RPCUser, Password: node.RPCPassword,
 		Retry: provider.RetryConfig{RetryCount: 120, RetryWait: 250 * time.Millisecond},
 	})
 	require.NoError(t, err)

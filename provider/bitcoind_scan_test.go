@@ -79,6 +79,7 @@ func scanClient(t *testing.T, url string, scanTimeout time.Duration) *provider.B
 	t.Helper()
 
 	client, err := provider.NewBitcoindClient(provider.BitcoindConfig{
+		Network:     "regtest",
 		URL:         url,
 		ScanTimeout: scanTimeout,
 		// other calls have a far shorter timeout, and a retry would be possible
@@ -174,6 +175,7 @@ func TestBitcoindScanNotSentDoesNotAbort(t *testing.T) {
 	})
 
 	client, err := provider.NewBitcoindClient(provider.BitcoindConfig{
+		Network:     "regtest",
 		URL:         "http://127.0.0.1:1",
 		HTTPClient:  &http.Client{Transport: hang},
 		ScanTimeout: 100 * time.Millisecond,
@@ -207,6 +209,7 @@ func TestBitcoindScanUsesItsOwnTimeout(t *testing.T) {
 	t.Cleanup(srv.Close)
 
 	client, err := provider.NewBitcoindClient(provider.BitcoindConfig{
+		Network:     "regtest",
 		URL:         srv.URL,
 		ScanTimeout: 10 * time.Second,
 		Retry:       provider.RetryConfig{Timeout: 100 * time.Millisecond, RetryCount: 1, RetryWait: time.Millisecond},

@@ -12,6 +12,7 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	"slices"
 	"sort"
 	"strings"
 	"time"
@@ -96,8 +97,7 @@ type BitcoindConfig struct {
 	// Network is the chain the node follows. It decides from which height the BIP141 witness
 	// commitment is enforced in GetBlock (mainnet: 481824; the other networks from the genesis
 	// block). Before SegWit activated a coinbase output that looks like a commitment is ordinary
-	// data. Empty enforces the commitment at every height, which is only right for networks that
-	// started with SegWit; set it on mainnet.
+	// data. Required: one of common.SupportedNetworks().
 	Network common.Network `json:"network"`
 	// MaxFeeRate is the fee rate in sat/vB above which an estimate is refused as invalid.
 	// DefaultMaxFeeRate when zero.
@@ -174,6 +174,10 @@ func (c BitcoindConfig) validate() error {
 
 	if c.RPS < 0 || c.ScanTimeout < 0 || c.MaxFeeRate < 0 || c.MaxResponseBytes < 0 {
 		return fmt.Errorf("%w: rps, scanTimeout, maxFeeRate and maxResponseBytes must not be negative", ErrInvalidConfig)
+	}
+
+	if !slices.Contains(common.SupportedNetworks(), c.Network) {
+		return fmt.Errorf("%w: network %q must be one of %v", ErrInvalidConfig, c.Network, common.SupportedNetworks())
 	}
 
 	hasSecret := c.hasCredentials()

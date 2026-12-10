@@ -57,11 +57,11 @@ func credentialConfigs(t *testing.T, nodeURL string) map[string]struct {
 		secrets []string
 	}{
 		"user and password": {
-			cfg:     provider.BitcoindConfig{URL: nodeURL, User: "alice-user", Password: "hunter2/p+ss w", Retry: fastRetry},
+			cfg:     provider.BitcoindConfig{Network: "regtest", URL: nodeURL, User: "alice-user", Password: "hunter2/p+ss w", Retry: fastRetry},
 			secrets: []string{"alice-user", "hunter2/p+ss w", url.QueryEscape("hunter2/p+ss w"), url.PathEscape("hunter2/p+ss w")},
 		},
 		"cookie file": {
-			cfg:     provider.BitcoindConfig{URL: nodeURL, CookieFile: cookie, Retry: fastRetry},
+			cfg:     provider.BitcoindConfig{Network: "regtest", URL: nodeURL, CookieFile: cookie, Retry: fastRetry},
 			secrets: []string{"cookie-token-1234"},
 		},
 	}
@@ -146,7 +146,7 @@ func TestBitcoindRPCMessageScrubsRotatedCookie(t *testing.T) {
 	cookie := filepath.Join(t.TempDir(), ".cookie")
 	writeCookie(t, cookie, "first-token-1234")
 
-	client, err := provider.NewBitcoindClient(provider.BitcoindConfig{URL: srv.URL, CookieFile: cookie, Retry: fastRetry})
+	client, err := provider.NewBitcoindClient(provider.BitcoindConfig{Network: "regtest", URL: srv.URL, CookieFile: cookie, Retry: fastRetry})
 	require.NoError(t, err)
 
 	writeCookie(t, cookie, "rotated-token-5678")
@@ -304,8 +304,8 @@ func TestBitcoindScrubsCredentialsWithPercent(t *testing.T) {
 		host := strings.TrimPrefix(srv.URL, "http://")
 
 		for name, cfg := range map[string]provider.BitcoindConfig{
-			"config":   {URL: srv.URL, User: "alice-user", Password: password, Retry: fastRetry},
-			"userinfo": {URL: "http://" + url.UserPassword("alice-user", password).String() + "@" + host, Retry: fastRetry},
+			"config":   {Network: "regtest", URL: srv.URL, User: "alice-user", Password: password, Retry: fastRetry},
+			"userinfo": {Network: "regtest", URL: "http://" + url.UserPassword("alice-user", password).String() + "@" + host, Retry: fastRetry},
 		} {
 			t.Run(password+" in "+name, func(t *testing.T) {
 				t.Parallel()
@@ -438,8 +438,8 @@ func TestBitcoindNullIDErrorMessageWithheldWhenRedacting(t *testing.T) {
 	srv, _ := rpcErrorNode(t, http.StatusOK, -32600, "bad request from hunter2-pass via KEY123 and KEY")
 
 	for name, cfg := range map[string]provider.BitcoindConfig{
-		"credentials": {URL: srv.URL, User: "alice-user", Password: "hunter2-pass", Retry: fastRetry},
-		"url key":     {URL: srv.URL + "/KEY123", Retry: fastRetry},
+		"credentials": {Network: "regtest", URL: srv.URL, User: "alice-user", Password: "hunter2-pass", Retry: fastRetry},
+		"url key":     {Network: "regtest", URL: srv.URL + "/KEY123", Retry: fastRetry},
 	} {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
