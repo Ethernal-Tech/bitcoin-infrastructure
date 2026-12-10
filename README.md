@@ -102,15 +102,16 @@ txs, _ := db.GetUnprocessedConfirmedTxs(0)
 - A block is stored only with the prevout of every input (`getblock` verbosity 3). When the node cannot
   provide them (a pruned block without undo data) nothing is stored and the pass is retried.
 - Two indexers on the same chain agree on the consensus-relevant records of every block they both cover
-  (blocks, txids, outpoints, outputs, prevouts, fees, UTXO set, outbox order). Fields that depend on
-  witness data (`vsize`) are taken from the node and are not part of that guarantee.
+  (blocks, txids, outpoints, outputs, prevouts, fees, UTXO set, outbox order). `vsize` comes from
+  witness data that the provider checks against the block's BIP141 witness commitment; the prevout values behind
+  `fee` are the node's word.
 - The store is read directly through `indexer.StorageHandler`: latest confirmed point, block by height or
   hash, height-hash lookup, UTXOs as of a confirmed height (sorted by txid in display-hex order, then
   vout), transaction by txid. bbolt takes an exclusive lock on the file, so apex-bridge reads through the
   same in-process `*bbolt.BBoltDatabase` as the indexer; a second process cannot open the file.
-- Trust: each validator runs its own fully validating node. Heights, proof of work, retargeting and witness
-  data come from it unchecked (the provider verifies only that blocks hash to their header, the Merkle root
-  and the fees). Spends are found in the indexer's own UTXO set, not from the prevout scripts the node
+- Trust: each validator runs its own fully validating node. Heights, proof of work, retargeting and the prevout
+  values come from it unchecked (the provider verifies that blocks hash to their header, the Merkle root, the
+  witness commitment and that fees match the prevouts). Spends are found in the indexer's own UTXO set, not from the prevout scripts the node
   reports. Proof-of-work verification is a follow-up.
 - Start height: an input that spends a coin of interest the indexer never saw created stops the indexer
   with `ErrStartHeightTooHigh`, on every restart. Either `startHeight` is above that coin (lower it and reindex

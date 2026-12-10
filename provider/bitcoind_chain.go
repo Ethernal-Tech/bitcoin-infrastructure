@@ -39,8 +39,8 @@ type BlockHeader struct {
 // that the transaction hashes to Txid and is part of the block (Merkle root), and that Fee is
 // what Prevouts minus the outputs of Tx come to. It cannot check that Prevouts are the outputs
 // the inputs really spend (that takes the UTXO set or the funding transactions) or the witness
-// data (not committed to by the Merkle root, only by the coinbase's witness commitment, which
-// GetBlock checks too, so the weight is authenticated). The prevout values are the node's word.
+// data (not committed to by the Merkle root but by the coinbase's witness commitment, which
+// GetBlock checks, so the weight is authenticated). The prevout values are the node's word.
 type BlockTx struct {
 	Tx *wire.MsgTx
 	// Txid is Tx.TxHash().

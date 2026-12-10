@@ -3,6 +3,7 @@ package indexer
 import (
 	"errors"
 	"fmt"
+	"math/bits"
 	"slices"
 	"sync"
 
@@ -111,6 +112,10 @@ const maxRetryWait = 16
 func retryWait(fails int) uint64 {
 	if fails <= 2 {
 		return 1
+	}
+
+	if fails >= 2+bits.Len64(maxRetryWait) { // the shift would reach the cap, or wrap
+		return maxRetryWait
 	}
 
 	return min(uint64(1)<<(fails-2), maxRetryWait)

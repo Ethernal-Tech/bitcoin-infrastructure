@@ -840,3 +840,38 @@ func TestBlockIndexer_FeeStatsBoundsRefuseValuesThatWouldWrap(t *testing.T) {
 	_, err := indexer.NewBlockIndexer(cfg, openDB(t, dbPath(t)), nil, nil)
 	require.NoError(t, err, "the maximum itself is accepted")
 }
+
+func TestRetryWaitGrowsThenStaysAtTheCap(t *testing.T) {
+	t.Parallel()
+
+	want := map[int]uint64{1: 1, 2: 1, 3: 2, 4: 4, 5: 8, 6: 16, 7: 16, 8: 16, 40: 16, 64: 16, 65: 16, 66: 16, 67: 16, 1000: 16,
+		1<<31 - 1: 16}
+
+	for fails, wait := range want {
+		require.Equal(t, wait, indexer.RetryWait(fails), "after %d failures", fails)
+	}
+
+	require.Equal(t, uint64(16), indexer.RetryWait(int(^uint(0)>>1)), "the largest int")
+}
+
+// The syncer knows the node's tip after a pass that finds it already there, so the lookback gate
+// works at once after a restart.
+func TestBlockSyncer_NodeTipHeightIsKnownAfterANoOpSync(t *testing.T) {
+	t.Parallel()
+
+	addr, _ := testAddress(t, 1)
+	chain := newFakeChain(t)
+	mineFees(t, chain, 1000, 1100, 1200)
+
+	cfg := testConfig(addr)
+	cfg.ConfirmationBlockCount = 1
+
+	path := dbPath(t)
+	h := start(t, chain, cfg, path)
+	waitConfirmed(t, h.db, 3)
+	h.stop()
+
+	h2 := start(t, chain, cfg, path) // Reset returns the node's tip: nothing to roll forward
+
+	require.Eventually(t, func() bool { return h2.syncer.NodeTipHeight() == 3 }, 10*time.Second, time.Millisecond)
+}

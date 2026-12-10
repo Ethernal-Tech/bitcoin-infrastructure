@@ -327,6 +327,8 @@ func (s *BlockSyncer) syncOnce(ctx context.Context) error {
 	}
 
 	if tip == s.last.Hash {
+		s.tipHeight.Store(s.last.Height) // already at the tip: nothing to roll forward, but the tip is known
+
 		return nil
 	}
 

@@ -179,8 +179,8 @@ type Tx struct {
 	// Fee is in satoshis, 0 for a coinbase.
 	Fee int64 `json:"fee"`
 	// VSize is the virtual size in vbytes (weight / 4, rounded up). It depends on the witness data,
-	// which the block's Merkle root does not commit to, so it is the node's word: it is not part
-	// of what validators are guaranteed to agree on.
+	// which the provider checks against the block's BIP141 witness commitment; the prevout values
+	// behind Fee are the node's word.
 	VSize int64 `json:"vsize"`
 }
 
