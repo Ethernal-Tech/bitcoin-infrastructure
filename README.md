@@ -16,7 +16,7 @@ Module: `github.com/Ethernal-Tech/bitcoin-infrastructure`, Go 1.27.3.
 | `wallet/` | BIP340 keys and the two-key `Wallet` (payment and fee) kept in a `secrets` manager, k-of-n `multi_a` Taproot scripts with the NUMS internal key, bech32m addresses for every network, BIP341 script-path sighash and signing, proof of possession. `Batch` with its compact record codec (`EncodeBatch` / `DecodeBatch`: unsigned `b`, per-input amounts and groups, both scripts, optional `cancel_b`), `BitcoinKeyWitness` (per-input signatures of one key), `CreateTxWitness` (a validator signs every input it controls) and `AssembleTxWitnesses` / `AssembleCancelWitnesses` (the relayer verifies each signature and builds the `multi_a` witness stacks). |
 | `sendtx/` | The SKY v1 deposit note (`OP_RETURN` with destination chain, receiver and fees) and its strict codec, `ParseDeposit` (the oracle's deposit validation: one bridge output, one SKY output, bridged amount, refund script), `CreateBridgingTx` / `CreateFundTx` (unsigned PSBT for the user's wallet) and `CreateSendTx` (generic transfer for e2e funding). |
 | `provider/` | `ITxProvider` (UTXOs, tip, fee estimate in sat/vB, broadcast, transaction, transaction status) with two backends: `BitcoindClient` (JSON-RPC to an own node or hosted provider: the indexer and relayer calls incl. `getblock` verbosity 3, `testmempoolaccept` and `submitpackage`; UTXOs through `scantxoutset`) and `EsploraClient` (Esplora/mempool REST for the website). Retries through `common.ExecuteWithRetry`; typed errors (`ErrAlreadyKnown`, `ErrAlreadyInChain`, `ErrMissingInputs`, ...). |
-| `txbuilder/` | Unsigned transaction construction: input selection (largest first), outputs, change with explicit dust handling, fee from the estimated signed size and a sat/vB rate. |
+| `txbuilder/` | Unsigned transaction construction: input selection (largest first), outputs, change with explicit dust handling, fee from the estimated signed size and a sat/vB rate (`Build`, the deposit and generic transfer builder). The deterministic payout builders return byte-identical results for the same inputs on every validator: `BuildBatch` (the TRUC payout batch `b` and its pre-signed, time-locked `cancel_b` as one `wallet.Batch`: receivers aggregated per script and sorted, bridging change (never a remainder below dust: the bridging address loses exactly the receivers plus the fee receivers), one fee change, P2A anchor of 240 sat, `SKYB` tag; fee `ceil(exact vsize x base rate x 1.20)` in integer sat/kvB paid only from the fee inputs, which are added up to `MaxFeeUtxoCount` until they cover `b` and `cancel_b`, else `ErrFeePoolInsufficient`; Cardano-style greedy coin selection with consolidation padding, an effective value check and the computed TRUC input cap `MaxInputsPerBatch`), `BuildCancel` (`cancel_b`: b's fee inputs back to the fee address, enters the mempool once the tip reaches the signing height + `CancelAfterBlocks` (6) and is mined one block later at the earliest, fee `max(ceil(1.75 x base x vsize), min relay fee x vsize, fee(b) + ceil(incremental x vsize))`, `SKYC` tag), `ValidateOutput` (the standardness and dust rule of every receiver: P2PKH, P2SH, P2WPKH, P2WSH, P2TR or a future witness version, at or above 546 / 540 / 294 / 330 / 330 sat; the oracle reuses it), `BuildChild` (the relayer's CPFP boost through the P2A anchor, at most 1,000 vB, to a target package feerate, with a fee cap, sibling eviction and package replacement fees; `ReplacedFee` adds up b and all its mempool descendants for the cancel package) and `NewPackage` (parent and child for `submitpackage`). |
 | `runes/` | Runes protocol data in OP_RETURN outputs. |
 | `cmd/` | Command-line tools. |
 | `testutil/regtest` | Integration test helper: start, attach to and stop a regtest bitcoind, mine blocks, fund addresses. |
@@ -49,6 +49,27 @@ receiver lengths, non-canonical CompactSize, fees above the cap, and any script 
 `OP_RETURN` that contains the magic anywhere counts as a SKY output, and fees that leave nothing to
 bridge are refused. The bridged amount is `V - bridgingFee - operationFee`, `V` being the
 value of the one output to the bridge address.
+
+### Payout builder notes
+
+`txbuilder.BuildBatch(BatchParams)` returns a `*wallet.Batch` that passes `Batch.Validate`. Fee rates are
+integers in sat/kvB; every fee is rounded up in integer arithmetic.
+
+| Field | Default | Meaning |
+|---|---|---|
+| `BaseFeeRate` | required, 1 to `MaxBaseFeeRate` (10,000,000) | base rate; the batch pays `BatchFeeMultiplierPct` percent of it, the cancel `CancelFeeMultiplierPct` percent |
+| `BatchFeeMultiplierPct` | 120 | batch fee multiplier |
+| `CancelFeeMultiplierPct` | 175 | cancel fee multiplier |
+| `MinRelayFee` | 1000 sat/kvB | no transaction of the pair pays less than this rate |
+| `IncrementalRelayFee` | 1000 sat/kvB | what `cancel_b` adds on top of `fee(b)` to replace it |
+| `CancelAfterBlocks` | 6 | `cancel_b` nLockTime is `SigningHeight + CancelAfterBlocks` (`Height` must not exceed `SigningHeight`) |
+| `MaxFeeUtxoCount` | 1 | most fee inputs; more are added one at a time, largest first, only when needed |
+| `MinBridgingInputs` | 0 | consolidation padding: spend further bridging UTXOs up to this many inputs |
+
+A zero value of `MinRelayFee`, `IncrementalRelayFee`, the multipliers, `CancelAfterBlocks` and `MaxFeeUtxoCount` means its default. UTXOs must be `Confirmed`. Inputs are ordered by outpoint (transaction id as displayed, hex of the reversed hash, then the index): the oracle must use the same order to reproduce a batch. `BaseFeeRate` is clamped by the caller; `ReceiverOutputBudget` is approximate guidance on how many receiver outputs fit one batch; `BuildBatch` is the authority. `ErrBridgingChangeDust` is not transient: the batcher must defer or split the requests (change the set) or wait for new bridging UTXOs, never retry the same set. `MaxFee` of the cancel package must be at least `ReplacedFee` plus the incremental relay fee times the package vsize, and the relayer must alert on `ErrFeeTooHigh`.
+
+Errors wrap `ErrFeePoolInsufficient`, `ErrInsufficientFunds`, `ErrTooManyInputs` (TRUC size or signature
+limit), `ErrTooManyOutputs`, `ErrBridgingChangeDust`, `ErrFeeTooHigh` (boost above `MaxFee`), `ErrNonStandardScript`, `ErrDustOutput`, `ErrDuplicateUtxo` or `ErrInvalidParams`.
 
 ### Provider configuration notes
 

@@ -170,6 +170,13 @@ func (s *MultiATaprootScript) witnessSize() int {
 	return size
 }
 
+// WitnessSize returns the serialized size in bytes of the witness the assembly builds for an
+// input spending this script: the exact figure SignedVSize uses, so a builder that sizes inputs
+// with it can never disagree with the batch's own size check.
+func (s *MultiATaprootScript) WitnessSize() int {
+	return s.witnessSize()
+}
+
 // assembledVSize is the exact virtual size of tx after the assembly has filled in the witness
 // of every input with the script scriptOf(i) returns: weight = 4 x stripped size + witness bytes
 // + 2 (segwit marker and flag), vsize = weight / 4 rounded up.
