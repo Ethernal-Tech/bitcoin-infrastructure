@@ -51,6 +51,9 @@ var (
 	// ErrFeeTipStale is returned when the indexer's fee tip is more than MaxTipLag blocks below the
 	// node's best block: the indexer lags, and so would the fee rate.
 	ErrFeeTipStale = errors.New("fee tip lags behind the node")
+	// ErrFeeTipAhead is returned when the indexer's fee tip is above the node's best block: the node's
+	// chain went down (a reorg to fewer blocks) and the indexer has not seen it yet.
+	ErrFeeTipAhead = errors.New("fee tip is ahead of the node")
 	// ErrFeeBlockNotOnNodeChain is returned when the node's block at a window height is not the one
 	// the fee statistics were computed from: the statistics are of an orphaned block.
 	ErrFeeBlockNotOnNodeChain = errors.New("fee statistics block is not on the node's best chain")
@@ -126,6 +129,10 @@ func (c FeeRateConfig) Validate() error {
 	switch {
 	case c.HeightRoundingThreshold == 0:
 		return fmt.Errorf("%w: zero rounding threshold", ErrInvalidFeeConfig)
+	case !noBatchPeriodOnBothSides(c.HeightRoundingThreshold, c.NoBatchPeriodPercent):
+		return fmt.Errorf("%w: threshold %d with no batch period percent %v leaves no excluded block on both "+
+			"ends of the window or no active block", ErrInvalidFeeConfig, c.HeightRoundingThreshold,
+			c.NoBatchPeriodPercent)
 	case c.HeightRoundingThreshold > MaxFeeHeightRoundingThreshold:
 		return fmt.Errorf("%w: rounding threshold %d is above %d", ErrInvalidFeeConfig, c.HeightRoundingThreshold,
 			MaxFeeHeightRoundingThreshold)
@@ -180,9 +187,30 @@ func IsNearRoundingBoundary(tip int64, threshold uint64, noBatchPeriodPercent fl
 	}
 
 	diff := uint64(tip) % threshold
+	low, high := noBatchBounds(threshold, noBatchPeriodPercent)
 
-	return diff < uint64(float64(threshold)*noBatchPeriodPercent) ||
-		diff > uint64(float64(threshold)*(1.0-noBatchPeriodPercent))
+	return diff < low || diff > high
+}
+
+// noBatchBounds returns the first and the last offset in a rounding window at which a rate is
+// given: offsets below low or above high are in the no-batch period. It is the arithmetic of
+// getNumberWithRoundingThresholdRoundDown.
+func noBatchBounds(threshold uint64, noBatchPeriodPercent float64) (low, high uint64) {
+	return uint64(float64(threshold) * noBatchPeriodPercent), uint64(float64(threshold) * (1.0 - noBatchPeriodPercent))
+}
+
+// noBatchPeriodOnBothSides reports whether the no-batch period is not empty at the start (offset 0)
+// and at the end (offset threshold-1) of the window and still leaves an active block in between.
+// With a threshold of 1, or a percent that truncates to 0 blocks, the period would vanish and
+// validators with different tips could pick different reference blocks.
+func noBatchPeriodOnBothSides(threshold uint64, noBatchPeriodPercent float64) bool {
+	if threshold < 3 {
+		return false
+	}
+
+	low, high := noBatchBounds(threshold, noBatchPeriodPercent)
+
+	return low >= 1 && high <= threshold-2 && low <= high
 }
 
 // ClampFeeRate bounds rate to [min, max].
@@ -258,25 +286,46 @@ func (s *FeeRateSource) Config() FeeRateConfig {
 // closed, never with a default rate: ErrNonActiveFeePeriod near a rounding boundary,
 // ErrFeeHeightNotAvailable when the tip is too low, ErrHeightNotIndexed when the window reaches
 // below the first indexed block, ErrFeeStatsUnavailable when the store lacks a block of the window,
-// and with a chain source ErrFeeTipStale and ErrFeeBlockNotOnNodeChain.
+// ErrFeeTipStale and ErrFeeTipAhead when the fee tip is not within MaxTipLag below the node's best
+// block, and ErrFeeBlockNotOnNodeChain.
 //
 // A block with no transaction besides the coinbase has P75 0 and the base rate is then MinFeeRate:
 // an empty or near-empty block at H_fee does not raise the fee (the relayer's boost covers a
 // sudden spike). A Window above 1 takes the median and so ignores one such block.
 func (s *FeeRateSource) Reference(ctx context.Context) (*FeeReference, error) {
-	var feeHeight int64
+	var (
+		called     bool
+		feeHeight  int64
+		derivedErr error
+	)
 
 	snap, err := s.stats.GetFeeSnapshot(func(tip BlockPoint) (int64, error) {
-		height, err := s.feeHeight(tip)
-		feeHeight = height
+		called = true
+		feeHeight, derivedErr = s.feeHeight(tip)
 
-		return height, err
+		return feeHeight, derivedErr
 	}, s.config.Window)
 	if err != nil {
 		return nil, err
 	}
 
-	if err := s.checkSnapshot(snap, feeHeight); err != nil {
+	if snap == nil {
+		return nil, fmt.Errorf("%w: no snapshot", ErrFeeStatsUnavailable)
+	}
+
+	// H_fee is derived again from the tip the storage reports: a storage that did not call the
+	// callback, or answered for another height, gives no rate.
+	want, err := s.feeHeight(snap.Tip)
+	if err != nil {
+		return nil, err
+	}
+
+	if !called || derivedErr != nil || feeHeight != want {
+		return nil, fmt.Errorf("%w: the snapshot was not derived from H_fee %d of its tip %s",
+			ErrFeeStatsUnavailable, want, snap.Tip)
+	}
+
+	if err := s.checkSnapshot(snap, want); err != nil {
 		return nil, err
 	}
 
@@ -354,7 +403,11 @@ func (s *FeeRateSource) checkNode(ctx context.Context, snap *FeeSnapshot) error 
 		return fmt.Errorf("get best block header: %w", err)
 	}
 
-	if lag := header.Height - snap.Tip.Height; lag > 0 && uint64(lag) > s.config.MaxTipLag {
+	if header.Height < snap.Tip.Height {
+		return fmt.Errorf("%w: fee tip %d, node tip %d", ErrFeeTipAhead, snap.Tip.Height, header.Height)
+	}
+
+	if lag := header.Height - snap.Tip.Height; uint64(lag) > s.config.MaxTipLag { //nolint:gosec // not negative here
 		return fmt.Errorf("%w: fee tip %d, node tip %d, at most %d blocks may lag", ErrFeeTipStale,
 			snap.Tip.Height, header.Height, s.config.MaxTipLag)
 	}

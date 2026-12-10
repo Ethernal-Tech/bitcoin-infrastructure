@@ -74,6 +74,10 @@ type BlockIndexerConfig struct {
 	FeeStatsRetention uint64 `json:"feeStatsRetention"`
 }
 
+// MaxFeeStatsBlocks is the largest BlockIndexerConfig.FeeStatsLookback and FeeStatsRetention (about
+// 19 years of blocks); larger values are refused, as they would not fit the signed heights.
+const MaxFeeStatsBlocks uint64 = 1_000_000
+
 // DefaultFeeStatsLookback is the default BlockIndexerConfig.FeeStatsLookback for a small
 // confirmation depth.
 const DefaultFeeStatsLookback uint64 = 200
@@ -93,6 +97,24 @@ func MinFeeStatsLookback(confirmationBlockCount uint) uint64 {
 // not be computed. The block is indexed as usual and has no statistics, so the fee rate fails
 // closed until a later block has them.
 var ErrHeadFeeStatsUnavailable = errors.New("fee statistics of a block are unavailable")
+
+// retryState is the backoff of the statistics of one queued block.
+type retryState struct {
+	fails int
+	due   uint64
+}
+
+// maxRetryWait is the longest wait, in roll forwards, between two attempts for a block.
+const maxRetryWait = 16
+
+// retryWait is the number of roll forwards to wait after the fails-th failure: 1, 1, 2, 4, 8, 16, 16...
+func retryWait(fails int) uint64 {
+	if fails <= 2 {
+		return 1
+	}
+
+	return min(uint64(1)<<(fails-2), maxRetryWait)
+}
 
 // BlockIndexer is the BlockSyncerHandler that keeps the confirmed view: it holds the last
 // ConfirmationBlockCount-1 blocks in memory as unconfirmed and stores a block once it is
@@ -121,6 +143,12 @@ type BlockIndexer struct {
 	// alerted holds the queued blocks whose statistics failure was alerted: a repeated pass over the
 	// same block does not alert again, so such alerts do not hide the syncer's own.
 	alerted map[Hash]struct{}
+	// rowStored holds the queued blocks whose head row is in the database; only these are not retried.
+	rowStored map[Hash]struct{}
+	// retry holds, for the queued blocks whose statistics failed, how often and at which roll forward
+	// the next attempt is due; rolls counts the roll forwards.
+	retry map[Hash]retryState
+	rolls uint64
 }
 
 var (
@@ -159,6 +187,11 @@ func NewBlockIndexer(
 		!config.AllowLowConfirmationsOnMainnet {
 		return nil, fmt.Errorf("%w: %d confirmations are too few for mainnet (minimum %d)", ErrInvalidConfig,
 			config.ConfirmationBlockCount, MinMainnetConfirmationBlockCount)
+	}
+
+	if config.FeeStatsLookback > MaxFeeStatsBlocks || config.FeeStatsRetention > MaxFeeStatsBlocks {
+		return nil, fmt.Errorf("%w: fee stats lookback %d and retention %d must be at most %d", ErrInvalidConfig,
+			config.FeeStatsLookback, config.FeeStatsRetention, MaxFeeStatsBlocks)
 	}
 
 	floor := MinFeeStatsLookback(config.ConfirmationBlockCount)
@@ -228,6 +261,8 @@ func NewBlockIndexer(
 		feeDB:     feeDB,
 		headStats: map[Hash]*BlockFeeStats{},
 		alerted:   map[Hash]struct{}{},
+		rowStored: map[Hash]struct{}{},
+		retry:     map[Hash]retryState{},
 		config:    config,
 		params:    params,
 		depth:     int(config.ConfirmationBlockCount),
@@ -430,6 +465,18 @@ func (bi *BlockIndexer) pruneStatsCache() {
 			delete(bi.alerted, hash)
 		}
 	}
+
+	for hash := range bi.rowStored {
+		if _, ok := keep[hash]; !ok {
+			delete(bi.rowStored, hash)
+		}
+	}
+
+	for hash := range bi.retry {
+		if _, ok := keep[hash]; !ok {
+			delete(bi.retry, hash)
+		}
+	}
 }
 
 // isLatest compares with the latest confirmed point; the hash of the point before the first
@@ -473,6 +520,8 @@ func (bi *BlockIndexer) rollForward(header BlockHeader, retriever BlockRetriever
 		return nil, nil, err
 	}
 
+	bi.rolls++
+
 	bi.retryMissingHeadStats(retriever)
 
 	// The queue holds depth-1 blocks. With one more the oldest has depth confirmations.
@@ -509,6 +558,13 @@ func (bi *BlockIndexer) rollForward(header BlockHeader, retriever BlockRetriever
 
 	delete(bi.headStats, toConfirm.Hash)
 	delete(bi.alerted, toConfirm.Hash)
+	delete(bi.rowStored, toConfirm.Hash)
+	delete(bi.retry, toConfirm.Hash)
+
+	if head != nil {
+		bi.rowStored[header.Hash] = struct{}{} // stored with the confirmed block
+		delete(bi.retry, header.Hash)
+	}
 
 	return block, txs, nil
 }
@@ -586,15 +642,25 @@ func (bi *BlockIndexer) computeHeadStats(header BlockHeader, retriever BlockRetr
 		}
 	}
 
+	bi.headStatsFailed(header, err)
+
+	return nil
+}
+
+// headStatsFailed logs the failure, alerts once per block and schedules the next attempt.
+func (bi *BlockIndexer) headStatsFailed(header BlockHeader, err error) {
 	bi.logger.Warn("Fee statistics of a head block are unavailable", "block", header.Point().String(), "error", err)
+
+	state := bi.retry[header.Hash]
+	state.fails++
+	state.due = bi.rolls + retryWait(state.fails)
+	bi.retry[header.Hash] = state
 
 	if _, done := bi.alerted[header.Hash]; bi.alert != nil && !done {
 		bi.alerted[header.Hash] = struct{}{}
 
 		bi.alert(fmt.Errorf("%w: %s: %w", ErrHeadFeeStatsUnavailable, header.Point(), err))
 	}
-
-	return nil
 }
 
 // retryMissingHeadStats computes again the statistics of the queued blocks that have none (an
@@ -609,8 +675,12 @@ func (bi *BlockIndexer) retryMissingHeadStats(retriever BlockRetriever) {
 	confirming := bi.depth > 1 && len(bi.queue) >= bi.depth-1
 
 	for i, queued := range bi.queue {
-		if (confirming && i == 0) || bi.headStats[queued.Hash] != nil {
+		if _, stored := bi.rowStored[queued.Hash]; stored || (confirming && i == 0) {
 			continue
+		}
+
+		if state, failed := bi.retry[queued.Hash]; failed && state.due > bi.rolls {
+			continue // backing off
 		}
 
 		bi.storeHeadStats(queued, retriever)
@@ -625,12 +695,14 @@ func (bi *BlockIndexer) storeHeadStats(header BlockHeader, retriever BlockRetrie
 	}
 
 	if err := bi.feeDB.SaveHeadFeeStats(stats); err != nil {
-		bi.logger.Warn("Head fee statistics could not be stored", "block", header.Point().String(), "error", err)
+		bi.headStatsFailed(header, fmt.Errorf("store the head row: %w", err))
 
-		if bi.alert != nil {
-			bi.alert(fmt.Errorf("%w: %s: %w", ErrHeadFeeStatsUnavailable, header.Point(), err))
-		}
+		return
 	}
+
+	bi.rowStored[header.Hash] = struct{}{}
+
+	delete(bi.retry, header.Hash)
 }
 
 // confirm fetches the block of header, checks it is the block it was asked for and stores it

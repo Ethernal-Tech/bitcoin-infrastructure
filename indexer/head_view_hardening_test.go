@@ -690,3 +690,153 @@ func TestBlockIndexer_WarnsOnceWhenTheDatabaseKeepsNoFeeStats(t *testing.T) {
 	require.NoError(t, err)
 	require.NotContains(t, quiet.String(), "fee statistics")
 }
+
+// flakySaveDB is a database whose SaveHeadFeeStats fails for the first failures calls.
+type flakySaveDB struct {
+	*indexerbbolt.BBoltDatabase
+
+	mu       sync.Mutex
+	failures int
+	calls    int
+}
+
+func (d *flakySaveDB) SaveHeadFeeStats(stats *indexer.BlockFeeStats) error {
+	d.mu.Lock()
+	d.calls++
+	fail := d.failures > 0
+
+	if fail {
+		d.failures--
+	}
+	d.mu.Unlock()
+
+	if fail {
+		return errors.New("disk is busy")
+	}
+
+	return d.BBoltDatabase.SaveHeadFeeStats(stats)
+}
+
+// A head row whose write failed is written by the retry: the statistics are not taken for stored
+// before the database accepted them.
+func TestHeadView_FailedHeadRowWriteIsRetried(t *testing.T) {
+	t.Parallel()
+
+	addr, _ := testAddress(t, 1)
+	chain := newFakeChain(t)
+	mineFees(t, chain, 1000, 1100, 1200, 1300, 1400, 1500)
+
+	db := &flakySaveDB{BBoltDatabase: openDB(t, dbPath(t)), failures: 1}
+	t.Cleanup(func() { _ = db.Close() })
+
+	cfg := testConfig(addr)
+	cfg.ConfirmationBlockCount = 4
+
+	idx, err := indexer.NewBlockIndexer(cfg, db, nil, hclog.NewNullLogger())
+	require.NoError(t, err)
+
+	d := &driven{chain: chain, db: db, idx: idx, fee: db}
+
+	_, err = idx.Reset()
+	require.NoError(t, err)
+
+	var alerts []error
+
+	idx.SetAlertFunc(func(err error) { alerts = append(alerts, err) })
+
+	d.forward(t, 0, 0) // the row write of block 0 fails
+
+	_, err = d.fee.GetFeeStats(0)
+	require.ErrorIs(t, err, indexer.ErrFeeStatsUnavailable)
+	require.Len(t, alerts, 1)
+	require.ErrorIs(t, alerts[0], indexer.ErrHeadFeeStatsUnavailable)
+
+	d.forward(t, 1, 1) // the retry writes it
+
+	require.Equal(t, rateOf(0), feeStatsAt(t, d.fee, 0).P75(), "block 0 is the empty genesis block")
+	require.Equal(t, rateOf(1000), feeStatsAt(t, d.fee, 1).P75())
+	require.Len(t, alerts, 1, "the retry succeeded: no second alert")
+
+	db.mu.Lock()
+	defer db.mu.Unlock()
+
+	require.Equal(t, 3, db.calls, "failed write, its retry, block 1")
+}
+
+// A block whose statistics fail on every attempt is retried with a growing wait, not at every roll
+// forward: the node is not asked for it again and again.
+func TestHeadView_PersistentlyFailingBlockIsRetriedWithBackoff(t *testing.T) {
+	t.Parallel()
+
+	addr, _ := testAddress(t, 1)
+	chain := newFakeChain(t)
+
+	for range 28 {
+		chain.mine(t) // blocks 1..28
+	}
+
+	cfg := testConfig(addr)
+	cfg.ConfirmationBlockCount = 30 // blocks 0..28 stay in the queue
+
+	d := drive(t, chain, cfg)
+
+	bad := d.header(t, 5).Hash
+	counter := &countingRetriever{inner: retrieverOf(chain), failing: map[indexer.Hash]bool{bad: true},
+		calls: map[indexer.Hash]int{}}
+
+	for height := int64(0); height <= 28; height++ {
+		require.NoError(t, d.idx.RollForward(d.header(t, height), counter))
+	}
+
+	// Attempts at the join (roll 6) and 1, 2, 4, 8 and 16 roll forwards later: the waits are 1, 1, 2,
+	// 4, 8 and 16 roll forwards. Without a backoff there would be 24.
+	require.Equal(t, 6, counter.calls[bad])
+
+	_, err := d.fee.GetFeeStats(5)
+	require.ErrorIs(t, err, indexer.ErrFeeStatsUnavailable)
+
+	// The others were fetched once.
+	require.Equal(t, 1, counter.calls[d.header(t, 4).Hash])
+}
+
+type countingRetriever struct {
+	inner   chainRetriever
+	failing map[indexer.Hash]bool
+	calls   map[indexer.Hash]int
+}
+
+func (r *countingRetriever) GetBlock(h indexer.BlockHeader) (*provider.Block, error) {
+	r.calls[h.Hash]++
+
+	if r.failing[h.Hash] {
+		return nil, provider.ErrNotOnBestChain
+	}
+
+	return r.inner.GetBlock(h)
+}
+
+func TestBlockIndexer_FeeStatsBoundsRefuseValuesThatWouldWrap(t *testing.T) {
+	t.Parallel()
+
+	addr, _ := testAddress(t, 1)
+
+	for name, set := range map[string]func(*indexer.BlockIndexerConfig){
+		"lookback max int64":  func(c *indexer.BlockIndexerConfig) { c.FeeStatsLookback = 1<<63 - 1 },
+		"lookback wraps":      func(c *indexer.BlockIndexerConfig) { c.FeeStatsLookback = 1<<63 + 5 },
+		"retention wraps":     func(c *indexer.BlockIndexerConfig) { c.FeeStatsRetention = 1<<64 - 1 },
+		"lookback above max":  func(c *indexer.BlockIndexerConfig) { c.FeeStatsLookback = indexer.MaxFeeStatsBlocks + 1 },
+		"retention above max": func(c *indexer.BlockIndexerConfig) { c.FeeStatsRetention = indexer.MaxFeeStatsBlocks + 1 },
+	} {
+		cfg := testConfig(addr)
+		set(&cfg)
+
+		_, err := indexer.NewBlockIndexer(cfg, openDB(t, dbPath(t)), nil, nil)
+		require.ErrorIs(t, err, indexer.ErrInvalidConfig, name)
+	}
+
+	cfg := testConfig(addr)
+	cfg.FeeStatsLookback, cfg.FeeStatsRetention = indexer.MaxFeeStatsBlocks, indexer.MaxFeeStatsBlocks
+
+	_, err := indexer.NewBlockIndexer(cfg, openDB(t, dbPath(t)), nil, nil)
+	require.NoError(t, err, "the maximum itself is accepted")
+}

@@ -136,9 +136,17 @@ func TestFeeRateConfig_DefaultsAndValidation(t *testing.T) {
 		"threshold too large": func(c *indexer.FeeRateConfig) { c.HeightRoundingThreshold = indexer.MaxFeeHeightRoundingThreshold + 1 },
 		"offset too large":    func(c *indexer.FeeRateConfig) { c.TipOffset = indexer.MaxFeeTipOffset + 1 },
 		"lag too large":       func(c *indexer.FeeRateConfig) { c.MaxTipLag = indexer.MaxFeeTipLag + 1 },
-		"max not set":         func(c *indexer.FeeRateConfig) { c.MaxFeeRate = 0 },
-		"max above ceiling":   func(c *indexer.FeeRateConfig) { c.MaxFeeRate = maxRate + 1 },
-		"max below the min":   func(c *indexer.FeeRateConfig) { c.MinFeeRate, c.MaxFeeRate = 5000, 4000 },
+		"threshold 1":         func(c *indexer.FeeRateConfig) { c.HeightRoundingThreshold = 1 },
+		"threshold 2":         func(c *indexer.FeeRateConfig) { c.HeightRoundingThreshold = 2 },
+		"percent truncates to no start block": func(c *indexer.FeeRateConfig) {
+			c.HeightRoundingThreshold, c.NoBatchPeriodPercent = 10, 0.05 // floor(0.5) = 0
+		},
+		"percent leaves no end block": func(c *indexer.FeeRateConfig) {
+			c.HeightRoundingThreshold, c.NoBatchPeriodPercent = 10, 0.1 // diff > 9 never happens
+		},
+		"max not set":       func(c *indexer.FeeRateConfig) { c.MaxFeeRate = 0 },
+		"max above ceiling": func(c *indexer.FeeRateConfig) { c.MaxFeeRate = maxRate + 1 },
+		"max below the min": func(c *indexer.FeeRateConfig) { c.MinFeeRate, c.MaxFeeRate = 5000, 4000 },
 	}
 
 	for name, mutate := range invalid {
@@ -514,6 +522,16 @@ func TestFeeRateSource_ChecksTheNodeChain(t *testing.T) {
 	require.ErrorIs(t, err, indexer.ErrFeeTipStale)
 	require.Nil(t, ref)
 
+	// The node is behind the indexer: its chain went down in a reorg the indexer has not seen yet.
+	for _, nodeTip := range []int64{98, 50} {
+		src, err = indexer.NewFeeRateSource(reader, nodeAgreeing(nodeTip, stats), cfg)
+		require.NoError(t, err)
+
+		ref, err = src.Reference(t.Context())
+		require.ErrorIs(t, err, indexer.ErrFeeTipAhead, "node tip %d, fee tip 99", nodeTip)
+		require.Nil(t, ref)
+	}
+
 	// A larger lag is accepted when configured.
 	cfg.MaxTipLag = 3
 	src, err = indexer.NewFeeRateSource(reader, stale, cfg)
@@ -583,12 +601,25 @@ type snapshotStub struct {
 	stubFeeStats
 
 	snap *indexer.FeeSnapshot
+	// skip makes the storage ignore the callback; callTip is the tip it hands the callback instead of
+	// the snapshot's.
+	skip    bool
+	callTip *indexer.BlockPoint
 }
 
 func (s *snapshotStub) GetFeeSnapshot(
 	feeHeight func(indexer.BlockPoint) (int64, error), _ uint,
 ) (*indexer.FeeSnapshot, error) {
-	if _, err := feeHeight(s.snap.Tip); err != nil {
+	if s.skip {
+		return s.snap, nil
+	}
+
+	tip := s.snap.Tip
+	if s.callTip != nil {
+		tip = *s.callTip
+	}
+
+	if _, err := feeHeight(tip); err != nil {
 		return nil, err
 	}
 
@@ -628,4 +659,89 @@ func TestFeeRateSource_RefusesASnapshotThatIsNotTheWindow(t *testing.T) {
 			require.Nil(t, ref)
 		})
 	}
+}
+
+// The no-batch period must exist at both ends of the window: a threshold and percent that truncate
+// to no excluded block would let validators with different tips pick different reference blocks.
+func TestFeeRateConfig_NoBatchPeriodMustExistOnBothSides(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		threshold uint64
+		percent   float64
+		ok        bool
+	}{
+		{6, 0.2, true}, // the default: offsets 1..4 are active
+		{10, 0.2, true},
+		{144, 0.1, true},
+		{3, 0.34, true},  // low 1, high 1: only offset 1 is active
+		{4, 0.25, false}, // 4 * 0.75 = 3: the last block is not excluded
+		{1, 0.2, false},
+		{2, 0.4, false},
+		{5, 0.2, false},  // 5 * 0.8 = 4: the last block is not excluded
+		{10, 0.1, false}, // 10 * 0.9 = 9
+		{10, 0.05, false},
+		{100, 0.009, false}, // floor(0.9) = 0 blocks at the start
+		{144, 0.49, true},
+	}
+
+	for _, tt := range tests {
+		cfg := indexer.FeeRateConfig{HeightRoundingThreshold: tt.threshold, NoBatchPeriodPercent: tt.percent, MaxFeeRate: maxRate}
+
+		// The check agrees with the boundary function: a window where nothing is excluded at the
+		// start or at the end is rejected, and an accepted one excludes both ends.
+		startExcluded := indexer.IsNearRoundingBoundary(int64(tt.threshold), tt.threshold, tt.percent)
+		endExcluded := indexer.IsNearRoundingBoundary(int64(2*tt.threshold-1), tt.threshold, tt.percent)
+
+		err := cfg.WithDefaults().Validate()
+		if tt.ok {
+			require.NoError(t, err, "%d %v", tt.threshold, tt.percent)
+			require.True(t, startExcluded && endExcluded, "%d %v", tt.threshold, tt.percent)
+
+			continue
+		}
+
+		require.ErrorIs(t, err, indexer.ErrInvalidFeeConfig, "%d %v", tt.threshold, tt.percent)
+	}
+}
+
+// H_fee is derived again from the tip of the snapshot: a storage that never calls the callback, or
+// calls it for another tip, gives no rate even when its blocks look like a valid window.
+func TestFeeRateSource_RefusesAStorageThatDidNotDeriveHFeeFromItsTip(t *testing.T) {
+	t.Parallel()
+
+	stats := map[int64]*indexer.BlockFeeStats{95: statsAt(95, 5000)}
+	valid := &indexer.FeeSnapshot{Tip: indexer.BlockPoint{Height: 99}, Stats: []*indexer.BlockFeeStats{stats[95]}}
+
+	good, err := indexer.NewFeeRateSource(&snapshotStub{snap: valid}, nodeAgreeing(99, stats),
+		indexer.FeeRateConfig{MaxFeeRate: maxRate})
+	require.NoError(t, err)
+
+	ref, err := good.Reference(t.Context())
+	require.NoError(t, err, "the stub is a valid storage when it calls the callback")
+	require.EqualValues(t, 5000, ref.BaseRate)
+
+	other := indexer.BlockPoint{Height: 105}
+
+	for name, stub := range map[string]*snapshotStub{
+		"callback never called":    {snap: valid, skip: true},
+		"callback for another tip": {snap: valid, callTip: &other}, // H_fee 101 against a window at 95
+	} {
+		src, err := indexer.NewFeeRateSource(stub, nodeAgreeing(99, stats), indexer.FeeRateConfig{MaxFeeRate: maxRate})
+		require.NoError(t, err)
+
+		ref, err := src.Reference(t.Context())
+		require.ErrorIs(t, err, indexer.ErrFeeStatsUnavailable, name)
+		require.Nil(t, ref, name)
+	}
+
+	// A snapshot without a tip that is in the no-batch period is refused too.
+	near := &indexer.FeeSnapshot{Tip: indexer.BlockPoint{Height: 96}, Stats: valid.Stats}
+
+	src, err := indexer.NewFeeRateSource(&snapshotStub{snap: near, skip: true}, nodeAgreeing(99, stats),
+		indexer.FeeRateConfig{MaxFeeRate: maxRate})
+	require.NoError(t, err)
+
+	_, err = src.Reference(t.Context())
+	require.ErrorIs(t, err, indexer.ErrNonActiveFeePeriod)
 }
