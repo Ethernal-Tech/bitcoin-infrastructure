@@ -203,14 +203,15 @@ func maxInputs(outputVSize, outputs, usedWU, inputWU int) int {
 // guidance for the batcher's planning; BuildBatch is the authority and may refuse a set that
 // this figure admits (or the other way round) by a few bytes.
 func ReceiverOutputBudget(bridge, fee *wallet.MultiATaprootScript) int {
-	return receiverBudget(InputWeight(bridge), InputWeight(fee), 1)
+	return receiverBudget(InputWeight(bridge), InputWeight(fee), 1, 1)
 }
 
-// receiverBudget is ReceiverOutputBudget for a batch with the given number of outputs in all.
-func receiverBudget(bridgeWU, feeWU, outputs int) int {
+// receiverBudget is ReceiverOutputBudget for a batch with the given number of outputs in all and of
+// fee inputs.
+func receiverBudget(bridgeWU, feeWU, outputs, feeInputs int) int {
 	countExtra := wire.VarIntSerializeSize(uint64(outputs)) - 1 //nolint:gosec // outputs is not negative
 	fixed := payoutOverheadVSize + countExtra + 2*p2trOutputVSize + anchorVSize + tagVSize
-	budgetWU := (maxPayoutVSize-fixed)*weightPerByte - bridgeWU - feeWU
+	budgetWU := (maxPayoutVSize-fixed)*weightPerByte - bridgeWU - feeInputs*feeWU
 
 	return max(budgetWU/weightPerByte, 0)
 }
@@ -288,7 +289,8 @@ func (cfg *config) build() (*wallet.Batch, error) {
 	}
 
 	// receivers, two changes, the anchor and the tag
-	if budget := receiverBudget(cfg.batchWU, cfg.feeWU, len(receivers)+4); receiversVSize > budget {
+	minFeeInputs := max(len(cfg.RequiredFeeInputs), 1)
+	if budget := receiverBudget(cfg.batchWU, cfg.feeWU, len(receivers)+4, minFeeInputs); receiversVSize > budget {
 		return nil, fmt.Errorf("%w: %d receiver outputs take %d vB, at most %d vB fit one batch",
 			ErrTooManyOutputs, len(receivers), receiversVSize, budget)
 	}
@@ -314,6 +316,12 @@ func (cfg *config) build() (*wallet.Batch, error) {
 		}
 
 		nFee := len(required) + extra
+
+		// the fee inputs take their share of the receivers' budget: with more of them fewer receivers fit
+		if budget := receiverBudget(cfg.batchWU, cfg.feeWU, len(receivers)+4, nFee); receiversVSize > budget {
+			return nil, fmt.Errorf("%w: %d receiver outputs take %d vB, at most %d vB fit one batch with %d fee inputs",
+				ErrTooManyOutputs, len(receivers), receiversVSize, budget, nFee)
+		}
 
 		// the fee inputs take their share of the TRUC budget before the bridging inputs
 		limit := min(maxInputs(outputVSize, len(receivers)+4, nFee*cfg.feeWU, cfg.batchWU), wallet.MaxWitnessSignatures)

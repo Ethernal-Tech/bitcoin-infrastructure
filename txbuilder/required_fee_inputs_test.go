@@ -292,3 +292,42 @@ func TestRequiredFeeInputsShrinkTheBridgingInputLimit(t *testing.T) {
 	_, err := txbuilder.BuildBatch(p)
 	require.ErrorIs(t, err, txbuilder.ErrTooManyInputs, "five fee inputs leave room for fewer bridging inputs")
 }
+
+// AD-1273: a receiver set that fills the TRUC budget with one fee input, a required input too small to
+// pay and a top-up that joins it: the second fee input takes part of the budget the receivers were
+// admitted with. The result is a valid batch (at most 10,000 vB) or a clean ErrTooManyOutputs, never an
+// oversized batch or another error.
+func TestRequiredFeeInputsWithANearBudgetReceiverSet(t *testing.T) {
+	t.Parallel()
+
+	_, bridge, fee := testValidators(t, 4)
+	budget := txbuilder.ReceiverOutputBudget(bridge, fee)
+
+	for _, n := range []int{budget/43 - 3, budget/43 - 2, budget/43 - 1, budget / 43} {
+		p := payoutParams(t)
+		p.FeeReceivers = nil
+		p.Receivers = nil
+
+		for i := range n {
+			p.Receivers = append(p.Receivers, txbuilder.Receiver{PkScript: p2tr(byte(i + 1)), Amount: 1_000})
+		}
+
+		p.BridgingUtxos = []provider.Utxo{testUtxo("big", 0, 10_000_000)}
+		p.RequiredFeeInputs = []provider.Utxo{testUtxo("fee-change", 1, 1_000)}
+		p.FeeUtxos = []provider.Utxo{testUtxo("top-up", 0, 5_000_000)}
+
+		batch, err := txbuilder.BuildBatch(p)
+		if err != nil {
+			require.ErrorIs(t, err, txbuilder.ErrTooManyOutputs, "%d receivers", n)
+
+			continue
+		}
+
+		require.NoError(t, batch.Validate(), "%d receivers", n)
+
+		vsize, _, err := batch.SignedVSize()
+		require.NoError(t, err)
+		require.LessOrEqual(t, vsize, 10_000, "%d receivers", n)
+		require.Len(t, feeInputsOf(batch), 2, "%d receivers", n)
+	}
+}
