@@ -298,7 +298,7 @@ func TestCheckRuneAllocationRefuses(t *testing.T) {
 		}, "no runestone"},
 		"mint":               {rewrite(func(s *runes.Runestone) { s.Mint = &runes.RuneID{Block: 1, Tx: 1} }), "mints"},
 		"edict to all":       {rewrite(func(s *runes.Runestone) { s.Edicts[1].Output = 10 }), "all outputs"},
-		"edict to OP_RETURN": {rewrite(func(s *runes.Runestone) { s.Edicts[1].Output = 9 }), "OP_RETURN"},
+		"edict to OP_RETURN": {rewrite(func(s *runes.Runestone) { s.Edicts[1].Output = 9 }), "not a P2TR output of a receiver"},
 		"edict of all runes": {rewrite(func(s *runes.Runestone) { s.Edicts[1].Amount = amount(0) }), "means all"},
 		"edict of another rune": {rewrite(func(s *runes.Runestone) {
 			s.Edicts[1].ID = runes.RuneID{Block: 850_000, Tx: 1}
@@ -310,9 +310,9 @@ func TestCheckRuneAllocationRefuses(t *testing.T) {
 		"receiver gets less":    {rewrite(func(s *runes.Runestone) { s.Edicts[0].Amount = amount(99) }), "instead of"},
 		"receiver gets more":    {rewrite(func(s *runes.Runestone) { s.Edicts[0].Amount = amount(101) }), "instead of"},
 		"receiver gets nothing": {rewrite(func(s *runes.Runestone) { s.Edicts = s.Edicts[:1] }), "get nothing"},
-		"anchor gets runes":     {rewrite(func(s *runes.Runestone) { s.Edicts[1].Output = 7 }), "not a receiver"},
-		"fee change gets runes": {rewrite(func(s *runes.Runestone) { s.Edicts[1].Output = 6 }), "not a receiver"},
-		"change gets runes":     {rewrite(func(s *runes.Runestone) { s.Edicts[1].Output = 5 }), "not a receiver"},
+		"anchor gets runes":     {rewrite(func(s *runes.Runestone) { s.Edicts[1].Output = 7 }), "not a P2TR output of a receiver"},
+		"fee change gets runes": {rewrite(func(s *runes.Runestone) { s.Edicts[1].Output = 6 }), "not a P2TR output of a receiver"},
+		"change gets runes":     {rewrite(func(s *runes.Runestone) { s.Edicts[1].Output = 5 }), "not a P2TR output of a receiver"},
 		"bitcoin receiver gets runes": {rewrite(func(s *runes.Runestone) {
 			s.Edicts[1].Output = 1
 		}), "not a receiver"},
@@ -320,15 +320,17 @@ func TestCheckRuneAllocationRefuses(t *testing.T) {
 			for op := range p.Balances {
 				p.Balances[op] = amount(200)
 			}
-		}, "instead of"},
-		"runestone without runes": {func(_ *testing.T, _ *wallet.Batch, p *txbuilder.RunesParams) {
+		}, "other runes at its inputs"},
+		"runestone without runes": {func(_ *testing.T, b *wallet.Batch, p *txbuilder.RunesParams) {
 			p.Balances = nil
 			p.Receivers = nil
-		}, "without runes in the inputs"},
+			b.Runes = nil
+		}, "without runes at the inputs"},
 		"receivers without runes": {func(_ *testing.T, b *wallet.Batch, p *txbuilder.RunesParams) {
 			p.Balances = nil
+			b.Runes = nil
 			b.Tx.TxOut[stoneIndex(b.Tx)].PkScript = []byte{txscript.OP_RETURN}
-		}, "receivers without runes"},
+		}, "get nothing"},
 		"cancel with a runestone": {func(_ *testing.T, b *wallet.Batch, _ *txbuilder.RunesParams) {
 			b.Cancel.TxOut[2].PkScript = []byte{txscript.OP_RETURN, txscript.OP_13}
 		}, "cancel"},

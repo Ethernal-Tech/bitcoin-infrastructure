@@ -13,8 +13,10 @@ import (
 )
 
 const (
-	// BatchRecordVersion is the first byte of every batch record.
+	// BatchRecordVersion is the first byte of the record of a batch without runes.
 	BatchRecordVersion = 0x01
+	// BatchRecordVersionRunes is the first byte of the record of a batch with runes at its inputs.
+	BatchRecordVersionRunes = 0x02
 	// BatchTxVersion is the transaction version (TRUC) of the batch and of its cancel.
 	BatchTxVersion = 3
 	// MaxBatchTxSize bounds the unsigned serialization of each transaction of a batch. A TRUC
@@ -72,6 +74,8 @@ type Batch struct {
 	Fee    *MultiATaprootScript
 	// Cancel is the unsigned cancel_b, or nil when the batch has none.
 	Cancel *wire.MsgTx
+	// Runes are the runes at the inputs of Tx, nil when there are none.
+	Runes *BatchRunes
 }
 
 // TxHash returns the txid of b, which is the identity of the batch.
@@ -100,7 +104,8 @@ func BatchTxHash(record []byte) (chainhash.Hash, error) {
 // have inputs and outputs and at most MaxBatchTxSize bytes; there is one amount (1 to 21e14
 // sats) and one known group per input of b; no outpoint is spent twice; both scripts are
 // well-formed (k at most OP_16) and share no key; cancel_b, when present, spends exactly b's
-// fee-group outpoints in b's order.
+// fee-group outpoints in b's order; and the runes at the inputs, when there are any, go where the
+// runestone of b says and nowhere else (see BatchRunes).
 func (b *Batch) Validate() error {
 	if b == nil || b.Tx == nil {
 		return fmt.Errorf("%w: no batch transaction", ErrInvalidBatch)
@@ -144,15 +149,17 @@ func (b *Batch) Validate() error {
 		seen[in.PreviousOutPoint] = struct{}{}
 	}
 
-	if b.Cancel == nil {
-		return b.validateSignable()
+	if b.Cancel != nil {
+		if err := b.validateCancel(); err != nil {
+			return err
+		}
 	}
 
-	if err := b.validateCancel(); err != nil {
+	if err := b.validateSignable(); err != nil {
 		return err
 	}
 
-	return b.validateSignable()
+	return b.validateRunes()
 }
 
 // maxBatchVSize is the TRUC limit on the virtual size of a transaction, witnesses included.
@@ -287,6 +294,7 @@ func (b *Batch) clone() *Batch {
 		Groups:  slices.Clone(b.Groups),
 		Bridge:  b.Bridge.clone(),
 		Fee:     b.Fee.clone(),
+		Runes:   b.Runes.clone(),
 	}
 
 	if b.Cancel != nil {
@@ -395,10 +403,14 @@ func validateBatchScripts(bridge, fee *MultiATaprootScript) error {
 
 // EncodeBatch serializes the batch record:
 //
-//	version (0x01)
+//	version (0x01, or 0x02 with runes)
 //	‖ b                    unsigned, no-witness serialization
 //	‖ amounts              8-byte little-endian per input of b
 //	‖ groups               1 byte per input of b: 0 bridging, 1 fee
+//	[‖ runes]              only and always with version 0x02:
+//	                       rune id: block (8 bytes) ‖ transaction (4 bytes), little-endian
+//	                       ‖ number of inputs with runes (CompactSize, at least 1)
+//	                       ‖ per input, ascending: index (CompactSize) ‖ amount (16-byte little-endian)
 //	‖ bridging scriptPubKey ‖ bridging leaf    each CompactSize length ‖ bytes
 //	‖ fee scriptPubKey ‖ fee leaf
 //	[‖ cancel_b]           unsigned, no-witness serialization; last, nothing follows it
@@ -411,7 +423,12 @@ func EncodeBatch(batch *Batch) ([]byte, error) {
 
 	var buf bytes.Buffer
 
-	buf.WriteByte(BatchRecordVersion)
+	version := byte(BatchRecordVersion)
+	if batch.Runes != nil {
+		version = BatchRecordVersionRunes
+	}
+
+	buf.WriteByte(version)
 
 	if err := batch.Tx.SerializeNoWitness(&buf); err != nil {
 		return nil, fmt.Errorf("serialize b: %w", err)
@@ -426,6 +443,12 @@ func EncodeBatch(batch *Batch) ([]byte, error) {
 
 	for _, g := range batch.Groups {
 		buf.WriteByte(byte(g))
+	}
+
+	if batch.Runes != nil {
+		if err := batch.Runes.write(&buf); err != nil {
+			return nil, err
+		}
 	}
 
 	for _, field := range [][]byte{batch.Bridge.pkScript, batch.Bridge.leaf, batch.Fee.pkScript, batch.Fee.leaf} {
@@ -458,7 +481,7 @@ func DecodeBatch(data []byte) (*Batch, error) {
 	r := &recordReader{data: data}
 
 	version, err := r.byte()
-	if err != nil || version != BatchRecordVersion {
+	if err != nil || (version != BatchRecordVersion && version != BatchRecordVersionRunes) {
 		return nil, fmt.Errorf("%w: unsupported record version", ErrInvalidBatch)
 	}
 
@@ -471,6 +494,12 @@ func DecodeBatch(data []byte) (*Batch, error) {
 
 	if err := readInputData(r, batch); err != nil {
 		return nil, err
+	}
+
+	if version == BatchRecordVersionRunes {
+		if batch.Runes, err = readRunes(r, len(tx.TxIn)); err != nil {
+			return nil, err
+		}
 	}
 
 	if batch.Bridge, err = readScript(r, "bridging"); err != nil {

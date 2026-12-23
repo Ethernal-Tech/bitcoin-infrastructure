@@ -552,7 +552,7 @@ func TestBatchVectorsInvalidCases(t *testing.T) {
 	t.Parallel()
 
 	want := map[string]string{
-		"version-2":                 "unsupported record version",
+		"version-2":                 "rune",
 		"trailing-byte":             "trailing bytes",
 		"group-tag-2":               "unknown group tag 2",
 		"amount-changed":            "signature 0 (input 0)",

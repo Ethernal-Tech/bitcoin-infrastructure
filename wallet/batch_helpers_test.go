@@ -21,18 +21,18 @@ type batchFixture struct {
 // newBatchFixture builds a batch of n validators with bridgeIn bridging inputs, feeIn fee inputs
 // and, when withCancel, a cancel_b over the fee inputs. Keys and outpoints are deterministic.
 // The inputs alternate bridging and fee as far as both last, so the groups interleave.
-func newBatchFixture(t *testing.T, n, bridgeIn, feeIn int, withCancel bool) *batchFixture {
-	t.Helper()
+func newBatchFixture(tb testing.TB, n, bridgeIn, feeIn int, withCancel bool) *batchFixture {
+	tb.Helper()
 
-	f := buildBatchFixture(t, n, bridgeIn, feeIn, withCancel)
-	require.NoError(t, f.batch.Validate())
+	f := buildBatchFixture(tb, n, bridgeIn, feeIn, withCancel)
+	require.NoError(tb, f.batch.Validate())
 
 	return f
 }
 
 // buildBatchFixture is newBatchFixture without the final validation.
-func buildBatchFixture(t *testing.T, n, bridgeIn, feeIn int, withCancel bool) *batchFixture {
-	t.Helper()
+func buildBatchFixture(tb testing.TB, n, bridgeIn, feeIn int, withCancel bool) *batchFixture {
+	tb.Helper()
 
 	wallets := make([]*Wallet, n)
 	payment := make([]XOnlyPubKey, n)
@@ -43,16 +43,16 @@ func buildBatchFixture(t *testing.T, n, bridgeIn, feeIn int, withCancel bool) *b
 		f := sha256.Sum256([]byte(fmt.Sprintf("batch-test/%d/%d/fee", n, i)))
 
 		w, err := NewWallet(m[:], f[:])
-		require.NoError(t, err)
+		require.NoError(tb, err)
 
 		wallets[i], payment[i], fee[i] = w, w.MultiSig.PublicKey(), w.Fee.PublicKey()
 	}
 
 	bridgeScript, err := NewBridgeMultiATaprootScript(payment)
-	require.NoError(t, err)
+	require.NoError(tb, err)
 
 	feeScript, err := NewBridgeMultiATaprootScript(fee)
-	require.NoError(t, err)
+	require.NoError(tb, err)
 
 	batch := &Batch{Tx: wire.NewMsgTx(BatchTxVersion), Bridge: bridgeScript, Fee: feeScript}
 

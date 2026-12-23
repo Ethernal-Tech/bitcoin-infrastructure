@@ -45,6 +45,12 @@ func FuzzDecodeBatch(f *testing.F) {
 		f.Add(append(append([]byte{}, r...), 0))
 	}
 
+	withRunes, err := EncodeBatch(newRunesFixture(f).batch)
+	require.NoError(f, err)
+
+	f.Add(withRunes)
+	f.Add(withRunes[:len(withRunes)/2])
+
 	f.Add([]byte{})
 	f.Add([]byte{BatchRecordVersion})
 	f.Add([]byte{BatchRecordVersion, 3, 0, 0, 0, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff})
