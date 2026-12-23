@@ -480,6 +480,15 @@ func (bi *BlockIndexer) RollBackward(point BlockPoint) error {
 			fmt.Errorf("%w: chain continues from %s, below the latest confirmed %s", ErrDeepReorg, point, bi.latest)))
 	}
 
+	// The replacement of the etching may be one that ord does not accept, which is not checked here.
+	if bi.rune != nil {
+		etching := int64(bi.rune.ID.Block) //nolint:gosec // a rune id is a block height
+		if point.Height < etching && etching <= bi.latest.Height {
+			return bi.failDroppingHead(errors.Join(ErrBlockIndexerFatal,
+				fmt.Errorf("%w: chain continues from %s, below the rune %s", ErrEtchingReplaced, point, bi.rune.ID)))
+		}
+	}
+
 	bi.logger.Warn("Deep reorg: reverting confirmed blocks", "to", point.String(), "latest", bi.latest.String())
 
 	if err := bi.db.RevertTo(point); err != nil {

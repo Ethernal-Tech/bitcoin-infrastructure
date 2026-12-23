@@ -88,7 +88,8 @@
 // With BlockIndexerConfig.Rune the balances of one rune are followed over all transactions of the
 // confirmed blocks, whoever they belong to, because runes move with every spend of an output that has
 // them, with or without a runestone. The balances change in the database transaction of the block and
-// are reverted with it. See RuneDatabase, GetRuneSupply, UTXO.Runes and Tx.Runes. The balances of other
+// are reverted with it, except for the block of the etching: when a reorg replaces that one the indexer
+// stops (ErrEtchingReplaced). See RuneDatabase, GetRuneSupply, UTXO.Runes and Tx.Runes. The balances of other
 // runes are not known; TxRunes.ForeignRunes only lists what the edicts claim.
 //
 // # Head view and the fee rate
