@@ -6,8 +6,6 @@ import (
 	"fmt"
 	"slices"
 
-	"github.com/btcsuite/btcd/wire/v2"
-
 	"github.com/Ethernal-Tech/bitcoin-infrastructure/provider"
 	"github.com/Ethernal-Tech/bitcoin-infrastructure/wallet"
 )
@@ -32,15 +30,32 @@ var ErrNothingToConsolidate = errors.New("nothing to consolidate")
 // MaxFeeUtxoCount) are added only while the fee pool cannot pay the batch and its cancel. The
 // result is deterministic and has the same shape, tag, lock times and cancel as a payout batch.
 // Errors wrap ErrNothingToConsolidate, ErrFeePoolInsufficient or the errors of BuildBatch.
+//
+// With Runes set, UTXOs that carry the rune are left out: BuildRunesConsolidation merges those.
 func BuildConsolidation(p BatchParams, maxBridgingInputs int) (*wallet.Batch, error) {
+	return buildConsolidation(p, maxBridgingInputs, false)
+}
+
+func buildConsolidation(p BatchParams, maxBridgingInputs int, withRunes bool) (*wallet.Batch, error) {
 	cfg, err := p.normalize(false)
 	if err != nil {
 		return nil, err
 	}
 
+	if cfg.Runes != nil {
+		noReceivers := *cfg.Runes
+		noReceivers.Receivers = nil
+		cfg.Runes = &noReceivers
+	}
+
 	bridging, _, required, fees, err := prepareUtxos(cfg.BatchParams)
 	if err != nil {
 		return nil, err
+	}
+
+	bridging, bearing := cfg.Runes.split(bridging)
+	if withRunes {
+		bridging = bearing
 	}
 
 	if len(bridging) < 2 {
@@ -56,6 +71,10 @@ func BuildConsolidation(p BatchParams, maxBridgingInputs int) (*wallet.Batch, er
 		return compareOutPoints(a.OutPoint, b.OutPoint)
 	})
 
+	if withRunes {
+		cfg.Runes.sortByAmount(bridging)
+	}
+
 	var poolErr error
 	if len(required) == 0 && len(fees) == 0 {
 		poolErr = fmt.Errorf("%w: the fee address has no UTXO", ErrFeePoolInsufficient)
@@ -68,7 +87,16 @@ func BuildConsolidation(p BatchParams, maxBridgingInputs int) (*wallet.Batch, er
 
 		feeIns := append(slices.Clone(required), fees[:extra]...)
 
-		limit := min(maxInputs(p2trOutputVSize*2, consolidationOutputs, len(feeIns)*cfg.feeWU, cfg.batchWU),
+		// all of the bridging inputs carry the rune, or none
+		runeOuts, err := cfg.runeOutputs(0, nil, bridging[:1], feeIns)
+		if err != nil {
+			return nil, err
+		}
+
+		runeCount, runeVSize, _ := runeOuts.size()
+
+		outputs := consolidationOutputs + runeCount
+		limit := min(maxInputs(p2trOutputVSize*2+runeVSize, outputs, len(feeIns)*cfg.feeWU, cfg.batchWU),
 			wallet.MaxWitnessSignatures)
 		if maxBridgingInputs > 0 {
 			limit = min(limit, maxBridgingInputs)
@@ -76,7 +104,7 @@ func BuildConsolidation(p BatchParams, maxBridgingInputs int) (*wallet.Batch, er
 
 		// a batch that is too large once signed is retried with fewer inputs
 		for count := min(limit, len(bridging)); count >= 2; count-- {
-			batch, err := cfg.assembleConsolidation(bridging[:count], feeIns)
+			batch, err := cfg.assemble(nil, sortedByOutPoint(bridging[:count]), feeIns, 0, runeOuts)
 			if err == nil {
 				return batch, nil
 			}
@@ -98,82 +126,4 @@ func BuildConsolidation(p BatchParams, maxBridgingInputs int) (*wallet.Batch, er
 	}
 
 	return nil, fmt.Errorf("%w: the inputs do not fit one batch", ErrNothingToConsolidate)
-}
-
-// assembleConsolidation builds b and cancel_b for the chosen inputs. As in assemble, the signed
-// size does not depend on the values of the outputs, so one measurement of a draft whose fee
-// change pays no fee fixes the fee.
-func (c *config) assembleConsolidation(bridgingIns, feeIns []provider.Utxo) (*wallet.Batch, error) {
-	bridgingIn, feeIn := sumValues(bridgingIns), sumValues(feeIns)
-
-	if dust := DustThreshold(c.Bridge.PkScript()); bridgingIn < dust {
-		return nil, fmt.Errorf("%w: the bridging inputs hold %d sat, below the dust limit of %d sat",
-			ErrInsufficientFunds, bridgingIn, dust)
-	}
-
-	feeDust := DustThreshold(c.Fee.PkScript())
-	if feeIn < AnchorValue+feeDust {
-		return nil, fmt.Errorf("%w: %d sat of fee inputs do not cover the anchor and a fee change",
-			ErrFeePoolInsufficient, feeIn)
-	}
-
-	batch := &wallet.Batch{Tx: wire.NewMsgTx(wallet.BatchTxVersion), Bridge: c.Bridge, Fee: c.Fee}
-	batch.Tx.LockTime = c.Height
-
-	for _, group := range []struct {
-		utxos []provider.Utxo
-		group wallet.InputGroup
-	}{{sortedByOutPoint(bridgingIns), wallet.GroupBridging}, {sortedByOutPoint(feeIns), wallet.GroupFee}} {
-		for _, u := range group.utxos {
-			in := wire.NewTxIn(&u.OutPoint, nil, nil)
-			in.Sequence = BatchSequence
-
-			batch.Tx.AddTxIn(in)
-			batch.Amounts = append(batch.Amounts, u.Value)
-			batch.Groups = append(batch.Groups, group.group)
-		}
-	}
-
-	batch.Tx.AddTxOut(wire.NewTxOut(bridgingIn, c.Bridge.PkScript()))
-
-	feeChangeIndex := len(batch.Tx.TxOut)
-
-	batch.Tx.AddTxOut(wire.NewTxOut(feeIn-AnchorValue, c.Fee.PkScript()))
-	batch.Tx.AddTxOut(wire.NewTxOut(AnchorValue, AnchorScript()))
-	batch.Tx.AddTxOut(wire.NewTxOut(0, BatchTagScript(c.BatchID)))
-
-	vsize, _, err := batch.SignedVSize()
-	if err != nil {
-		return nil, fmt.Errorf("measure consolidation: %w", err)
-	}
-
-	fee := max(feeCeil(vsize, c.BaseFeeRate, c.BatchFeeMultiplierPct), feeAtRate(vsize, c.MinRelayFee))
-
-	if feeIn-AnchorValue-fee < feeDust {
-		return nil, fmt.Errorf("%w: a fee of %d sat leaves %d sat of the fee inputs",
-			ErrFeePoolInsufficient, fee, feeIn)
-	}
-
-	batch.Tx.TxOut[feeChangeIndex].Value = feeIn - AnchorValue - fee
-
-	cancel, err := BuildCancel(batch, CancelParams{
-		BatchID:                c.BatchID,
-		SigningHeight:          c.SigningHeight,
-		CancelAfterBlocks:      c.CancelAfterBlocks,
-		BaseFeeRate:            c.BaseFeeRate,
-		MinRelayFee:            c.MinRelayFee,
-		CancelFeeMultiplierPct: c.CancelFeeMultiplierPct,
-		IncrementalRelayFee:    c.IncrementalRelayFee,
-	})
-	if err != nil {
-		return nil, err
-	}
-
-	batch.Cancel = cancel
-
-	if err := batch.Validate(); err != nil {
-		return nil, fmt.Errorf("validate consolidation: %w", err)
-	}
-
-	return batch, nil
 }
