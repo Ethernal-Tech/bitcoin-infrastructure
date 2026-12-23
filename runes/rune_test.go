@@ -8,6 +8,8 @@ import (
 	"testing"
 
 	"github.com/stretchr/testify/require"
+
+	"github.com/Ethernal-Tech/bitcoin-infrastructure/common"
 )
 
 func TestVarint(t *testing.T) {
@@ -194,4 +196,50 @@ func TestTextEncoding(t *testing.T) {
 	require.NoError(t, id.UnmarshalText([]byte("840000:3")))
 	require.Equal(t, RuneID{Block: 840_000, Tx: 3}, id)
 	require.Error(t, id.UnmarshalText([]byte("840000")))
+}
+
+// The values are those of ord's tests.
+func TestMinimumRune(t *testing.T) {
+	t.Parallel()
+
+	const start, interval = 840_000, 17_500
+
+	for _, tc := range []struct {
+		network common.Network
+		height  uint64
+		want    string
+	}{
+		{common.NetworkMainnet, 0, "AAAAAAAAAAAAA"},
+		{common.NetworkMainnet, start - 1, "AAAAAAAAAAAAA"},
+		{common.NetworkMainnet, start, "ZZYZXBRKWXVA"},
+		{common.NetworkMainnet, start + 1, "ZZXZUDIVTVQA"},
+		{common.NetworkMainnet, start + interval - 1, "AAAAAAAAAAAA"},
+		{common.NetworkMainnet, start + interval, "ZZYZXBRKWXV"},
+		{common.NetworkMainnet, start + interval + 1, "ZZXZUDIVTVQ"},
+		{common.NetworkMainnet, start + 2*interval - 1, "AAAAAAAAAAA"},
+		{common.NetworkMainnet, start + 3*interval, "ZZYZXBRKX"},
+		{common.NetworkMainnet, start + 4*interval - 1, "AAAAAAAAA"},
+		{common.NetworkMainnet, start + 4*interval + 1, "ZZXZUDIW"},
+		{common.NetworkMainnet, start + 12*interval - 1, "A"},
+		{common.NetworkMainnet, start + 100*interval, "A"},
+		{common.NetworkRegtest, 0, "ZZYZXBRKWXVA"},
+		{common.NetworkSignet, interval - 1, "AAAAAAAAAAAA"},
+	} {
+		require.Equal(t, tc.want, MinimumRune(tc.network, tc.height).String(), "%s %d", tc.network, tc.height)
+	}
+}
+
+func TestReservedRunesAndCommitment(t *testing.T) {
+	t.Parallel()
+
+	first, err := ParseRune("AAAAAAAAAAAAAAAAAAAAAAAAAAA")
+	require.NoError(t, err)
+	require.True(t, first.IsReserved())
+
+	last, _ := Uint128(first).Sub(NewUint128(1))
+	require.False(t, Rune(last).IsReserved())
+
+	for n, want := range map[uint64][]byte{0: {}, 1: {1}, 255: {255}, 256: {0, 1}, 65_536: {0, 0, 1}} {
+		require.Equal(t, want, Rune(NewUint128(n)).Commitment())
+	}
 }

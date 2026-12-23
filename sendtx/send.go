@@ -8,6 +8,7 @@ import (
 	"math"
 
 	"github.com/btcsuite/btcd/txscript/v2"
+	"github.com/btcsuite/btcd/wire/v2"
 
 	"github.com/Ethernal-Tech/bitcoin-infrastructure/common"
 	"github.com/Ethernal-Tech/bitcoin-infrastructure/provider"
@@ -41,6 +42,8 @@ type SendTxDto struct {
 	MaxFeeRate       provider.FeeRate
 	ConfTarget       int
 	AllowUnconfirmed bool
+	// ExcludedUtxos are never spent; see BridgingTxDto.
+	ExcludedUtxos []wire.OutPoint
 }
 
 // CreateSendTx builds an unsigned PSBT that pays the receivers from the UTXOs of the sender, with
@@ -87,7 +90,12 @@ func CreateSendTx(ctx context.Context, p provider.ITxProvider, dto SendTxDto) (*
 		outputs = append(outputs, txbuilder.Output{PkScript: script})
 	}
 
-	return buildPSBT(ctx, p, from, outputs, feeParams{
+	utxos, err := listUtxos(ctx, p, from, dto.ExcludedUtxos)
+	if err != nil {
+		return nil, err
+	}
+
+	return buildPSBT(ctx, p, from, outputs, utxoSet{others: utxos}, feeParams{
 		rate: dto.FeeRate, maxRate: dto.MaxFeeRate, confTarget: dto.ConfTarget, allowUnconfirmed: dto.AllowUnconfirmed,
 	})
 }

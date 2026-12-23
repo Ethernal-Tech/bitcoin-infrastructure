@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 
 	"github.com/btcsuite/btcd/address/v2"
 	"github.com/btcsuite/btcd/btcec/v2"
@@ -126,9 +127,39 @@ type feeParams struct {
 	allowUnconfirmed bool
 }
 
+// utxoSet are the UTXOs of the sender a transaction is built from: the required ones are always spent.
+type utxoSet struct {
+	required, others []provider.Utxo
+}
+
+// listUtxos returns the UTXOs of the sender without the excluded ones.
+func listUtxos(
+	ctx context.Context, p provider.ITxProvider, from *sender, excluded []wire.OutPoint,
+) ([]provider.Utxo, error) {
+	utxos, err := p.GetUtxos(ctx, from.addr)
+	if err != nil {
+		return nil, fmt.Errorf("get UTXOs of %s: %w", from.addr, err)
+	}
+
+	return without(utxos, excluded), nil
+}
+
+func without(utxos []provider.Utxo, excluded []wire.OutPoint) []provider.Utxo {
+	skip := make(map[wire.OutPoint]struct{}, len(excluded))
+	for _, op := range excluded {
+		skip[op] = struct{}{}
+	}
+
+	return slices.DeleteFunc(slices.Clone(utxos), func(u provider.Utxo) bool {
+		_, found := skip[u.OutPoint]
+
+		return found
+	})
+}
+
 // buildPSBT chooses inputs from the UTXOs of the sender for the outputs, and returns the PSBT.
 func buildPSBT(
-	ctx context.Context, p provider.ITxProvider, from *sender, outputs []txbuilder.Output, fp feeParams,
+	ctx context.Context, p provider.ITxProvider, from *sender, outputs []txbuilder.Output, utxos utxoSet, fp feeParams,
 ) (*Tx, error) {
 	rate := fp.rate
 
@@ -144,18 +175,18 @@ func buildPSBT(
 		}
 	}
 
-	utxos, err := p.GetUtxos(ctx, from.addr)
-	if err != nil {
-		return nil, fmt.Errorf("get UTXOs of %s: %w", from.addr, err)
-	}
+	inputs := func(utxos []provider.Utxo) []txbuilder.Input {
+		result := make([]txbuilder.Input, len(utxos))
+		for i, u := range utxos {
+			result[i] = txbuilder.Input{Utxo: u, PkScript: from.script}
+		}
 
-	candidates := make([]txbuilder.Input, len(utxos))
-	for i, u := range utxos {
-		candidates[i] = txbuilder.Input{Utxo: u, PkScript: from.script}
+		return result
 	}
 
 	plan, err := txbuilder.Build(txbuilder.Params{
-		Candidates:       candidates,
+		Required:         inputs(utxos.required),
+		Candidates:       inputs(utxos.others),
 		AllowUnconfirmed: fp.allowUnconfirmed,
 		Outputs:          outputs,
 		ChangeScript:     from.script,

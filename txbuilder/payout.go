@@ -104,6 +104,9 @@ type BatchParams struct {
 	BridgingUtxos []provider.Utxo
 	FeeUtxos      []provider.Utxo
 
+	// Runes, when set, is the bridged rune: who gets it, and which of the UTXOs above carry it.
+	Runes *RunesParams
+
 	// Bridge and Fee are the scripts of the two addresses.
 	Bridge *wallet.MultiATaprootScript
 	Fee    *wallet.MultiATaprootScript
@@ -150,7 +153,7 @@ func (p BatchParams) normalize(needReceivers bool) (*config, error) {
 			ErrInvalidParams, len(c.RequiredFeeInputs), c.MaxFeeUtxoCount, wallet.MaxWitnessSignatures/2)
 	case c.MinBridgingInputs < 0:
 		return nil, fmt.Errorf("%w: negative minimum of bridging inputs", ErrInvalidParams)
-	case needReceivers && len(c.Receivers) == 0:
+	case needReceivers && len(c.Receivers) == 0 && (c.Runes == nil || len(c.Runes.Receivers) == 0):
 		return nil, fmt.Errorf("%w: no receivers", ErrInvalidParams)
 	case uint64(c.Height) > maxLockTime || uint64(c.SigningHeight)+uint64(c.CancelAfterBlocks) > maxLockTime:
 		return nil, fmt.Errorf("%w: heights %d and %d+%d are not block heights",
@@ -233,7 +236,12 @@ func receiverBudget(bridgeWU, feeWU, outputs, feeInputs int) int {
 // at a time (up to MaxFeeUtxoCount, largest first) until the fee pool pays b and cancel_b; if they
 // never do, the error wraps ErrFeePoolInsufficient. Other errors
 // wrap ErrNonStandardScript, ErrDustOutput, ErrInsufficientFunds, ErrTooManyInputs,
-// ErrTooManyOutputs, ErrBridgingChangeDust, ErrDuplicateUtxo or ErrInvalidParams.
+// ErrTooManyOutputs, ErrBridgingChangeDust, ErrDuplicateUtxo, ErrInsufficientRunes or ErrInvalidParams.
+// With Runes set, the rune receivers follow the receivers, each with RunePostage satoshis. When an
+// input carries the rune, the batch also has a bridging output for the rest of the runes, before the
+// bridging change (it takes a remainder below the dust limit, so ErrBridgingChangeDust does not occur),
+// and the runestone, before the tag. The result has passed CheckRuneAllocation.
+//
 // ErrBridgingChangeDust is not transient: retrying the same request set gives the same error.
 // The batcher must change the set (defer or split requests) or wait for new bridging UTXOs.
 func BuildBatch(p BatchParams) (*wallet.Batch, error) {
@@ -276,6 +284,26 @@ func (cfg *config) build() (*wallet.Batch, error) {
 		return nil, err
 	}
 
+	runeReceivers, err := cfg.Runes.aggregate(cfg.Bridge.PkScript(), cfg.Fee.PkScript())
+	if err != nil {
+		return nil, err
+	}
+
+	// UTXOs with the rune are only spent for the rune receivers; those chosen count as reserved
+	bridging, bearing := cfg.Runes.split(bridging)
+
+	runeInputs, err := cfg.Runes.selectInputs(bearing, reserved, runeReceivers)
+	if err != nil {
+		return nil, err
+	}
+
+	reserved = append(reserved, runeInputs...)
+	firstRune := len(receivers)
+
+	for _, r := range runeReceivers {
+		receivers = append(receivers, Receiver{PkScript: r.PkScript, Amount: RunePostage})
+	}
+
 	var receiversOut int64
 
 	receiversVSize := 0
@@ -288,16 +316,22 @@ func (cfg *config) build() (*wallet.Batch, error) {
 		receiversVSize += OutputVSize(r.PkScript)
 	}
 
-	// receivers, two changes, the anchor and the tag
-	minFeeInputs := max(len(cfg.RequiredFeeInputs), 1)
-	if budget := receiverBudget(cfg.batchWU, cfg.feeWU, len(receivers)+4, minFeeInputs); receiversVSize > budget {
-		return nil, fmt.Errorf("%w: %d receiver outputs take %d vB, at most %d vB fit one batch",
-			ErrTooManyOutputs, len(receivers), receiversVSize, budget)
+	runeOuts, err := cfg.runeOutputs(firstRune, runeReceivers, reserved, required)
+	if err != nil {
+		return nil, err
 	}
 
-	outputVSize := 2*p2trOutputVSize + receiversVSize // with the bridging change and the fee change
+	runeCount, runeVSize, _ := runeOuts.size()
+	fixedVSize := receiversVSize + runeVSize
 
-	need, err := addAmounts(receiversOut, feeReceivers)
+	// receivers, two changes, the anchor and the tag
+	minFeeInputs := max(len(cfg.RequiredFeeInputs), 1)
+	if budget := receiverBudget(cfg.batchWU, cfg.feeWU, len(receivers)+4+runeCount, minFeeInputs); fixedVSize > budget {
+		return nil, fmt.Errorf("%w: %d receiver outputs take %d vB, at most %d vB fit one batch",
+			ErrTooManyOutputs, len(receivers), fixedVSize, budget)
+	}
+
+	payments, err := addAmounts(receiversOut, feeReceivers)
 	if err != nil {
 		return nil, err
 	}
@@ -316,18 +350,35 @@ func (cfg *config) build() (*wallet.Batch, error) {
 		}
 
 		nFee := len(required) + extra
+		feeIns := append(slices.Clone(required), fees[:extra]...)
+
+		// a fee input can carry the rune too, by mistake of a sender
+		runeOuts, err := cfg.runeOutputs(firstRune, runeReceivers, reserved, feeIns)
+		if err != nil {
+			return nil, err
+		}
+
+		runeCount, runeVSize, postage := runeOuts.size()
+		fixedVSize := receiversVSize + runeVSize
+		outputs := len(receivers) + 4 + runeCount
+
+		need, err := addAmounts(payments, postage)
+		if err != nil {
+			return nil, err
+		}
 
 		// the fee inputs take their share of the receivers' budget: with more of them fewer receivers fit
-		if budget := receiverBudget(cfg.batchWU, cfg.feeWU, len(receivers)+4, nFee); receiversVSize > budget {
+		if budget := receiverBudget(cfg.batchWU, cfg.feeWU, outputs, nFee); fixedVSize > budget {
 			return nil, fmt.Errorf("%w: %d receiver outputs take %d vB, at most %d vB fit one batch with %d fee inputs",
-				ErrTooManyOutputs, len(receivers), receiversVSize, budget, nFee)
+				ErrTooManyOutputs, len(receivers), fixedVSize, budget, nFee)
 		}
 
 		// the fee inputs take their share of the TRUC budget before the bridging inputs
-		limit := min(maxInputs(outputVSize, len(receivers)+4, nFee*cfg.feeWU, cfg.batchWU), wallet.MaxWitnessSignatures)
+		limit := min(maxInputs(2*p2trOutputVSize+fixedVSize, outputs, nFee*cfg.feeWU, cfg.batchWU),
+			wallet.MaxWitnessSignatures)
 
 		selected, err := selectBridging(bridging, reserved, need, limit, cfg.MinBridgingInputs, minValue)
-		if err == nil {
+		if err == nil && runeOuts == nil { // with runes, the output for them takes such a remainder
 			// the bridging address loses exactly the receivers and the fee receivers: a remainder
 			// below dust is no output and no fee, so more is selected until the change is dust
 			if remainder := sumValues(selected) - need; remainder > 0 && remainder < bridgeDust {
@@ -347,7 +398,7 @@ func (cfg *config) build() (*wallet.Batch, error) {
 			return nil, err
 		}
 
-		batch, err := cfg.assemble(receivers, selected, append(slices.Clone(required), fees[:extra]...), feeReceivers)
+		batch, err := cfg.assemble(receivers, selected, feeIns, feeReceivers, runeOuts)
 		if err == nil {
 			return batch, nil
 		}
@@ -487,7 +538,7 @@ func prepareUtxos(p BatchParams) (bridging, reserved, required, fees []provider.
 // bytes whatever they are), so one measurement of a draft whose fee change pays no fee fixes the
 // fee, and the fee change is set from it.
 func (c *config) assemble(
-	receivers []Receiver, bridgingIns, feeIns []provider.Utxo, feeReceivers int64,
+	receivers []Receiver, bridgingIns, feeIns []provider.Utxo, feeReceivers int64, runeOuts *runeOutputs,
 ) (*wallet.Batch, error) {
 	var receiversOut int64
 
@@ -498,10 +549,17 @@ func (c *config) assemble(
 	bridgingIn, feeIn := sumValues(bridgingIns), sumValues(feeIns)
 
 	// the selection leaves no remainder below dust, so the change is an output or nothing
-	bridgingChange := bridgingIn - receiversOut - feeReceivers
-	if bridgingChange < 0 || (bridgingChange > 0 && bridgingChange < DustThreshold(c.Bridge.PkScript())) {
+	_, _, runeChange := runeOuts.size()
+	bridgingChange := bridgingIn - receiversOut - feeReceivers - runeChange
+	bridgeDust := DustThreshold(c.Bridge.PkScript())
+
+	if runeOuts != nil && bridgingChange > 0 && bridgingChange < bridgeDust {
+		runeChange, bridgingChange = runeChange+bridgingChange, 0
+	}
+
+	if bridgingChange < 0 || (bridgingChange > 0 && bridgingChange < bridgeDust) {
 		return nil, fmt.Errorf("%w: the bridging inputs hold %d sat, the batch pays %d sat",
-			ErrInsufficientFunds, bridgingIn, receiversOut+feeReceivers)
+			ErrInsufficientFunds, bridgingIn, bridgingIn-bridgingChange)
 	}
 
 	pool := feeIn + feeReceivers
@@ -538,6 +596,10 @@ func (c *config) assemble(
 		batch.Tx.AddTxOut(wire.NewTxOut(r.Amount, r.PkScript))
 	}
 
+	if runeOuts != nil {
+		batch.Tx.AddTxOut(wire.NewTxOut(runeChange, c.Bridge.PkScript()))
+	}
+
 	if bridgingChange > 0 {
 		batch.Tx.AddTxOut(wire.NewTxOut(bridgingChange, c.Bridge.PkScript()))
 	}
@@ -546,6 +608,11 @@ func (c *config) assemble(
 
 	batch.Tx.AddTxOut(wire.NewTxOut(pool-AnchorValue, c.Fee.PkScript()))
 	batch.Tx.AddTxOut(wire.NewTxOut(AnchorValue, AnchorScript()))
+
+	if runeOuts != nil {
+		batch.Tx.AddTxOut(wire.NewTxOut(0, runeOuts.runestone))
+	}
+
 	batch.Tx.AddTxOut(wire.NewTxOut(0, BatchTagScript(c.BatchID)))
 
 	// the draft pays no fee: the fee change is the whole pool less the anchor
@@ -581,6 +648,12 @@ func (c *config) assemble(
 
 	if err := batch.Validate(); err != nil {
 		return nil, fmt.Errorf("validate batch: %w", err)
+	}
+
+	if c.Runes != nil {
+		if err := CheckRuneAllocation(batch, c.Runes); err != nil {
+			return nil, err
+		}
 	}
 
 	return batch, nil

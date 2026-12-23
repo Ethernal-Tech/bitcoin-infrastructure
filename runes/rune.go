@@ -1,13 +1,17 @@
 package runes
 
 import (
+	"bytes"
 	"cmp"
+	"encoding/binary"
 	"errors"
 	"fmt"
 	"math"
 	"math/bits"
 	"strconv"
 	"strings"
+
+	"github.com/Ethernal-Tech/bitcoin-infrastructure/common"
 )
 
 const (
@@ -247,3 +251,70 @@ func (s SpacedRune) String() string {
 
 	return out.String()
 }
+
+const (
+	// unlockedLetters is the length of the names that unlock in the first unlockInterval blocks with
+	// runes, longer ones being free from the start; then come those with one letter less, and so on.
+	unlockedLetters = 12
+	unlockInterval  = halvingInterval / 12
+	halvingInterval = 210_000
+	// mainnetFirstHeight is the first block of mainnet with runes.
+	mainnetFirstHeight = 4 * halvingInterval
+)
+
+// firstOf returns the first name with one letter more than n.
+func firstOf(n int) Rune {
+	r, _ := ParseRune(strings.Repeat("A", n+1)) // at most 13 letters: always in range
+
+	return r
+}
+
+// MinimumRune returns the lowest name that a transaction of the block at height can etch: names below it,
+// which are the shorter ones, are still locked.
+func MinimumRune(network common.Network, height uint64) Rune {
+	var first uint64
+	if network == common.NetworkMainnet {
+		first = mainnetFirstHeight
+	}
+
+	offset := height + 1
+
+	switch {
+	case offset < first:
+		return firstOf(unlockedLetters)
+	case offset >= first+halvingInterval:
+		return Rune{}
+	}
+
+	progress := offset - first
+	length := unlockedLetters - int(progress/unlockInterval) //nolint:gosec // at most 12
+
+	start, end := Uint128(firstOf(length)), Uint128(firstOf(length-1))
+
+	// the names of one length are unlocked evenly, from the last to the first; these are far below 128 bits
+	span, _ := start.Sub(end)
+	unlocked, _ := span.Mul(NewUint128(progress % unlockInterval))
+	unlocked, _ = unlocked.quoRem(unlockInterval)
+	minimum, _ := start.Sub(unlocked)
+
+	return Rune(minimum)
+}
+
+// IsReserved tells whether the name is one of those that runes without a chosen name get.
+func (r Rune) IsReserved() bool {
+	first, _ := ParseRune("AAAAAAAAAAAAAAAAAAAAAAAAAAA")
+
+	return Uint128(r).Cmp(Uint128(first)) >= 0
+}
+
+// Commitment returns the bytes that the tapscript of an input has to push for the etching of the name to
+// be accepted. The output that the input spends must be a P2TR one with CommitConfirmations.
+func (r Rune) Commitment() []byte {
+	raw := binary.LittleEndian.AppendUint64(binary.LittleEndian.AppendUint64(nil, r.Lo), r.Hi)
+
+	return bytes.TrimRight(raw, "\x00")
+}
+
+// CommitConfirmations is how many confirmations the output with the commitment to a name needs, the block
+// of the etching included.
+const CommitConfirmations = 6
