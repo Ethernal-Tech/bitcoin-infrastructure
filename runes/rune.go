@@ -60,6 +60,23 @@ func (id RuneID) String() string {
 	return fmt.Sprintf("%d:%d", id.Block, id.Tx)
 }
 
+// MarshalText implements encoding.TextMarshaler, in the form "block:tx".
+func (id RuneID) MarshalText() ([]byte, error) {
+	return []byte(id.String()), nil
+}
+
+// UnmarshalText implements encoding.TextUnmarshaler.
+func (id *RuneID) UnmarshalText(text []byte) error {
+	parsed, err := ParseRuneID(string(text))
+	if err != nil {
+		return err
+	}
+
+	*id = parsed
+
+	return nil
+}
+
 // Compare orders ids by block, then by transaction.
 func (id RuneID) Compare(other RuneID) int {
 	return cmp.Or(cmp.Compare(id.Block, other.Block), cmp.Compare(id.Tx, other.Tx))

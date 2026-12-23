@@ -4,15 +4,11 @@ package runes
 
 import (
 	"bytes"
-	"context"
 	"encoding/hex"
-	"encoding/json"
 	"math/rand/v2"
 	"os"
-	"os/exec"
 	"slices"
 	"testing"
-	"time"
 
 	"github.com/Ethernal-Tech/bitcoin-infrastructure/testutil/regtest"
 	"github.com/btcsuite/btcd/txscript/v2"
@@ -23,7 +19,6 @@ import (
 const (
 	ordCases       = 10_000 // transactions that move or burn runes
 	ordTxsPerBlock = 100
-	ordTimeout     = 5 * time.Minute
 )
 
 // minedRune is a rune of the chain with what decides whether it can be minted.
@@ -230,8 +225,7 @@ func (c *runeChain) apply(t *testing.T, tx *wire.MsgTx, id RuneID) {
 func TestIntegrationOrd(t *testing.T) {
 	t.Parallel()
 
-	ord := os.Getenv("ORD_BINARY")
-	if ord == "" {
+	if os.Getenv("ORD_BINARY") == "" {
 		t.Skip("ORD_BINARY is not set")
 	}
 
@@ -301,34 +295,15 @@ func TestIntegrationOrd(t *testing.T) {
 	require.NotEmpty(t, chain.balances)
 
 	dataDir := t.TempDir()
-	runOrd := func(out any, command string) {
-		ctx, cancel := context.WithTimeout(t.Context(), ordTimeout)
-		defer cancel()
-
-		var stderr bytes.Buffer
-
-		cmd := exec.CommandContext(ctx, ord, "--regtest", "--index-runes", "--no-index-inscriptions", "--data-dir", dataDir,
-			"--bitcoin-rpc-url", node.RPCURL, "--bitcoin-rpc-username", node.RPCUser,
-			"--bitcoin-rpc-password", node.RPCPassword, command)
-		cmd.Stderr = &stderr
-
-		data, err := cmd.Output()
-		require.NoError(t, err, "ord %s: %s", command, stderr.String())
-		require.NoError(t, json.Unmarshal(data, out))
-	}
 
 	names := make(map[string]RuneID, len(chain.runes))
 	for _, r := range chain.runes {
 		names[reservedName(r.id)] = r.id
 	}
 
-	var balances struct {
-		Runes map[string]map[string]struct {
-			Amount json.Number `json:"amount"`
-		} `json:"runes"`
-	}
+	var balances regtest.OrdBalances
 
-	runOrd(&balances, "balances")
+	node.Ord(t, dataDir, &balances, "balances")
 
 	want, got := map[string]string{}, map[string]string{}
 
@@ -349,15 +324,9 @@ func TestIntegrationOrd(t *testing.T) {
 
 	require.Equal(t, want, got)
 
-	var list struct {
-		Runes map[string]struct {
-			ID     string      `json:"id"`
-			Burned json.Number `json:"burned"`
-			Mints  json.Number `json:"mints"`
-		} `json:"runes"`
-	}
+	var list regtest.OrdRunes
 
-	runOrd(&list, "runes")
+	node.Ord(t, dataDir, &list, "runes")
 	require.Len(t, list.Runes, len(chain.runes))
 
 	for _, r := range chain.runes {

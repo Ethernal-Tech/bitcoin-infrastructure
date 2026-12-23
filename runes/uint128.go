@@ -2,6 +2,7 @@ package runes
 
 import (
 	"errors"
+	"fmt"
 	"math/big"
 	"math/bits"
 )
@@ -91,6 +92,39 @@ func (u Uint128) Big() *big.Int {
 // String returns the value in decimal.
 func (u Uint128) String() string {
 	return u.Big().String()
+}
+
+// MarshalText implements encoding.TextMarshaler, in decimal.
+func (u Uint128) MarshalText() ([]byte, error) {
+	return []byte(u.String()), nil
+}
+
+// UnmarshalText implements encoding.TextUnmarshaler.
+func (u *Uint128) UnmarshalText(text []byte) error {
+	var v Uint128
+
+	if len(text) == 0 {
+		return errors.New("empty number")
+	}
+
+	for _, c := range text {
+		if c < '0' || c > '9' {
+			return fmt.Errorf("invalid number %q", text)
+		}
+
+		product, mulFits := v.Mul(NewUint128(10))
+		sum, addFits := product.Add(NewUint128(uint64(c - '0')))
+
+		if !mulFits || !addFits {
+			return fmt.Errorf("number %s does not fit 128 bits", text)
+		}
+
+		v = sum
+	}
+
+	*u = v
+
+	return nil
 }
 
 // appendVarint appends u in LEB128: 7 bits in each byte, the lowest first, the high bit set in every

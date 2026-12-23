@@ -30,6 +30,10 @@ var (
 	revertedTxsBucket      = []byte("RevertedTxs")
 	confirmedFeeBucket     = []byte("ConfirmedFeeStats")
 	headFeeBucket          = []byte("HeadFeeStats")
+	runeOutpointsBucket    = []byte("RuneOutpoints")
+	spentRunesBucket       = []byte("SpentRuneOutpoints")
+	createdRunesBucket     = []byte("CreatedRuneOutpoints")
+	runeStatesBucket       = []byte("RuneStates")
 
 	defaultKey = []byte("default")
 	configKey  = []byte("config")
@@ -37,7 +41,7 @@ var (
 	allBuckets = [][]byte{
 		metaBucket, latestBlockPointBucket, confirmedBlocksBucket, blockHeightsBucket, txsBucket,
 		unprocessedTxsBucket, processedTxsBucket, utxosBucket, spentUTXOsBucket, createdUTXOsBucket, revertedTxsBucket,
-		confirmedFeeBucket, headFeeBucket,
+		confirmedFeeBucket, headFeeBucket, runeOutpointsBucket, spentRunesBucket, createdRunesBucket, runeStatesBucket,
 	}
 )
 
@@ -186,71 +190,70 @@ func (bd *BBoltDatabase) GetUTXOsByAddress(address string, asOfHeight int64) ([]
 }
 
 func (bd *BBoltDatabase) getUTXOs(address string, asOfHeight int64) ([]*indexer.UTXO, error) {
-	result := []*indexer.UTXO{}
+	var result []*indexer.UTXO
 
-	err := bd.db.View(func(tx *bolt.Tx) error {
-		latest, err := latestPoint(tx)
-		if err != nil {
+	err := bd.db.View(func(tx *bolt.Tx) (err error) {
+		if err := checkIndexed(tx, asOfHeight); err != nil {
 			return err
 		}
 
-		if latest == nil || asOfHeight > latest.Height {
-			return fmt.Errorf("%w: %d", indexer.ErrHeightNotConfirmed, asOfHeight)
-		}
+		result, err = utxosAt(tx, address, asOfHeight)
 
-		if first, _ := tx.Bucket(confirmedBlocksBucket).Cursor().First(); first == nil ||
-			asOfHeight < keyHeight(first) {
-			return fmt.Errorf("%w: %d", indexer.ErrHeightNotIndexed, asOfHeight)
-		}
-
-		type keyed struct {
-			key  []byte
-			utxo *indexer.UTXO
-		}
-
-		var found []keyed
-
-		keep := func(k, v []byte) error {
-			var utxo indexer.UTXO
-			if err := json.Unmarshal(v, &utxo); err != nil {
-				return fmt.Errorf("decode utxo: %w", err)
-			}
-
-			if utxo.Height > asOfHeight || (address != "" && utxo.Address != address) {
-				return nil
-			}
-
-			// Unspent as of asOfHeight, whatever happened to it later.
-			utxo.SpentHeight, utxo.SpentBy = 0, nil
-
-			found = append(found, keyed{key: outpointKey(utxo.Outpoint()), utxo: &utxo})
-
-			return nil
-		}
-
-		// The live set, plus what was spent after asOfHeight: only the rows of the spent history
-		// above it are read.
-		if err := tx.Bucket(utxosBucket).ForEach(keep); err != nil {
-			return err
-		}
-
-		spent := tx.Bucket(spentUTXOsBucket).Cursor()
-		for k, v := spent.Seek(heightKey(asOfHeight + 1)); k != nil; k, v = spent.Next() {
-			if err := keep(k, v); err != nil {
-				return err
-			}
-		}
-
-		sort.Slice(found, func(a, b int) bool { return bytes.Compare(found[a].key, found[b].key) < 0 })
-
-		for _, f := range found {
-			result = append(result, f.utxo)
-		}
-
-		return nil
+		return err
 	})
 	if err != nil {
 		return nil, err
+	}
+
+	return result, nil
+}
+
+// utxosAt returns the outputs that were unspent at the end of the block at asOfHeight, of all
+// addresses when address is empty.
+func utxosAt(tx *bolt.Tx, address string, asOfHeight int64) ([]*indexer.UTXO, error) {
+	type keyed struct {
+		key  []byte
+		utxo *indexer.UTXO
+	}
+
+	var found []keyed
+
+	keep := func(_, v []byte) error {
+		var utxo indexer.UTXO
+		if err := json.Unmarshal(v, &utxo); err != nil {
+			return fmt.Errorf("decode utxo: %w", err)
+		}
+
+		if utxo.Height > asOfHeight || (address != "" && utxo.Address != address) {
+			return nil
+		}
+
+		// Unspent as of asOfHeight, whatever happened to it later.
+		utxo.SpentHeight, utxo.SpentBy = 0, nil
+
+		found = append(found, keyed{key: outpointKey(utxo.Outpoint()), utxo: &utxo})
+
+		return nil
+	}
+
+	// The live set, plus what was spent after asOfHeight: only the rows of the spent history
+	// above it are read.
+	if err := tx.Bucket(utxosBucket).ForEach(keep); err != nil {
+		return nil, err
+	}
+
+	spent := tx.Bucket(spentUTXOsBucket).Cursor()
+	for k, v := spent.Seek(heightKey(asOfHeight + 1)); k != nil; k, v = spent.Next() {
+		if err := keep(k, v); err != nil {
+			return nil, err
+		}
+	}
+
+	sort.Slice(found, func(a, b int) bool { return bytes.Compare(found[a].key, found[b].key) < 0 })
+
+	result := make([]*indexer.UTXO, 0, len(found))
+	for _, f := range found {
+		result = append(result, f.utxo)
 	}
 
 	return result, nil
@@ -419,6 +422,13 @@ func (bd *BBoltDatabase) ApplyConfirmedBlock(update *indexer.ConfirmedBlockUpdat
 				block.Height, block.Hash, latest.Height, latest.Hash)
 		}
 
+		// Before the transactions and outputs are stored, as it sets their runes.
+		if update.Rune != nil {
+			if err := applyRunes(tx, update); err != nil {
+				return err
+			}
+		}
+
 		// Outputs first, so an output spent later in the same block is stored and then spent.
 		creators := make(map[indexer.Hash]struct{}, len(update.Created))
 		created := make(map[indexer.Outpoint]struct{}, len(update.Created))
@@ -585,6 +595,10 @@ func (bd *BBoltDatabase) RevertTo(point indexer.BlockPoint) error {
 			return err
 		}
 
+		if err := revertRunes(tx, point.Height); err != nil {
+			return err
+		}
+
 		if err := deleteFeeStatsAbove(tx, confirmedFeeBucket, point.Height); err != nil {
 			return err
 		}
@@ -743,6 +757,24 @@ func revertUTXOs(tx *bolt.Tx, height int64) error {
 		if err := put(live, outpointKey(utxo.Outpoint()), utxo); err != nil {
 			return err
 		}
+	}
+
+	return nil
+}
+
+// checkIndexed fails when the state at the end of the block at height is not known.
+func checkIndexed(tx *bolt.Tx, height int64) error {
+	latest, err := latestPoint(tx)
+	if err != nil {
+		return err
+	}
+
+	if latest == nil || height > latest.Height {
+		return fmt.Errorf("%w: %d", indexer.ErrHeightNotConfirmed, height)
+	}
+
+	if first, _ := tx.Bucket(confirmedBlocksBucket).Cursor().First(); first == nil || height < keyHeight(first) {
+		return fmt.Errorf("%w: %d", indexer.ErrHeightNotIndexed, height)
 	}
 
 	return nil
