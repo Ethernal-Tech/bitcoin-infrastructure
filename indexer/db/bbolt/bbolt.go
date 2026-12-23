@@ -30,6 +30,10 @@ var (
 	revertedTxsBucket      = []byte("RevertedTxs")
 	confirmedFeeBucket     = []byte("ConfirmedFeeStats")
 	headFeeBucket          = []byte("HeadFeeStats")
+	runeOutpointsBucket    = []byte("RuneOutpoints")
+	spentRunesBucket       = []byte("SpentRuneOutpoints")
+	createdRunesBucket     = []byte("CreatedRuneOutpoints")
+	runeStatesBucket       = []byte("RuneStates")
 
 	defaultKey = []byte("default")
 	configKey  = []byte("config")
@@ -37,7 +41,7 @@ var (
 	allBuckets = [][]byte{
 		metaBucket, latestBlockPointBucket, confirmedBlocksBucket, blockHeightsBucket, txsBucket,
 		unprocessedTxsBucket, processedTxsBucket, utxosBucket, spentUTXOsBucket, createdUTXOsBucket, revertedTxsBucket,
-		confirmedFeeBucket, headFeeBucket,
+		confirmedFeeBucket, headFeeBucket, runeOutpointsBucket, spentRunesBucket, createdRunesBucket, runeStatesBucket,
 	}
 )
 
@@ -189,18 +193,8 @@ func (bd *BBoltDatabase) getUTXOs(address string, asOfHeight int64) ([]*indexer.
 	result := []*indexer.UTXO{}
 
 	err := bd.db.View(func(tx *bolt.Tx) error {
-		latest, err := latestPoint(tx)
-		if err != nil {
+		if err := checkIndexed(tx, asOfHeight); err != nil {
 			return err
-		}
-
-		if latest == nil || asOfHeight > latest.Height {
-			return fmt.Errorf("%w: %d", indexer.ErrHeightNotConfirmed, asOfHeight)
-		}
-
-		if first, _ := tx.Bucket(confirmedBlocksBucket).Cursor().First(); first == nil ||
-			asOfHeight < keyHeight(first) {
-			return fmt.Errorf("%w: %d", indexer.ErrHeightNotIndexed, asOfHeight)
 		}
 
 		type keyed struct {
@@ -419,6 +413,13 @@ func (bd *BBoltDatabase) ApplyConfirmedBlock(update *indexer.ConfirmedBlockUpdat
 				block.Height, block.Hash, latest.Height, latest.Hash)
 		}
 
+		// Before the transactions and outputs are stored, as it sets their runes.
+		if update.Rune != nil {
+			if err := applyRunes(tx, update); err != nil {
+				return err
+			}
+		}
+
 		// Outputs first, so an output spent later in the same block is stored and then spent.
 		creators := make(map[indexer.Hash]struct{}, len(update.Created))
 		created := make(map[indexer.Outpoint]struct{}, len(update.Created))
@@ -585,6 +586,10 @@ func (bd *BBoltDatabase) RevertTo(point indexer.BlockPoint) error {
 			return err
 		}
 
+		if err := revertRunes(tx, point.Height); err != nil {
+			return err
+		}
+
 		if err := deleteFeeStatsAbove(tx, confirmedFeeBucket, point.Height); err != nil {
 			return err
 		}
@@ -743,6 +748,24 @@ func revertUTXOs(tx *bolt.Tx, height int64) error {
 		if err := put(live, outpointKey(utxo.Outpoint()), utxo); err != nil {
 			return err
 		}
+	}
+
+	return nil
+}
+
+// checkIndexed fails when the state at the end of the block at height is not known.
+func checkIndexed(tx *bolt.Tx, height int64) error {
+	latest, err := latestPoint(tx)
+	if err != nil {
+		return err
+	}
+
+	if latest == nil || height > latest.Height {
+		return fmt.Errorf("%w: %d", indexer.ErrHeightNotConfirmed, height)
+	}
+
+	if first, _ := tx.Bucket(confirmedBlocksBucket).Cursor().First(); first == nil || height < keyHeight(first) {
+		return fmt.Errorf("%w: %d", indexer.ErrHeightNotIndexed, height)
 	}
 
 	return nil

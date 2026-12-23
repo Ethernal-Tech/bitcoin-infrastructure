@@ -3,6 +3,7 @@ package indexer
 import (
 	"errors"
 	"fmt"
+	"math"
 	"math/bits"
 	"slices"
 	"sync"
@@ -73,6 +74,9 @@ type BlockIndexerConfig struct {
 	// FeeStatsRetention is the number of confirmed blocks whose fee statistics are kept; at least
 	// FeeStatsLookback. Zero means DefaultFeeStatsRetention, or FeeStatsLookback when it is larger.
 	FeeStatsRetention uint64 `json:"feeStatsRetention"`
+	// Rune, when set, is a rune whose balances are followed from its etching on (see RuneDatabase,
+	// UTXO.Runes and Tx.Runes). It cannot be added to or changed for an existing database.
+	Rune *RuneTrackerConfig `json:"rune,omitempty"`
 }
 
 // MaxFeeStatsBlocks is the largest BlockIndexerConfig.FeeStatsLookback and FeeStatsRetention (about
@@ -130,6 +134,7 @@ type BlockIndexer struct {
 	params  *chaincfg.Params
 	depth   int
 	scripts map[string]struct{}
+	rune    *RuneRules // nil when no rune is tracked
 	db      Database
 	feeDB   FeeStatsDatabase // nil when db keeps no fee statistics
 	handler ConfirmedBlockHandler
@@ -253,7 +258,12 @@ func NewBlockIndexer(
 		scripts[string(script)] = struct{}{}
 	}
 
-	if err := db.CheckMeta(newMeta(config, scripts)); err != nil {
+	runeRules, err := newRuneRules(config, scripts, db)
+	if err != nil {
+		return nil, err
+	}
+
+	if err := db.CheckMeta(newMeta(config, scripts, runeRules)); err != nil {
 		return nil, err
 	}
 
@@ -273,13 +283,28 @@ func NewBlockIndexer(
 		params:    params,
 		depth:     int(config.ConfirmationBlockCount),
 		scripts:   scripts,
+		rune:      runeRules,
 		db:        db,
 		handler:   handler,
 		logger:    logger,
 	}, nil
 }
 
-func newMeta(config BlockIndexerConfig, scripts map[string]struct{}) Meta {
+func newMeta(config BlockIndexerConfig, scripts map[string]struct{}, runeRules *RuneRules) Meta {
+	meta := Meta{
+		SchemaVersion: SchemaVersion, Network: config.Network.String(), Scripts: encodeScripts(scripts),
+		StartHeight: config.StartHeight, ConfirmationBlockCount: config.ConfirmationBlockCount, StartHash: config.StartHash,
+	}
+
+	if runeRules != nil {
+		meta.Rune = runeRules.ID.String()
+		meta.RuneScripts = encodeScripts(runeRules.BridgingScripts)
+	}
+
+	return meta
+}
+
+func encodeScripts(scripts map[string]struct{}) []string {
 	encoded := make([]string, 0, len(scripts))
 
 	for script := range scripts {
@@ -288,10 +313,50 @@ func newMeta(config BlockIndexerConfig, scripts map[string]struct{}) Meta {
 
 	slices.Sort(encoded)
 
-	return Meta{
-		SchemaVersion: SchemaVersion, Network: config.Network.String(), Scripts: encoded, StartHeight: config.StartHeight,
-		ConfirmationBlockCount: config.ConfirmationBlockCount, StartHash: config.StartHash,
+	return encoded
+}
+
+// newRuneRules checks the rune of the config; it returns nil when there is none.
+func newRuneRules(config BlockIndexerConfig, scripts map[string]struct{}, db Database) (*RuneRules, error) {
+	if config.Rune == nil {
+		return nil, nil //nolint:nilnil // no rune is not an error
 	}
+
+	id := config.Rune.ID
+	if id.Block == 0 || id.Block > math.MaxInt64 {
+		return nil, fmt.Errorf("%w: rune id %s", ErrInvalidConfig, id)
+	}
+
+	if config.StartHeight > int64(id.Block) {
+		return nil, fmt.Errorf("%w: the start height %d is above the etching of the rune %s", ErrInvalidConfig,
+			config.StartHeight, id)
+	}
+
+	if _, ok := db.(RuneDatabase); !ok {
+		return nil, fmt.Errorf("%w: the database cannot track a rune", ErrInvalidConfig)
+	}
+
+	if len(config.Rune.BridgingAddresses) == 0 {
+		return nil, fmt.Errorf("%w: no bridging addresses for the rune", ErrInvalidConfig)
+	}
+
+	rules := &RuneRules{ID: id, BridgingScripts: make(map[string]struct{}, len(config.Rune.BridgingAddresses))}
+
+	for _, addr := range config.Rune.BridgingAddresses {
+		script, err := wallet.PkScriptFromAddress(addr, config.Network)
+		if err != nil {
+			return nil, fmt.Errorf("%w: %w", ErrInvalidConfig, err)
+		}
+
+		if _, ok := scripts[string(script)]; !ok {
+			return nil, fmt.Errorf("%w: the bridging address %s of the rune is not an address of interest",
+				ErrInvalidConfig, addr)
+		}
+
+		rules.BridgingScripts[string(script)] = struct{}{}
+	}
+
+	return rules, nil
 }
 
 // SetAlertFunc implements AlertReceiver. Call it before the syncer starts.
@@ -750,14 +815,40 @@ func (bi *BlockIndexer) confirm(
 
 	relevant, err := bi.db.ApplyConfirmedBlock(update)
 	if err != nil {
-		if errors.Is(err, ErrNotContiguous) || errors.Is(err, ErrStartHeightTooHigh) {
+		if errors.Is(err, ErrNotContiguous) || errors.Is(err, ErrStartHeightTooHigh) || errors.Is(err, ErrInvalidEtching) {
 			return nil, nil, errors.Join(ErrBlockIndexerFatal, err)
 		}
 
 		return nil, nil, fmt.Errorf("store block %s: %w", header.Point(), err)
 	}
 
+	bi.alertMisplacedRunes(relevant)
+
 	return update.Block, relevant, nil
+}
+
+// alertMisplacedRunes reports runes at an address of interest that is not a bridging address: the next
+// transaction that spends them has to send them to a bridging address.
+func (bi *BlockIndexer) alertMisplacedRunes(txs []*Tx) {
+	for _, tx := range txs {
+		if tx.Runes == nil {
+			continue
+		}
+
+		for _, out := range tx.Runes.Outputs {
+			script := tx.Outputs[out.Vout].PkScript
+			if !bi.isOfInterest(script) || bi.rune.isBridging(script) {
+				continue
+			}
+
+			err := fmt.Errorf("%w: %s of %s at %s:%d", ErrMisplacedRunes, out.Amount, bi.rune.ID, tx.TxID, out.Vout)
+			bi.logger.Error("Runes arrived at a wrong address", "error", err)
+
+			if bi.alert != nil {
+				bi.alert(err)
+			}
+		}
+	}
 }
 
 // confirmedStats returns the fee statistics of a block that is being confirmed: the ones computed
@@ -791,7 +882,8 @@ func (bi *BlockIndexer) buildUpdate(header BlockHeader, allTxs []*Tx) *Confirmed
 			Height: header.Height, Hash: header.Hash, PrevHash: header.PrevHash, Time: header.Time,
 			TxCount: uint32(len(allTxs)), //nolint:gosec // block sizes fit uint32
 		},
-		Txs: allTxs,
+		Txs:  allTxs,
+		Rune: bi.rune,
 	}
 
 	for _, tx := range allTxs {

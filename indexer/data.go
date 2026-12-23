@@ -6,6 +6,8 @@ import (
 	"fmt"
 
 	"github.com/btcsuite/btcd/chainhash/v2"
+
+	"github.com/Ethernal-Tech/bitcoin-infrastructure/runes"
 )
 
 var (
@@ -182,6 +184,9 @@ type Tx struct {
 	// which the provider checks against the block's BIP141 witness commitment; the prevout values
 	// behind Fee are the node's word.
 	VSize int64 `json:"vsize"`
+	// Runes is what the transaction does with the tracked rune (BlockIndexerConfig.Rune), nil when it
+	// has nothing to do with it.
+	Runes *TxRunes `json:"runes,omitempty"`
 }
 
 // Outpoint identifies an output of a transaction.
@@ -210,6 +215,9 @@ type UTXO struct {
 	// output returned for height H was unspent at H.
 	SpentHeight int64 `json:"spentHeight,omitempty"`
 	SpentBy     *Hash `json:"spentBy,omitempty"`
+	// Runes is the amount of the tracked rune (BlockIndexerConfig.Rune) that the output carries. A
+	// transaction that spends such an output has to say where the runes go.
+	Runes runes.Uint128 `json:"runes,omitzero"`
 }
 
 // Outpoint returns the outpoint of the UTXO.
@@ -240,6 +248,10 @@ type Meta struct {
 	StartHeight            int64  `json:"startHeight"`
 	ConfirmationBlockCount uint   `json:"confirmationBlockCount"`
 	StartHash              string `json:"startHash,omitempty"`
+	// Rune is the id of the tracked rune and RuneScripts are the bridging scripts it is expected at,
+	// sorted and hex encoded. Both are empty when no rune is tracked.
+	Rune        string   `json:"rune,omitempty"`
+	RuneScripts []string `json:"runeScripts,omitempty"`
 }
 
 // ConfirmedBlockUpdate is everything one confirmed block changes, applied in a single atomic
@@ -258,6 +270,9 @@ type ConfirmedBlockUpdate struct {
 	// the database fails the block with ErrStartHeightTooHigh for one that is neither in its
 	// UTXO set nor created in the block.
 	ClaimedInputs []Outpoint
+	// Rune is the rune whose balances the database follows, nil for none. The database sets Runes of
+	// the transactions and of the created outputs.
+	Rune *RuneRules
 	// FeeStats are the fee statistics of the block, stored with it; the BlockIndexer always sets
 	// them. When nil none are stored.
 	FeeStats *BlockFeeStats

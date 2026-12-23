@@ -169,3 +169,29 @@ func TestSpacedRune(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, all, parsed)
 }
+
+func TestTextEncoding(t *testing.T) {
+	t.Parallel()
+
+	for _, text := range []string{"0", "1", "18446744073709551616", "340282366920938463463374607431768211455"} {
+		var n Uint128
+
+		require.NoError(t, n.UnmarshalText([]byte(text)))
+
+		got, err := n.MarshalText()
+		require.NoError(t, err)
+		require.Equal(t, text, string(got))
+	}
+
+	for _, text := range []string{"", "-1", "+1", "1.0", "0x1", " 1", "340282366920938463463374607431768211456"} {
+		var n Uint128
+
+		require.Error(t, n.UnmarshalText([]byte(text)), text)
+	}
+
+	var id RuneID
+
+	require.NoError(t, id.UnmarshalText([]byte("840000:3")))
+	require.Equal(t, RuneID{Block: 840_000, Tx: 3}, id)
+	require.Error(t, id.UnmarshalText([]byte("840000")))
+}
