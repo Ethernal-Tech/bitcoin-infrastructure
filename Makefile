@@ -31,3 +31,9 @@ integration-test: check-go
 .PHONY: install-bitcoind
 install-bitcoind:
 	./scripts/install-bitcoind.sh "$(BITCOIN_BIN_DIR)"
+
+# Downloads the pinned ord release into $(BITCOIN_BIN_DIR). Set ORD_BINARY to the path it prints and the
+# integration tests also compare the rune balances with ord. Needs glibc 2.38 or newer.
+.PHONY: install-ord
+install-ord:
+	./scripts/install-ord.sh "$(BITCOIN_BIN_DIR)"

@@ -31,6 +31,11 @@ jobs:
           bin_dir="$(./scripts/install-bitcoind.sh "$RUNNER_TEMP/bitcoin" | tail -n 1)"
           echo "$bin_dir" >> "$GITHUB_PATH"
           echo "BITCOIND_BINARY=$bin_dir/bitcoind" >> "$GITHUB_ENV"
+      - name: Install ord (pinned SHA256)
+        run: |
+          set -o pipefail
+          ord="$(./scripts/install-ord.sh "$RUNNER_TEMP/ord" | tail -n 1)"
+          echo "ORD_BINARY=$ord" >> "$GITHUB_ENV"
       - name: Start bitcoind -regtest
         run: |
           datadir="$RUNNER_TEMP/regtest"

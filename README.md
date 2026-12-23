@@ -171,6 +171,7 @@ txs, _ := db.GetUnprocessedConfirmedTxs(0)
 | `make unit-test` | All tests without build tags, with `-race -shuffle=on` and a coverage profile. |
 | `make integration-test` | The tests tagged `integration` (names contain `Integration`), which need Bitcoin Core (see below). |
 | `make install-bitcoind` | Installs the pinned Bitcoin Core release into `.bin/` (see below). |
+| `make install-ord` | Installs the pinned `ord` release into `.bin/` (needs glibc 2.38 or newer). With `ORD_BINARY` set to the path it prints, the integration tests also compare the rune balances with `ord`. |
 
 ## Integration tests (regtest)
 
@@ -215,6 +216,6 @@ check.
 |---|---|
 | `lint.yml` | `golangci-lint` v2.15.0 |
 | `unit-test.yml` | `make unit-test` |
-| `regtest-integration.yml` | Installs the pinned Bitcoin Core with `scripts/install-bitcoind.sh`, starts `bitcoind -regtest`, runs `make integration-test` against it, and uploads `debug.log` on failure. |
+| `regtest-integration.yml` | Installs the pinned Bitcoin Core with `scripts/install-bitcoind.sh` and the pinned `ord` with `scripts/install-ord.sh`, starts `bitcoind -regtest`, runs `make integration-test` against it, and uploads `debug.log` on failure. |
 
 Actions are pinned by commit SHA.
