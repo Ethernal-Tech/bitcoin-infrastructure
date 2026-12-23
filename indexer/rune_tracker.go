@@ -15,6 +15,9 @@ var (
 	// configured rune id does not etch a rune that can be tracked: the id is wrong, the runestone is a
 	// cenotaph, there is no premine, or anyone can mint the rune.
 	ErrInvalidEtching = errors.New("the configured rune id is not the etching of a rune with a fixed supply")
+	// ErrEtchingReplaced is the cause of a fatal error, under any DeepReorgPolicy, when a reorg replaces
+	// the confirmed block of the etching: the rune has to be looked up in ord again.
+	ErrEtchingReplaced = errors.New("the block with the etching of the tracked rune was replaced")
 	// ErrMisplacedRunes is the cause of a non-fatal alert: the tracked rune arrived at an address of
 	// interest that is not a bridging address, as the fee address.
 	ErrMisplacedRunes = errors.New("runes arrived at an address that must not hold them")
@@ -22,7 +25,7 @@ var (
 
 // RuneTrackerConfig says which rune the indexer follows. It has to be a rune with a fixed supply: all
 // of it is premined and nobody can mint more. Whether the etching was accepted (the name was free and
-// committed to) is not checked, so take the id from ord.
+// committed to) is not checked, so take the id from ord, once the etching is too deep for a reorg.
 type RuneTrackerConfig struct {
 	// ID is the place of the etching. BlockIndexerConfig.StartHeight must not be above it.
 	ID runes.RuneID `json:"id"`
@@ -83,6 +86,9 @@ type RuneDatabase interface {
 	// GetRuneState returns the supply as of the end of the confirmed block asOfHeight. ErrNotFound is
 	// returned for a height before the etching; the errors for other heights are those of GetUTXOs.
 	GetRuneState(asOfHeight int64) (*RuneState, error)
+	// GetRuneStateAndUTXOs returns GetRuneState and GetUTXOs of the same chain: no block is stored or
+	// reverted between the two.
+	GetRuneStateAndUTXOs(asOfHeight int64) (*RuneState, []*UTXO, error)
 	// GetRuneOutpoints returns the outputs that carry the rune at the latest confirmed block, sorted
 	// as GetUTXOs.
 	GetRuneOutpoints() ([]*RuneOutpoint, error)
@@ -98,18 +104,8 @@ type RuneSupply struct {
 
 // GetRuneSupply returns the supply as of the end of the confirmed block asOfHeight. Runes at an address
 // of interest that is not in bridgingAddresses count as circulating.
-func GetRuneSupply(
-	db interface {
-		StorageHandler
-		RuneDatabase
-	}, bridgingAddresses []string, asOfHeight int64,
-) (*RuneSupply, error) {
-	state, err := db.GetRuneState(asOfHeight)
-	if err != nil {
-		return nil, err
-	}
-
-	utxos, err := db.GetUTXOs(asOfHeight)
+func GetRuneSupply(db RuneDatabase, bridgingAddresses []string, asOfHeight int64) (*RuneSupply, error) {
+	state, utxos, err := db.GetRuneStateAndUTXOs(asOfHeight)
 	if err != nil {
 		return nil, err
 	}
@@ -177,7 +173,7 @@ func (r *RuneRules) Apply(tx *Tx, inputs map[Outpoint]runes.Uint128) (*TxRunes, 
 
 	if effects.Etched != nil {
 		stone := allocation.Runestone
-		if stone == nil || stone.Etching == nil || stone.Etching.Terms != nil ||
+		if stone == nil || stone.Etching == nil || openToMints(stone.Etching.Terms) ||
 			stone.Etching.Premine == nil || stone.Etching.Premine.IsZero() {
 			return nil, runes.Uint128{}, fmt.Errorf("%w: %s is tx %s", ErrInvalidEtching, r.ID, tx.TxID)
 		}
@@ -200,6 +196,11 @@ func (r *RuneRules) Apply(tx *Tx, inputs map[Outpoint]runes.Uint128) (*TxRunes, 
 	return result, supply, nil
 }
 
+// openToMints tells if the terms allow a mint. Without a cap, or with a cap of 0, they allow none.
+func openToMints(terms *runes.Terms) bool {
+	return terms != nil && terms.Cap != nil && !terms.Cap.IsZero()
+}
+
 func (r *RuneRules) isBridging(script []byte) bool {
 	_, ok := r.BridgingScripts[string(script)]
 
@@ -219,13 +220,24 @@ func (r *RuneRules) foreignRunes(tx *Tx, stone *runes.Runestone) []runes.RuneID 
 	var result []runes.RuneID
 
 	for _, edict := range stone.Edicts {
-		if edict.ID == r.ID {
+		id := edict.ID
+
+		// 0:0 is the rune that the transaction itself etches
+		if id == (runes.RuneID{}) {
+			if stone.Etching == nil {
+				continue
+			}
+
+			id = runes.RuneID{Block: uint64(tx.Height), Tx: tx.Index} //nolint:gosec // heights are not negative
+		}
+
+		if id == r.ID {
 			continue
 		}
 
 		// the number of outputs means all of them
 		if int(edict.Output) == len(tx.Outputs) || r.isBridging(tx.Outputs[edict.Output].PkScript) {
-			result = append(result, edict.ID)
+			result = append(result, id)
 		}
 	}
 

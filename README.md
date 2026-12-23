@@ -116,7 +116,7 @@ txs, _ := db.GetUnprocessedConfirmedTxs(0)
 | `confirmationBlockCount` | 6 | Depth at which a block is confirmed (the tip has 1 confirmation). Accepted range 1..1000; on mainnet at least 6 unless `allowLowConfirmationsOnMainnet` is set. |
 | `addressesOfInterest` | required | Bridging and fee addresses. The database remembers them together with the network, `startHeight`, `startHash` and `confirmationBlockCount`, and refuses to open under other values (`ErrStoreMismatch`). |
 | `deepReorgPolicy` | `fatal` | `fatal` stops with `ErrBlockIndexerFatal` when the node replaces a confirmed block; `revert` removes the replaced blocks from the confirmed view and records their transactions (`GetRevertedTxs`). |
-| `rune` | unset | A rune to follow: `id` (`block:tx` of the etching, not below `startHeight`) and `bridgingAddresses` (the addresses of interest that hold it). It must have a fixed supply: premine only, no open mint. An existing database does not accept another value: reindex. |
+| `rune` | unset | A rune to follow: `id` (`block:tx` of the etching, not below `startHeight`) and `bridgingAddresses` (the addresses of interest that hold it). It must have a fixed supply: premine only, no open mint. Take the id from `ord` once the etching is too deep for a reorg. An existing database does not accept another value: reindex. |
 | `pollInterval` (syncer) | 5s | Time between polls of `getbestblockhash`. `NewZMQHashBlockTrigger("tcp://host:28332", logger)` (node started with `-zmqpubhashblock`) only cuts the wait short; polling stays the source of truth. |
 | `minTriggerInterval` (syncer) | 1s | Least time between the starts of two passes that a trigger starts. |
 | `prevoutFailureThreshold` (syncer) | 5 | Failed passes for want of prevouts at the same position (other errors in between do not reset the count) before `ErrPersistentPrevoutsUnavailable` is sent once on `syncer.AlertCh()` (not fatal: the syncer keeps retrying; `ErrorCh()` carries fatal errors only). |
@@ -127,7 +127,8 @@ txs, _ := db.GetUnprocessedConfirmedTxs(0)
   etching on, so the node has to serve full blocks back to `startHeight`. `UTXO.Runes` tells the coins with runes
   from plain ones, `Tx.Runes` says what a transaction really gave to each output (credit deposits from it, never
   from the edicts), and `GetRuneSupply` returns supply, burned, bridging and circulating amounts as of a height.
-  All of it is stored with the block and undone by a deep reorg.
+  All of it is stored with the block and undone by a deep reorg. A reorg that replaces the block of the etching
+  stops the indexer (`ErrEtchingReplaced`) under either `deepReorgPolicy`: look the rune up in `ord` again.
 - Runes at an address of interest that is not a bridging address (the fee address) raise `ErrMisplacedRunes` on
   `syncer.AlertCh()`; the next transaction that spends that coin has to send them to a bridging address.
 - Balances of other runes are not tracked. `Tx.Runes.ForeignRunes` lists the ones that an edict claims to send to

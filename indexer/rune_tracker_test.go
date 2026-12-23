@@ -439,7 +439,7 @@ func TestRuneTracker_InvalidEtching(t *testing.T) {
 		"no etching":           {},
 		"no premine":           {Etching: &runes.Etching{}},
 		"premine of 0":         {Etching: &runes.Etching{Premine: &runes.Uint128{}}},
-		"open to mints":        {Etching: &runes.Etching{Premine: premine, Terms: &runes.Terms{}}},
+		"open to mints":        {Etching: &runes.Etching{Premine: premine, Terms: &runes.Terms{Cap: ptrTo(runes.NewUint128(1))}}},
 		"cenotaph":             {Etching: &runes.Etching{Premine: premine}, Pointer: ptrTo(uint32(9))},
 	} {
 		t.Run(name, func(t *testing.T) {
@@ -463,6 +463,85 @@ func TestRuneTracker_InvalidEtching(t *testing.T) {
 			point, err := h.db.GetLatestConfirmedPoint()
 			require.NoError(t, err)
 			require.Nil(t, point, "the block is not stored")
+		})
+	}
+}
+
+// AD-1266: terms without a cap, or with a cap of 0, allow no mint, so the supply is fixed.
+func TestRuneTracker_TermsWithoutMints(t *testing.T) {
+	t.Parallel()
+
+	for name, terms := range map[string]*runes.Terms{
+		"no cap":   {Amount: ptrTo(runes.NewUint128(5))},
+		"cap of 0": {Amount: ptrTo(runes.NewUint128(5)), Cap: &runes.Uint128{}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+
+			h := newRuneHarness(t)
+			tx, _ := payTx(t, []coin{freshCoin(1_000)}, wire.NewTxOut(500, h.bridging), stoneOut(t, runes.Runestone{
+				Etching: &runes.Etching{Premine: ptrTo(runes.NewUint128(runeSupply)), Terms: terms},
+			}))
+			h.mine(tx)
+			h.requireSupply(1, 0, runeSupply)
+		})
+	}
+}
+
+// AD-1266: 0:0 in an edict is the rune that the transaction etches: the tracked one is not foreign,
+// another one is reported with its real id, and without an etching the edict does nothing.
+func TestRuneTracker_EdictOfTheEtchedRune(t *testing.T) {
+	t.Parallel()
+
+	h := newRuneHarness(t)
+	stone := runes.Runestone{
+		Etching: &runes.Etching{Premine: ptrTo(runes.NewUint128(runeSupply))},
+		Edicts:  []runes.Edict{edictOf(runes.RuneID{}, runeSupply, 0)},
+	}
+
+	tracked, _ := payTx(t, []coin{freshCoin(1_000)}, wire.NewTxOut(500, h.bridging), stoneOut(t, stone))
+	h.mine(tracked)
+	h.requireSupply(1, 0, runeSupply)
+	require.Equal(t, &indexer.TxRunes{Outputs: []indexer.RuneOutput{received(0, runeSupply)}}, h.txRunes(tracked.Txid))
+
+	other, _ := payTx(t, []coin{freshCoin(1_000)}, wire.NewTxOut(500, h.bridging), stoneOut(t, stone))
+	stone.Etching = nil
+	nothing, _ := payTx(t, []coin{freshCoin(1_000)}, wire.NewTxOut(500, h.bridging), stoneOut(t, stone))
+	h.mine(other, nothing)
+	h.requireSupply(2, 0, runeSupply)
+	require.Equal(t, &indexer.TxRunes{ForeignRunes: []runes.RuneID{{Block: 2, Tx: 1}}}, h.txRunes(other.Txid))
+	require.Nil(t, h.txRunes(nothing.Txid))
+}
+
+// AD-1266: a replacement of the etching may be one that ord rejects, so the indexer stops and keeps
+// what it has instead of following it.
+func TestRuneTracker_ReplacedEtchingIsFatal(t *testing.T) {
+	t.Parallel()
+
+	for _, policy := range []indexer.DeepReorgPolicy{indexer.DeepReorgFatal, indexer.DeepReorgRevert} {
+		t.Run(string(policy), func(t *testing.T) {
+			t.Parallel()
+
+			h := newRuneHarness(t)
+			h.config.DeepReorgPolicy = policy
+			h.open(dbPath(t))
+			h.etch()
+			h.mine()
+
+			latest := int64(2)
+
+			// down to the block of the etching is an ordinary deep reorg
+			if policy == indexer.DeepReorgRevert {
+				h.revert(1)
+
+				latest = 1
+			}
+
+			err := h.indexer.RollBackward(indexer.BlockPoint{Height: 0, Hash: h.chain.best[0]})
+			require.ErrorIs(t, err, indexer.ErrEtchingReplaced)
+			require.ErrorIs(t, err, indexer.ErrDeepReorg)
+			require.ErrorIs(t, err, indexer.ErrBlockIndexerFatal)
+			h.requireSupply(latest, 0, runeSupply)
 		})
 	}
 }

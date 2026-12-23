@@ -17,14 +17,7 @@ func (bd *BBoltDatabase) GetRuneState(asOfHeight int64) (*indexer.RuneState, err
 	var state *indexer.RuneState
 
 	err := bd.db.View(func(tx *bolt.Tx) (err error) {
-		if err := checkIndexed(tx, asOfHeight); err != nil {
-			return err
-		}
-
-		state, err = runeStateAt(tx, asOfHeight)
-		if err == nil && state == nil {
-			return fmt.Errorf("%w: the rune is not etched at %d", indexer.ErrNotFound, asOfHeight)
-		}
+		state, err = etchedStateAt(tx, asOfHeight)
 
 		return err
 	})
@@ -33,6 +26,29 @@ func (bd *BBoltDatabase) GetRuneState(asOfHeight int64) (*indexer.RuneState, err
 	}
 
 	return state, nil
+}
+
+// GetRuneStateAndUTXOs implements indexer.RuneDatabase.
+func (bd *BBoltDatabase) GetRuneStateAndUTXOs(asOfHeight int64) (*indexer.RuneState, []*indexer.UTXO, error) {
+	var (
+		state *indexer.RuneState
+		utxos []*indexer.UTXO
+	)
+
+	err := bd.db.View(func(tx *bolt.Tx) (err error) {
+		if state, err = etchedStateAt(tx, asOfHeight); err != nil {
+			return err
+		}
+
+		utxos, err = utxosAt(tx, "", asOfHeight)
+
+		return err
+	})
+	if err != nil {
+		return nil, nil, err
+	}
+
+	return state, utxos, nil
 }
 
 // GetRuneOutpoints implements indexer.RuneDatabase.
@@ -56,6 +72,20 @@ func (bd *BBoltDatabase) GetRuneOutpoints() ([]*indexer.RuneOutpoint, error) {
 	}
 
 	return result, nil
+}
+
+// etchedStateAt is runeStateAt for a confirmed height at which the rune has to be etched.
+func etchedStateAt(tx *bolt.Tx, height int64) (*indexer.RuneState, error) {
+	if err := checkIndexed(tx, height); err != nil {
+		return nil, err
+	}
+
+	state, err := runeStateAt(tx, height)
+	if err == nil && state == nil {
+		return nil, fmt.Errorf("%w: the rune is not etched at %d", indexer.ErrNotFound, height)
+	}
+
+	return state, err
 }
 
 // runeStateAt returns the state at the end of the block at height, nil before the etching. A row is
