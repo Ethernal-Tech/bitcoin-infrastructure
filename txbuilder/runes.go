@@ -132,14 +132,14 @@ func (p *RunesParams) selectInputs(
 		amounts[i] = r.Amount
 	}
 
-	need, needFits := sumRunes(amounts...)
-
-	amounts = amounts[:0]
-	for _, u := range reserved {
-		amounts = append(amounts, p.amount(u.OutPoint))
+	balances := make([]runes.Uint128, len(reserved))
+	for i, u := range reserved {
+		balances[i] = p.amount(u.OutPoint)
 	}
 
-	have, fits := sumRunes(amounts...)
+	need, needFits := sumRunes(amounts...)
+	have, fits := sumRunes(balances...)
+
 	if !needFits || !fits {
 		return nil, fmt.Errorf("%w: rune amounts overflow", ErrInvalidParams)
 	}

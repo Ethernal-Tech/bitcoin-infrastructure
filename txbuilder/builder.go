@@ -47,7 +47,10 @@ type Output struct {
 type Params struct {
 	// Candidates are the outputs that may be spent. Unconfirmed ones are used only when
 	// AllowUnconfirmed is set.
-	Candidates       []Input
+	Candidates []Input
+	// Required are inputs that are spent whatever their value, before the candidates. The caller answers
+	// for those that are unconfirmed.
+	Required         []Input
 	AllowUnconfirmed bool
 	// Outputs are the outputs the transaction must have, in order. Change, if any, follows them.
 	Outputs []Output
@@ -79,9 +82,9 @@ type Result struct {
 
 // Build chooses inputs for the outputs, adds a change output and fixes the fee.
 //
-// Inputs are taken largest first until the rest of the value covers the outputs and the fee of
-// a transaction with a change output. If the change would be below the dust threshold of
-// ChangeScript no change output is made and the difference goes to the fee (it is smaller
+// Required inputs are all spent. Then inputs are taken largest first until the rest of the value covers
+// the outputs and the fee of a transaction with a change output. If the change would be below the dust
+// threshold of ChangeScript no change output is made and the difference goes to the fee (it is smaller
 // than the dust threshold plus the fee of a change output). Fixed outputs below their dust
 // threshold are refused, so are fees that do not fit the inputs: nothing underflows.
 func Build(p Params) (*Result, error) {
@@ -112,7 +115,7 @@ func Build(p Params) (*Result, error) {
 		sum    int64
 	)
 
-	for _, c := range usable(p) {
+	for i, c := range append(slices.Clone(p.Required), usable(p)...) {
 		chosen = append(chosen, c)
 		sum += c.Utxo.Value
 
@@ -127,6 +130,10 @@ func Build(p Params) (*Result, error) {
 		sizeNoChange := sz.vsize(nil)
 		if sizeNoChange > MaxStandardVSize {
 			return nil, ErrTooLarge
+		}
+
+		if i+1 < len(p.Required) {
+			continue
 		}
 
 		sizeChange := sz.vsize(p.ChangeScript)
@@ -235,6 +242,16 @@ func validate(p Params) error {
 		}
 	}
 
+	required := make(map[wire.OutPoint]struct{}, len(p.Required))
+
+	for i, r := range p.Required {
+		if _, dup := required[r.Utxo.OutPoint]; dup || r.Utxo.Value < 0 || r.Utxo.Value > maxSatoshi {
+			return fmt.Errorf("required input %d: duplicate or invalid value %d", i, r.Utxo.Value)
+		}
+
+		required[r.Utxo.OutPoint] = struct{}{}
+	}
+
 	for i, c := range p.Candidates {
 		if c.Utxo.Value < 0 || c.Utxo.Value > maxSatoshi {
 			return fmt.Errorf("candidate %d: invalid value %d", i, c.Utxo.Value)
@@ -249,6 +266,10 @@ func validate(p Params) error {
 func usable(p Params) []Input {
 	seen := make(map[wire.OutPoint]struct{}, len(p.Candidates))
 	out := make([]Input, 0, len(p.Candidates))
+
+	for _, r := range p.Required {
+		seen[r.Utxo.OutPoint] = struct{}{}
+	}
 
 	for _, c := range p.Candidates {
 		if !c.Utxo.Confirmed && !p.AllowUnconfirmed {

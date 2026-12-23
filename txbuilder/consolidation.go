@@ -94,10 +94,10 @@ func buildConsolidation(p BatchParams, maxBridgingInputs int, withRunes bool) (*
 		}
 
 		runeCount, runeVSize, _ := runeOuts.size()
-
 		outputs := consolidationOutputs + runeCount
-		limit := min(maxInputs(p2trOutputVSize*2+runeVSize, outputs, len(feeIns)*cfg.feeWU, cfg.batchWU),
-			wallet.MaxWitnessSignatures)
+		limit := min(wallet.MaxWitnessSignatures,
+			maxInputs(p2trOutputVSize*2+runeVSize, outputs, len(feeIns)*cfg.feeWU, cfg.batchWU))
+
 		if maxBridgingInputs > 0 {
 			limit = min(limit, maxBridgingInputs)
 		}
