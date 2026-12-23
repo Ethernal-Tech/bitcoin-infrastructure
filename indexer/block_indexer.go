@@ -474,19 +474,19 @@ func (bi *BlockIndexer) RollBackward(point BlockPoint) error {
 		return bi.failDroppingHead(fatal("roll backward to %s, a block that is neither confirmed nor queued", point))
 	}
 
-	// The new chain replaces a confirmed block.
-	if bi.config.DeepReorgPolicy != DeepReorgRevert {
-		return bi.failDroppingHead(errors.Join(ErrBlockIndexerFatal,
-			fmt.Errorf("%w: chain continues from %s, below the latest confirmed %s", ErrDeepReorg, point, bi.latest)))
-	}
-
-	// The replacement of the etching may be one that ord does not accept, which is not checked here.
+	// The new chain replaces a confirmed block. The replacement of the etching may be one that ord does
+	// not accept, which is not checked here.
 	if bi.rune != nil {
 		etching := int64(bi.rune.ID.Block) //nolint:gosec // a rune id is a block height
 		if point.Height < etching && etching <= bi.latest.Height {
-			return bi.failDroppingHead(errors.Join(ErrBlockIndexerFatal,
+			return bi.failDroppingHead(errors.Join(ErrBlockIndexerFatal, ErrDeepReorg,
 				fmt.Errorf("%w: chain continues from %s, below the rune %s", ErrEtchingReplaced, point, bi.rune.ID)))
 		}
+	}
+
+	if bi.config.DeepReorgPolicy != DeepReorgRevert {
+		return bi.failDroppingHead(errors.Join(ErrBlockIndexerFatal,
+			fmt.Errorf("%w: chain continues from %s, below the latest confirmed %s", ErrDeepReorg, point, bi.latest)))
 	}
 
 	bi.logger.Warn("Deep reorg: reverting confirmed blocks", "to", point.String(), "latest", bi.latest.String())

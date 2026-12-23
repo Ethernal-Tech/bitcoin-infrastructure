@@ -518,18 +518,32 @@ func TestRuneTracker_EdictOfTheEtchedRune(t *testing.T) {
 func TestRuneTracker_ReplacedEtchingIsFatal(t *testing.T) {
 	t.Parallel()
 
-	h := newRuneHarness(t)
-	h.etch()
-	h.mine()
+	for _, policy := range []indexer.DeepReorgPolicy{indexer.DeepReorgFatal, indexer.DeepReorgRevert} {
+		t.Run(string(policy), func(t *testing.T) {
+			t.Parallel()
 
-	// down to the block of the etching is an ordinary deep reorg
-	h.revert(1)
-	h.requireSupply(1, 0, runeSupply)
+			h := newRuneHarness(t)
+			h.config.DeepReorgPolicy = policy
+			h.open(dbPath(t))
+			h.etch()
+			h.mine()
 
-	err := h.indexer.RollBackward(indexer.BlockPoint{Height: 0, Hash: h.chain.best[0]})
-	require.ErrorIs(t, err, indexer.ErrEtchingReplaced)
-	require.ErrorIs(t, err, indexer.ErrBlockIndexerFatal)
-	h.requireSupply(1, 0, runeSupply)
+			latest := int64(2)
+
+			// down to the block of the etching is an ordinary deep reorg
+			if policy == indexer.DeepReorgRevert {
+				h.revert(1)
+
+				latest = 1
+			}
+
+			err := h.indexer.RollBackward(indexer.BlockPoint{Height: 0, Hash: h.chain.best[0]})
+			require.ErrorIs(t, err, indexer.ErrEtchingReplaced)
+			require.ErrorIs(t, err, indexer.ErrDeepReorg)
+			require.ErrorIs(t, err, indexer.ErrBlockIndexerFatal)
+			h.requireSupply(latest, 0, runeSupply)
+		})
+	}
 }
 
 func TestRuneTracker_Config(t *testing.T) {
