@@ -333,7 +333,7 @@ func TestScriptRoundTrip(t *testing.T) {
 	for _, stone := range []Runestone{
 		{}, full, {Etching: &Etching{}}, {Etching: &Etching{Rune: &nine}},
 		{Edicts: make([]Edict, 18)}, {Edicts: make([]Edict, 19)}, {Edicts: make([]Edict, 63)},
-		{Edicts: make([]Edict, 64)}, {Edicts: make([]Edict, 16_383)},
+		{Edicts: make([]Edict, 64)}, {Edicts: make([]Edict, 16_383)}, {Edicts: make([]Edict, 16_384)},
 	} {
 		script, err := stone.Script()
 		require.NoError(t, err)
@@ -350,13 +350,12 @@ func TestScriptInvalid(t *testing.T) {
 	t.Parallel()
 
 	for name, stone := range map[string]Runestone{
-		"edict of 0:1":   {Edicts: []Edict{{ID: RuneID{0, 1}}}},
-		"mint of 0:1":    {Mint: &RuneID{0, 1}},
-		"divisibility":   {Etching: &Etching{Divisibility: ptr(uint8(MaxDivisibility + 1))}},
-		"spacers":        {Etching: &Etching{Spacers: ptr(uint32(MaxSpacers + 1))}},
-		"symbol":         {Etching: &Etching{Symbol: ptr(rune(0xd800))}},
-		"supply":         {Etching: &Etching{Premine: &maxUint128, Terms: &Terms{Cap: ptr(u(1)), Amount: ptr(u(1))}}},
-		"payload length": {Edicts: make([]Edict, 16_384)},
+		"edict of 0:1": {Edicts: []Edict{{ID: RuneID{0, 1}}}},
+		"mint of 0:1":  {Mint: &RuneID{0, 1}},
+		"divisibility": {Etching: &Etching{Divisibility: ptr(uint8(MaxDivisibility + 1))}},
+		"spacers":      {Etching: &Etching{Spacers: ptr(uint32(MaxSpacers + 1))}},
+		"symbol":       {Etching: &Etching{Symbol: ptr(rune(0xd800))}},
+		"supply":       {Etching: &Etching{Premine: &maxUint128, Terms: &Terms{Cap: ptr(u(1)), Amount: ptr(u(1))}}},
 	} {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()

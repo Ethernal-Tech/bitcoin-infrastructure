@@ -5,6 +5,7 @@ import (
 	"math/rand/v2"
 	"slices"
 	"testing"
+	"time"
 
 	"github.com/btcsuite/btcd/chainhash/v2"
 	"github.com/btcsuite/btcd/txscript/v2"
@@ -473,6 +474,36 @@ func TestSimulateManyEdictsToManyOutputs(t *testing.T) {
 	require.NoError(t, err)
 	require.Len(t, result.Runestone.Edicts, count)
 	require.Equal(t, u(count), result.Outputs[count][runeA])
+}
+
+// The same with a rune for each edict, and only one unit of each: nothing is left for most outputs.
+func TestSimulateManyRunesToManyOutputs(t *testing.T) {
+	t.Parallel()
+
+	const count = 50_000
+
+	var (
+		edicts   = make([]Edict, count)
+		balances = make(Balances, count)
+	)
+
+	for i := range edicts {
+		id := RuneID{uint64(i + 1), 0}
+		edicts[i] = Edict{ID: id, Amount: u(1), Output: count + 1}
+		balances[id] = u(1)
+	}
+
+	tx := txWith(mustScript(t, Runestone{Edicts: edicts}))
+	for range count {
+		tx.AddTxOut(wire.NewTxOut(0, spendable))
+	}
+
+	start := time.Now().UTC()
+	result, err := Simulate(tx, inputsWith(tx, balances), ChainEffects{})
+	require.NoError(t, err)
+	require.Less(t, time.Since(start), 10*time.Second, "a step for every pair of edict and output")
+	require.Equal(t, balances, result.Outputs[1])
+	require.Nil(t, result.Outputs[2])
 }
 
 func FuzzSimulate(f *testing.F) {

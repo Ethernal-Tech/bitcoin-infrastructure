@@ -203,7 +203,12 @@ func (a *allocator) apply(edict Edict) error {
 		return nil
 	}
 
+	// the first outputs use the balance up
 	for _, output := range a.spendable {
+		if a.unallocated[edict.ID].IsZero() {
+			break
+		}
+
 		if err := a.give(output, edict.ID, each); err != nil {
 			return err
 		}

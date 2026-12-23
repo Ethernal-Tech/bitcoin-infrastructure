@@ -135,7 +135,8 @@ func (r *Runestone) Script() ([]byte, error) {
 	case n <= math.MaxUint16:
 		script = binary.LittleEndian.AppendUint16(append(script, txscript.OP_PUSHDATA2), uint16(n))
 	default:
-		return nil, fmt.Errorf("%w: %d bytes", ErrInvalidRunestone, n)
+		//nolint:gosec // far more than a block can hold would be needed
+		script = binary.LittleEndian.AppendUint32(append(script, txscript.OP_PUSHDATA4), uint32(n))
 	}
 
 	return append(script, payload...), nil
