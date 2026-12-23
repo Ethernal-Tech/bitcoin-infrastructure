@@ -190,61 +190,70 @@ func (bd *BBoltDatabase) GetUTXOsByAddress(address string, asOfHeight int64) ([]
 }
 
 func (bd *BBoltDatabase) getUTXOs(address string, asOfHeight int64) ([]*indexer.UTXO, error) {
-	result := []*indexer.UTXO{}
+	var result []*indexer.UTXO
 
-	err := bd.db.View(func(tx *bolt.Tx) error {
+	err := bd.db.View(func(tx *bolt.Tx) (err error) {
 		if err := checkIndexed(tx, asOfHeight); err != nil {
 			return err
 		}
 
-		type keyed struct {
-			key  []byte
-			utxo *indexer.UTXO
-		}
+		result, err = utxosAt(tx, address, asOfHeight)
 
-		var found []keyed
-
-		keep := func(k, v []byte) error {
-			var utxo indexer.UTXO
-			if err := json.Unmarshal(v, &utxo); err != nil {
-				return fmt.Errorf("decode utxo: %w", err)
-			}
-
-			if utxo.Height > asOfHeight || (address != "" && utxo.Address != address) {
-				return nil
-			}
-
-			// Unspent as of asOfHeight, whatever happened to it later.
-			utxo.SpentHeight, utxo.SpentBy = 0, nil
-
-			found = append(found, keyed{key: outpointKey(utxo.Outpoint()), utxo: &utxo})
-
-			return nil
-		}
-
-		// The live set, plus what was spent after asOfHeight: only the rows of the spent history
-		// above it are read.
-		if err := tx.Bucket(utxosBucket).ForEach(keep); err != nil {
-			return err
-		}
-
-		spent := tx.Bucket(spentUTXOsBucket).Cursor()
-		for k, v := spent.Seek(heightKey(asOfHeight + 1)); k != nil; k, v = spent.Next() {
-			if err := keep(k, v); err != nil {
-				return err
-			}
-		}
-
-		sort.Slice(found, func(a, b int) bool { return bytes.Compare(found[a].key, found[b].key) < 0 })
-
-		for _, f := range found {
-			result = append(result, f.utxo)
-		}
-
-		return nil
+		return err
 	})
 	if err != nil {
 		return nil, err
+	}
+
+	return result, nil
+}
+
+// utxosAt returns the outputs that were unspent at the end of the block at asOfHeight, of all
+// addresses when address is empty.
+func utxosAt(tx *bolt.Tx, address string, asOfHeight int64) ([]*indexer.UTXO, error) {
+	type keyed struct {
+		key  []byte
+		utxo *indexer.UTXO
+	}
+
+	var found []keyed
+
+	keep := func(_, v []byte) error {
+		var utxo indexer.UTXO
+		if err := json.Unmarshal(v, &utxo); err != nil {
+			return fmt.Errorf("decode utxo: %w", err)
+		}
+
+		if utxo.Height > asOfHeight || (address != "" && utxo.Address != address) {
+			return nil
+		}
+
+		// Unspent as of asOfHeight, whatever happened to it later.
+		utxo.SpentHeight, utxo.SpentBy = 0, nil
+
+		found = append(found, keyed{key: outpointKey(utxo.Outpoint()), utxo: &utxo})
+
+		return nil
+	}
+
+	// The live set, plus what was spent after asOfHeight: only the rows of the spent history
+	// above it are read.
+	if err := tx.Bucket(utxosBucket).ForEach(keep); err != nil {
+		return nil, err
+	}
+
+	spent := tx.Bucket(spentUTXOsBucket).Cursor()
+	for k, v := spent.Seek(heightKey(asOfHeight + 1)); k != nil; k, v = spent.Next() {
+		if err := keep(k, v); err != nil {
+			return nil, err
+		}
+	}
+
+	sort.Slice(found, func(a, b int) bool { return bytes.Compare(found[a].key, found[b].key) < 0 })
+
+	result := make([]*indexer.UTXO, 0, len(found))
+	for _, f := range found {
+		result = append(result, f.utxo)
 	}
 
 	return result, nil
