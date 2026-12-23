@@ -614,6 +614,7 @@ func (c *config) assemble(
 	}
 
 	batch.Tx.AddTxOut(wire.NewTxOut(0, BatchTagScript(c.BatchID)))
+	batch.Runes = c.Runes.atInputs(batch.Tx)
 
 	// the draft pays no fee: the fee change is the whole pool less the anchor
 	vsize, _, err := batch.SignedVSize()

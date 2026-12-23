@@ -232,24 +232,23 @@ func BuildRunesConsolidation(p BatchParams, maxBridgingInputs int) (*wallet.Batc
 	return buildConsolidation(p, maxBridgingInputs, true)
 }
 
-// CheckRuneAllocation checks that a batch leaves the rune where it has to be, by running the allocation
-// over the balances of its inputs. A validator calls it before signing, with the balances of its own
-// indexer; BuildBatch calls it for every batch it returns.
+// CheckRuneAllocation checks that a batch pays the rune receivers of p and nobody else, from the balances
+// of p. A validator calls it before signing, with the balances of its own indexer; BuildBatch calls it for
+// every batch it returns.
 //
-// When an input carries the rune, the batch must have a runestone that is not a cenotaph, only has edicts
-// of this rune to single outputs that can hold it, and points to an output of the bridging address. Each
-// receiver must get exactly its amount in one output, the pointer output the rest, and every other
-// output, the anchor and the other changes included, nothing. When no input carries the rune, the batch
-// must have no runestone, and no rune receivers. The cancel never has a runestone.
+// The batch must be valid (see wallet.Batch.Validate, which runs the allocation), have exactly the runes of
+// p at its inputs, and one edict per receiver, with its amount. The rest goes to the bridging address.
 func CheckRuneAllocation(b *wallet.Batch, p *RunesParams) error {
-	if p == nil || b == nil || b.Tx == nil || b.Bridge == nil || b.Fee == nil {
+	if p == nil || b == nil {
 		return fmt.Errorf("%w: no batch or no rune", ErrInvalidParams)
 	}
 
-	if b.Cancel != nil {
-		if stone, cenotaph := runes.Decipher(b.Cancel); stone != nil || cenotaph != nil {
-			return fmt.Errorf("%w: the cancel has a runestone", ErrRuneAllocation)
-		}
+	if err := b.Validate(); err != nil {
+		return fmt.Errorf("%w: %w", ErrRuneAllocation, err)
+	}
+
+	if !sameRunes(b.Runes, p.atInputs(b.Tx)) {
+		return fmt.Errorf("%w: the batch has other runes at its inputs", ErrRuneAllocation)
 	}
 
 	receivers, err := p.aggregate(b.Bridge.PkScript(), b.Fee.PkScript())
@@ -257,64 +256,28 @@ func CheckRuneAllocation(b *wallet.Batch, p *RunesParams) error {
 		return err
 	}
 
-	balances := make(map[wire.OutPoint]runes.Balances)
-
-	for _, in := range b.Tx.TxIn {
-		if amount := p.amount(in.PreviousOutPoint); !amount.IsZero() {
-			balances[in.PreviousOutPoint] = runes.Balances{p.ID: amount}
-		}
+	var edicts []runes.Edict
+	if stone, _ := runes.Decipher(b.Tx); stone != nil {
+		edicts = stone.Edicts
 	}
 
-	stone, cenotaph := runes.Decipher(b.Tx)
-
-	switch {
-	case cenotaph != nil:
-		return fmt.Errorf("%w: the runestone is a cenotaph (%s)", ErrRuneAllocation, cenotaph.Flaw)
-	case len(balances) == 0 && stone != nil:
-		return fmt.Errorf("%w: a runestone without runes in the inputs", ErrRuneAllocation)
-	case len(balances) == 0 && len(receivers) > 0:
-		return fmt.Errorf("%w: rune receivers without runes in the inputs", ErrRuneAllocation)
-	case len(balances) == 0:
-		return nil
-	case stone == nil:
-		return fmt.Errorf("%w: an input carries runes and there is no runestone", ErrRuneAllocation)
-	}
-
-	if err := checkRunestone(b, p.ID, stone); err != nil {
-		return err
-	}
-
-	allocation, err := runes.Simulate(b.Tx, balances, runes.ChainEffects{})
-	if err != nil {
-		return fmt.Errorf("%w: %w", ErrRuneAllocation, err)
-	}
-
-	if len(allocation.Burned) > 0 {
-		return fmt.Errorf("%w: runes are burned", ErrRuneAllocation)
-	}
-
-	// each output with runes, apart from the pointer, has to be the only one of its receiver
-	for vout, balance := range allocation.Outputs {
-		amount := balance[p.ID]
-		if amount.IsZero() || vout == int(*stone.Pointer) {
-			continue
-		}
-
+	// Validate has made sure that every output with an edict gets the amount of it
+	for _, edict := range edicts {
 		i := slices.IndexFunc(receivers, func(r RuneReceiver) bool {
-			return bytes.Equal(r.PkScript, b.Tx.TxOut[vout].PkScript)
+			return bytes.Equal(r.PkScript, b.Tx.TxOut[edict.Output].PkScript)
 		})
 		if i < 0 {
-			return fmt.Errorf("%w: output %d gets %s and is not a receiver", ErrRuneAllocation, vout, amount)
+			return fmt.Errorf("%w: output %d gets %s and is not a receiver", ErrRuneAllocation, edict.Output, edict.Amount)
 		}
 
-		if receivers[i].Amount != amount {
-			return fmt.Errorf("%w: output %d gets %s instead of %s", ErrRuneAllocation, vout, amount, receivers[i].Amount)
+		if receivers[i].Amount != edict.Amount {
+			return fmt.Errorf("%w: output %d gets %s instead of %s", ErrRuneAllocation, edict.Output, edict.Amount,
+				receivers[i].Amount)
 		}
 
 		receivers = slices.Delete(receivers, i, i+1)
 	}
 
-	// nothing is burned, so with the receivers right the pointer output has the rest
 	if len(receivers) > 0 {
 		return fmt.Errorf("%w: %d receivers get nothing", ErrRuneAllocation, len(receivers))
 	}
@@ -322,28 +285,31 @@ func CheckRuneAllocation(b *wallet.Batch, p *RunesParams) error {
 	return nil
 }
 
-// checkRunestone checks the claims of a runestone that is not a cenotaph.
-func checkRunestone(b *wallet.Batch, id runes.RuneID, stone *runes.Runestone) error {
-	if stone.Etching != nil || stone.Mint != nil {
-		return fmt.Errorf("%w: the runestone etches or mints", ErrRuneAllocation)
+// atInputs returns the runes at the inputs of a transaction for the record of the batch, nil for none.
+func (p *RunesParams) atInputs(tx *wire.MsgTx) *wallet.BatchRunes {
+	if p == nil {
+		return nil
 	}
 
-	if stone.Pointer == nil || !bytes.Equal(b.Tx.TxOut[*stone.Pointer].PkScript, b.Bridge.PkScript()) {
-		return fmt.Errorf("%w: the pointer is not an output of the bridging address", ErrRuneAllocation)
+	amounts := make([]runes.Uint128, len(tx.TxIn))
+	found := false
+
+	for i, in := range tx.TxIn {
+		amounts[i] = p.amount(in.PreviousOutPoint)
+		found = found || !amounts[i].IsZero()
 	}
 
-	for i, edict := range stone.Edicts {
-		switch {
-		case edict.ID != id:
-			return fmt.Errorf("%w: edict %d is for the rune %s", ErrRuneAllocation, i, edict.ID)
-		case edict.Amount.IsZero():
-			return fmt.Errorf("%w: edict %d has no amount, which means all", ErrRuneAllocation, i)
-		case int(edict.Output) >= len(b.Tx.TxOut):
-			return fmt.Errorf("%w: edict %d is for all outputs", ErrRuneAllocation, i)
-		case IsOpReturn(b.Tx.TxOut[edict.Output].PkScript):
-			return fmt.Errorf("%w: edict %d is for an OP_RETURN output", ErrRuneAllocation, i)
-		}
+	if !found {
+		return nil
 	}
 
-	return nil
+	return &wallet.BatchRunes{ID: p.ID, Amounts: amounts}
+}
+
+func sameRunes(a, b *wallet.BatchRunes) bool {
+	if a == nil || b == nil {
+		return a == b
+	}
+
+	return a.ID == b.ID && slices.Equal(a.Amounts, b.Amounts)
 }
