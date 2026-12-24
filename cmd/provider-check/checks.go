@@ -287,10 +287,10 @@ func (c *checker) checkMempool(ctx context.Context) {
 			return "", err
 		}
 
-		// Without a block to take a transaction from: only a node with a finished index says for an unknown
-		// one "No such mempool or blockchain transaction".
+		// Without a block to take a transaction from: a node without a finished index answers
+		// ErrTxIndexRequired for an unknown one.
 		_, err := c.client.GetTx(ctx, randomHash())
-		if errors.Is(err, provider.ErrNotFound) && strings.Contains(err.Error(), "or blockchain transaction") {
+		if errors.Is(err, provider.ErrNotFound) {
 			return "has the index, not tried with a transaction", nil
 		}
 

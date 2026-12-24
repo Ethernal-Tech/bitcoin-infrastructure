@@ -40,7 +40,7 @@ var (
 	// (a stale block after a reorg).
 	ErrNotOnBestChain = errors.New("block is not on the best chain")
 	// ErrTxIndexRequired means the node cannot look up a confirmed transaction by txid because
-	// it runs without -txindex; run bitcoind with -txindex=1 for GetTx and GetTxStatus.
+	// it runs without -txindex or still builds that index; run bitcoind with -txindex=1 for GetTx and GetTxStatus.
 	ErrTxIndexRequired = errors.New("node needs -txindex to look up confirmed transactions")
 	// ErrInvalidResponse means the backend answered with data that is inconsistent or out of
 	// range: a block that does not hash to its id, a transaction that is not the one asked
@@ -117,7 +117,8 @@ func (e *RPCError) Unwrap() error {
 
 // classify sets the sentinel the error unwraps to.
 func (e *RPCError) classify() {
-	e.needsTxIndex = e.Code == rpcCodeInvalidAddressOrKey && strings.Contains(e.Message, "-txindex")
+	e.needsTxIndex = e.Code == rpcCodeInvalidAddressOrKey && (strings.Contains(e.Message, "-txindex") ||
+		strings.Contains(e.Message, "in the process of being indexed"))
 
 	switch {
 	case e.Code == rpcCodeAlreadyInChain:
