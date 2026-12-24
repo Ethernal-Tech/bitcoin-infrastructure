@@ -289,7 +289,7 @@ func (c *checker) checkMempool(ctx context.Context) {
 
 		// Without a block to take a transaction from: a node says for an unknown one that it has no index.
 		_, err := c.client.GetTx(ctx, randomHash())
-		if errors.Is(err, provider.ErrNotFound) {
+		if errors.Is(err, provider.ErrNotFound) && !strings.Contains(err.Error(), "being indexed") {
 			return "has the index, not tried with a transaction", nil
 		}
 

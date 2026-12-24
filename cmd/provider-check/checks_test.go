@@ -87,6 +87,41 @@ func TestRunRefusedCallsAndSecretURL(t *testing.T) {
 	require.NotContains(t, out.String(), " ok ")
 }
 
+// Core answers so while it builds the index: confirmed transactions cannot be looked up yet.
+func TestTxIndexStillBuilding(t *testing.T) {
+	message := "No such mempool transaction. Blockchain transactions are still in the process of being indexed"
+
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var req struct {
+			ID json.RawMessage `json:"id"`
+		}
+
+		_ = json.NewDecoder(r.Body).Decode(&req)
+
+		w.WriteHeader(http.StatusInternalServerError)
+		_ = json.NewEncoder(w).Encode(map[string]any{"id": req.ID, "error": map[string]any{"code": -5, "message": message}})
+	}))
+	defer server.Close()
+
+	client, err := provider.NewBitcoindClient(provider.BitcoindConfig{
+		URL: server.URL, Network: "regtest", Retry: provider.RetryConfig{RetryCount: 1},
+	})
+	require.NoError(t, err)
+
+	c := &checker{client: client}
+	c.checkMempool(t.Context())
+
+	for _, r := range c.results {
+		if r.call == "getrawtransaction (txindex)" {
+			require.ErrorIs(t, r.err, provider.ErrNotFound)
+
+			return
+		}
+	}
+
+	t.Fatal("the index was not checked")
+}
+
 // A reason inside a result is not an error of the client, so the client has not scrubbed it.
 func TestRunSecretInResult(t *testing.T) {
 	const key = "s3cr3t-api-key"
