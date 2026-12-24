@@ -313,10 +313,10 @@ func newScrubber(u *url.URL, extra ...string) *strings.Replacer {
 	}
 
 	if u.User != nil {
-		addPlain(u.User.Username())
-
-		if password, ok := u.User.Password(); ok {
-			addPlain(password)
+		// the HTTP client sends the userinfo as basic auth, also without a password
+		password, _ := u.User.Password()
+		for _, secret := range credentialSecrets(u.User.Username(), password) {
+			addPlain(secret)
 		}
 	}
 

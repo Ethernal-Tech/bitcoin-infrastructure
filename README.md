@@ -19,11 +19,10 @@ Module: `github.com/Ethernal-Tech/bitcoin-infrastructure`, Go 1.27.3.
 | `txbuilder/` | Unsigned transaction construction: input selection (largest first), outputs, change with explicit dust handling, fee from the estimated signed size and a sat/vB rate (`Build`, the deposit and generic transfer builder). The deterministic payout builders return byte-identical results for the same inputs on every validator: `BuildBatch` (the TRUC payout batch `b` and its pre-signed, time-locked `cancel_b` as one `wallet.Batch`: receivers aggregated per script and sorted, bridging change (never a remainder below dust: the bridging address loses exactly the receivers plus the fee receivers), one fee change, P2A anchor of 240 sat, `SKYB` tag; fee `ceil(exact vsize x base rate x 1.20)` in integer sat/kvB paid only from the fee inputs, which are added up to `MaxFeeUtxoCount` until they cover `b` and `cancel_b`, else `ErrFeePoolInsufficient`; Cardano-style greedy coin selection with consolidation padding, an effective value check and the computed TRUC input cap `MaxInputsPerBatch`), `BuildCancel` (`cancel_b`: b's fee inputs back to the fee address, enters the mempool once the tip reaches the signing height + `CancelAfterBlocks` (6) and is mined one block later at the earliest, fee `max(ceil(1.75 x base x vsize), min relay fee x vsize, fee(b) + ceil(incremental x vsize))`, `SKYC` tag), `ValidateOutput` (the standardness and dust rule of every receiver: P2PKH, P2SH, P2WPKH, P2WSH, P2TR or a future witness version, at or above 546 / 540 / 294 / 330 / 330 sat; the oracle reuses it), `BuildChild` (the relayer's CPFP boost through the P2A anchor, at most 1,000 vB, to a target package feerate, with a fee cap, sibling eviction and package replacement fees; `ReplacedFee` adds up b and all its mempool descendants for the cancel package) and `NewPackage` (parent and child for `submitpackage`). `BatchParams.Runes` adds payouts of the bridged rune; `CheckRuneAllocation` is what a validator runs on such a batch before signing. |
 | `runes/` | The Runes protocol with the code of `ord` as the reference: runestones (`Decipher` returns the runestone or the cenotaph of a transaction, `Runestone.Script` / `OutputSize` encode one), rune ids and names, and `Simulate`, which returns the runes each output of a transaction receives and those it burns, given the runes of its inputs. Whether an etching or a mint succeeds depends on the chain, so the caller passes that in (`ChainEffects`). |
 | `etching/`, `cmd/etch` | Creates the bridged rune once: a commit to its name, then the reveal with the whole supply at the bridging address. `Check` runs the rules of `ord` on the finished reveal. The usage of the command is in `cmd/etch/main.go`; it sends nothing without `-broadcast`. |
+| `cmd/provider-check` | Checks whether a node or a hosted provider can serve a validator or the relayer. |
 | `cmd/` | Command-line tools. |
 | `testutil/regtest` | Integration test helper: start, attach to and stop a regtest bitcoind, mine blocks, fund addresses. |
 | `gorules/` | ruleguard rules run by the linter (no `0777` file modes, no `panic`, `time.Now()` must be UTC). |
-
-`cmd` holds only its package documentation so far; its code is added by later tasks.
 
 ### SKY deposit note (v1)
 
@@ -82,6 +81,21 @@ limit), `ErrTooManyOutputs`, `ErrBridgingChangeDust`, `ErrFeeTooHigh` (boost abo
   `allowInsecureHttp` to opt in. Prefer `https`, with `tls.caFile` for a private CA.
 - Redirects are not followed; configure the final URL.
 - `GetTx` and `GetTxStatus` of `BitcoindClient` need the node to run with `-txindex=1`.
+
+### Checking a node or a hosted provider
+
+`cmd/provider-check` makes every call the bridge makes against one endpoint and tells whether it can serve a role:
+
+```sh
+echo '{"url": "https://...", "network": "testnet4"}' > node.json   # a provider.BitcoindConfig; keep it out of git
+go run ./cmd/provider-check -config node.json -role validator -start-height 150000 -blocks 100
+go run ./cmd/provider-check -config node.json -role relayer
+```
+
+- `validator` is what every validator needs. `relayer` also needs `-txindex=1`, `scantxoutset`, `submitpackage` and the
+  mempool policy of Core 29 or newer.
+- `-blocks` fetches that many blocks in a row, like the indexer after downtime; use it to find the rate limit of a plan.
+- Nothing is broadcast. The exit code is 1 when a call the role needs does not work.
 
 ### Fee statistics notes
 

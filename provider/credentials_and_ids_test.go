@@ -2,6 +2,7 @@ package provider_test
 
 import (
 	"context"
+	"encoding/base64"
 	"errors"
 	"io"
 	"net/http"
@@ -532,4 +533,17 @@ func TestBitcoindBroadcastNeedsCorrelatedRejection(t *testing.T) {
 			require.Zero(t, txid)
 		})
 	}
+}
+
+// Userinfo in the URL is sent as a basic-auth token, which an endpoint can echo as well.
+func TestBitcoindScrubURLUserinfo(t *testing.T) {
+	t.Parallel()
+
+	client, err := provider.NewBitcoindClient(provider.BitcoindConfig{
+		Network: "regtest", URL: "https://alice-user:hunter2@node.example",
+	})
+	require.NoError(t, err)
+
+	token := base64.StdEncoding.EncodeToString([]byte("alice-user:hunter2"))
+	require.Equal(t, "seen Basic [redacted] of [redacted]", client.Scrub("seen Basic "+token+" of alice-user"))
 }
