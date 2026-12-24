@@ -25,7 +25,7 @@ import (
 type role int
 
 const (
-	roleIndexer role = 1 << iota
+	roleValidator role = 1 << iota
 	roleRelayer
 
 	// optional marks a check that no role fails on today.
@@ -78,7 +78,15 @@ type checker struct {
 func (c *checker) check(call string, needed role, f func() (string, error)) {
 	start := time.Now().UTC()
 	detail, err := f()
-	c.results = append(c.results, result{call: call, needed: needed, took: time.Since(start), detail: detail, err: err})
+	took := time.Since(start)
+
+	if err != nil && !errors.Is(err, errSkipped) {
+		detail = strings.TrimPrefix(detail+"; "+err.Error(), "; ")
+	}
+
+	// the detail can hold what the endpoint wrote
+	detail = printable(c.client.Scrub(detail))
+	c.results = append(c.results, result{call: call, needed: needed, took: took, detail: detail, err: err})
 }
 
 func (c *checker) run(ctx context.Context) {
@@ -97,7 +105,7 @@ func (c *checker) version(ctx context.Context) (string, error) {
 		return "", err
 	}
 
-	detail := fmt.Sprintf("%d %s", version, printable(name))
+	detail := fmt.Sprintf("%d %s", version, name)
 	if version < minVersion {
 		return detail, fmt.Errorf("%w: the relayer needs %d or newer", errWrongNode, minVersion)
 	}
@@ -106,7 +114,7 @@ func (c *checker) version(ctx context.Context) (string, error) {
 }
 
 func (c *checker) checkChain(ctx context.Context) {
-	c.check("getblockhash", roleIndexer|roleRelayer, func() (string, error) {
+	c.check("getblockhash", roleValidator|roleRelayer, func() (string, error) {
 		params, err := c.network.Params()
 		if err != nil {
 			return "", err
@@ -126,7 +134,7 @@ func (c *checker) checkChain(ctx context.Context) {
 
 	var best *chainhash.Hash
 
-	c.check("getbestblockhash", roleIndexer|roleRelayer, func() (string, error) {
+	c.check("getbestblockhash", roleValidator|roleRelayer, func() (string, error) {
 		hash, err := c.client.GetBestBlockHash(ctx)
 		if err != nil {
 			return "", err
@@ -137,7 +145,7 @@ func (c *checker) checkChain(ctx context.Context) {
 		return "", nil
 	})
 
-	c.check("getblockheader", roleIndexer|roleRelayer, func() (string, error) {
+	c.check("getblockheader", roleValidator|roleRelayer, func() (string, error) {
 		if best == nil {
 			return "", errNoData
 		}
@@ -153,7 +161,7 @@ func (c *checker) checkChain(ctx context.Context) {
 			time.Since(time.Unix(header.Time, 0)).Truncate(time.Second)), nil
 	})
 
-	c.check("getblock 3 (tip)", roleIndexer, func() (string, error) {
+	c.check("getblock 3 (tip)", roleValidator, func() (string, error) {
 		if c.tip == nil {
 			return "", errNoData
 		}
@@ -168,8 +176,8 @@ func (c *checker) checkChain(ctx context.Context) {
 		return fmt.Sprintf("%d transactions", len(block.Txs)), nil
 	})
 
-	c.check("getblock 3 (history)", roleIndexer, func() (string, error) { return c.history(ctx) })
-	c.check("getblock 3 (catch-up)", roleIndexer, func() (string, error) { return c.catchUp(ctx) })
+	c.check("getblock 3 (history)", roleValidator, func() (string, error) { return c.history(ctx) })
+	c.check("getblock 3 (catch-up)", roleValidator, func() (string, error) { return c.catchUp(ctx) })
 }
 
 func (c *checker) blockAt(ctx context.Context, height int64) error {
@@ -219,11 +227,11 @@ func (c *checker) history(ctx context.Context) (string, error) {
 
 // catchUp fetches the newest blocks one after another, as the indexer does after downtime.
 func (c *checker) catchUp(ctx context.Context) (string, error) {
-	if c.block == nil {
+	if c.block == nil || c.startHeight > c.tip.Height {
 		return "", errNoData
 	}
 
-	start, first := time.Now().UTC(), max(c.tip.Height-int64(c.blocks)+1, 0)
+	start, first := time.Now().UTC(), max(c.tip.Height-int64(c.blocks)+1, c.startHeight)
 
 	for height := first; height <= c.tip.Height; height++ {
 		if err := c.blockAt(ctx, height); err != nil {
@@ -262,7 +270,8 @@ func (c *checker) checkMempool(ctx context.Context) {
 		return "", err
 	})
 
-	c.check("getrawtransaction (mempool)", roleIndexer|roleRelayer, func() (string, error) {
+	// a validator looks up deposits that are not in a block yet
+	c.check("getrawtransaction (mempool)", roleValidator|roleRelayer, func() (string, error) {
 		_, err := c.client.GetTx(ctx, c.mempoolTxID())
 		if errors.Is(err, provider.ErrNotFound) || errors.Is(err, provider.ErrTxIndexRequired) {
 			return "works, but found no transaction to show", nil
@@ -272,11 +281,17 @@ func (c *checker) checkMempool(ctx context.Context) {
 	})
 
 	c.check("getrawtransaction (txindex)", roleRelayer, func() (string, error) {
-		if c.block == nil || len(c.block.Txs) == 0 {
-			return "", errNoData
+		if c.block != nil && len(c.block.Txs) > 0 {
+			_, err := c.client.GetTx(ctx, c.block.Txs[0].Txid)
+
+			return "", err
 		}
 
-		_, err := c.client.GetTx(ctx, c.block.Txs[0].Txid)
+		// Without a block to take a transaction from: a node says for an unknown one that it has no index.
+		_, err := c.client.GetTx(ctx, randomHash())
+		if errors.Is(err, provider.ErrNotFound) {
+			return "has the index, not tried with a transaction", nil
+		}
 
 		return "", err
 	})
@@ -461,12 +476,7 @@ func report(out io.Writer, results []result, want role) bool {
 			failed = append(failed, r.call)
 		}
 
-		detail := r.detail
-		if r.err != nil && !errors.Is(r.err, errSkipped) {
-			detail = strings.TrimPrefix(detail+"; "+printable(r.err.Error()), "; ")
-		}
-
-		fmt.Fprintf(table, "%s\t%s\t%s\t%s\n", r.call, status, r.took.Round(time.Millisecond), detail)
+		fmt.Fprintf(table, "%s\t%s\t%s\t%s\n", r.call, status, r.took.Round(time.Millisecond), r.detail)
 	}
 
 	_ = table.Flush()

@@ -88,11 +88,11 @@ limit), `ErrTooManyOutputs`, `ErrBridgingChangeDust`, `ErrFeeTooHigh` (boost abo
 
 ```sh
 echo '{"url": "https://...", "network": "testnet4"}' > node.json   # a provider.BitcoindConfig; keep it out of git
-go run ./cmd/provider-check -config node.json -role indexer -start-height 150000 -blocks 100
+go run ./cmd/provider-check -config node.json -role validator -start-height 150000 -blocks 100
 go run ./cmd/provider-check -config node.json -role relayer
 ```
 
-- `indexer` is what every validator needs. `relayer` also needs `-txindex=1`, `scantxoutset`, `submitpackage` and the
+- `validator` is what every validator needs. `relayer` also needs `-txindex=1`, `scantxoutset`, `submitpackage` and the
   mempool policy of Core 29 or newer.
 - `-blocks` fetches that many blocks in a row, like the indexer after downtime; use it to find the rate limit of a plan.
 - Nothing is broadcast. The exit code is 1 when a call the role needs does not work.

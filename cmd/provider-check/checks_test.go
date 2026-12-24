@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"net/http"
@@ -10,6 +11,7 @@ import (
 	"path/filepath"
 	"testing"
 
+	"github.com/btcsuite/btcd/wire/v2"
 	"github.com/stretchr/testify/require"
 
 	"github.com/Ethernal-Tech/bitcoin-infrastructure/provider"
@@ -29,20 +31,20 @@ func writeConfig(t *testing.T, cfg map[string]any) string {
 
 func TestReportByRole(t *testing.T) {
 	results := []result{
-		{call: "getblock", needed: roleIndexer},
+		{call: "getblock", needed: roleValidator},
 		{call: "submitpackage", needed: roleRelayer, err: provider.ErrMethodNotFound},
 		{call: "getnetworkinfo", needed: optional, err: provider.ErrMethodNotFound},
 	}
 
 	var out bytes.Buffer
 
-	require.True(t, report(&out, results, roleIndexer))
+	require.True(t, report(&out, results, roleValidator))
 	require.NotContains(t, out.String(), "submitpackage")
 	require.Contains(t, out.String(), "no (optional)")
 
 	out.Reset()
 
-	require.False(t, report(&out, results, roleIndexer|roleRelayer))
+	require.False(t, report(&out, results, roleValidator|roleRelayer))
 	require.Contains(t, out.String(), "NOT usable, failed or not checked: submitpackage")
 
 	// a skipped check is not a passed one
@@ -83,6 +85,43 @@ func TestRunRefusedCallsAndSecretURL(t *testing.T) {
 	require.NotContains(t, out.String()+err.Error(), key)
 	require.Contains(t, out.String(), "403")
 	require.NotContains(t, out.String(), " ok ")
+}
+
+// A reason inside a result is not an error of the client, so the client has not scrubbed it.
+func TestRunSecretInResult(t *testing.T) {
+	const key = "s3cr3t-api-key"
+
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var req struct {
+			ID     json.RawMessage `json:"id"`
+			Method string          `json:"method"`
+			Params [][]string      `json:"params"`
+		}
+
+		_ = json.NewDecoder(r.Body).Decode(&req)
+
+		result := any(map[string]any{"version": 1, "subversion": r.URL.Path})
+
+		if req.Method == "testmempoolaccept" {
+			raw, _ := hex.DecodeString(req.Params[0][0])
+
+			var tx wire.MsgTx
+
+			_ = tx.Deserialize(bytes.NewReader(raw))
+			result = []any{map[string]any{"txid": tx.TxID(), "allowed": false, "reject-reason": "ask " + r.URL.Path}}
+		}
+
+		_ = json.NewEncoder(w).Encode(map[string]any{"id": req.ID, "result": result})
+	}))
+	defer server.Close()
+
+	path := writeConfig(t, map[string]any{"url": server.URL + "/" + key, "network": "testnet4"})
+
+	var out bytes.Buffer
+
+	require.ErrorIs(t, run(t.Context(), []string{"-config", path}, &out), errNotUsable)
+	require.Contains(t, out.String(), "transaction rejected: ask /[redacted]")
+	require.NotContains(t, out.String(), key)
 }
 
 func TestRunArguments(t *testing.T) {

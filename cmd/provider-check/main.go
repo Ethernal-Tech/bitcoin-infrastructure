@@ -1,11 +1,11 @@
 // Command provider-check tells whether a Bitcoin node, own or hosted, can serve a validator or the relayer.
 //
 //	provider-check -config node.json
-//	provider-check -config node.json -role indexer -start-height 150000 -blocks 100
+//	provider-check -config node.json -role validator -start-height 150000 -blocks 100
 //
 // It makes every call the bridge makes, through the same client, and prints one line per call. The exit
-// code is 1 when a call the role needs does not work. The roles are "indexer" (every validator),
-// "relayer" and "all" (the default).
+// code is 1 when a call the role needs does not work. The roles are "validator", "relayer"
+// and "all" (the default).
 //
 // Nothing is broadcast: the transactions it sends spend outputs that do not exist. A node refuses such a
 // transaction for its missing inputs only after its form passed the relay policy, so the answer tells
@@ -56,7 +56,7 @@ func run(ctx context.Context, args []string, out io.Writer) error {
 	flags := flag.NewFlagSet("provider-check", flag.ContinueOnError)
 	flags.SetOutput(out)
 	flags.StringVar(&configPath, "config", "", "config file")
-	flags.StringVar(&roleName, "role", "all", "what the endpoint is for: indexer, relayer or all")
+	flags.StringVar(&roleName, "role", "all", "what the endpoint is for: validator, relayer or all")
 	flags.Int64Var(&opts.startHeight, "start-height", 1, "first block the indexer needs")
 	flags.IntVar(&opts.blocks, "blocks", defaultBlocks, "blocks to fetch in a row to measure the speed of a catch-up")
 	flags.BoolVar(&opts.skipScan, "skip-scan", false, "do not run scantxoutset, which takes minutes on mainnet")
@@ -69,7 +69,9 @@ func run(ctx context.Context, args []string, out io.Writer) error {
 		return fmt.Errorf("unexpected argument %q", flags.Arg(0))
 	}
 
-	role, ok := map[string]role{"indexer": roleIndexer, "relayer": roleRelayer, "all": roleIndexer | roleRelayer}[roleName]
+	role, ok := map[string]role{
+		"validator": roleValidator, "relayer": roleRelayer, "all": roleValidator | roleRelayer,
+	}[roleName]
 	if !ok {
 		return fmt.Errorf("unknown role %q", roleName)
 	}

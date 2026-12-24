@@ -317,6 +317,17 @@ func (c *BitcoindClient) scrub(message, user, password string, hasCredentials bo
 	return message
 }
 
+// Scrub removes the credentials and the secret parts of the URL from a text the endpoint sent, such as
+// the reason in a MempoolAcceptResult, before it is shown. Errors of the client are scrubbed already.
+func (c *BitcoindClient) Scrub(text string) string {
+	user, password, ok, err := c.cfg.authorization()
+	if err != nil {
+		return redactedMarker // the credentials are not known, so they cannot be looked for
+	}
+
+	return c.scrub(text, user, password, ok)
+}
+
 // uncorrelatedError is the error for an RPC error without a request id. It wraps
 // ErrInvalidResponse and, on a status other than 200, an HTTPStatusError with that status alone
 // (no body, no rejection), so a 408, 429 or 5xx is retried but nothing in the text is

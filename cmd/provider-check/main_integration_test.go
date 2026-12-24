@@ -117,15 +117,31 @@ func TestIntegrationProviderCheckPrunedNode(t *testing.T) {
 
 	var out bytes.Buffer
 
-	require.ErrorIs(t, run(t.Context(), []string{"-config", path, "-role", "indexer"}, &out), errNotUsable)
+	require.ErrorIs(t, run(t.Context(), []string{"-config", path, "-role", "validator"}, &out), errNotUsable)
 	require.Contains(t, out.String(), "blocks from about 17 on")
-	require.NoError(t, run(t.Context(), []string{"-config", path, "-role", "indexer", "-start-height", "17"}, &out),
+	require.NoError(t, run(t.Context(), []string{"-config", path, "-role", "validator", "-start-height", "17", "-blocks", "1000"}, &out),
 		out.String())
 
 	out.Reset()
 
 	require.ErrorIs(t, run(t.Context(), []string{"-config", path, "-role", "relayer"}, &out), errNotUsable)
 	require.Contains(t, out.String(), "failed or not checked: getrawtransaction (txindex)\n")
+}
+
+// The relayer does not read blocks, so an endpoint that refuses them can still serve it.
+func TestIntegrationProviderCheckRelayerWithoutBlocks(t *testing.T) {
+	t.Parallel()
+
+	node := regtest.StartLocal(t)
+	node.Mine(t, 5)
+
+	cfg := nodeConfig(t, node)
+	cfg["url"] = prunedProxy(t, node, 6)
+
+	var out bytes.Buffer
+
+	require.NoError(t, run(t.Context(), []string{"-config", writeConfig(t, cfg), "-role", "relayer"}, &out), out.String())
+	require.Contains(t, out.String(), "has the index, not tried with a transaction")
 }
 
 func TestIntegrationProviderCheckOtherPolicy(t *testing.T) {
