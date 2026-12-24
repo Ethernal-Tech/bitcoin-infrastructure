@@ -197,6 +197,25 @@ type rawBlock struct {
 	} `json:"tx"`
 }
 
+// GetNodeVersion returns the version number of the node, such as 300100 for 30.1, and its name
+// (getnetworkinfo). A hosted provider may not offer the call or may answer with a name of its own.
+func (c *BitcoindClient) GetNodeVersion(ctx context.Context) (version int, name string, err error) {
+	var raw struct {
+		Version    int    `json:"version"`
+		Subversion string `json:"subversion"`
+	}
+
+	if err := c.call(ctx, "getnetworkinfo", &raw); err != nil {
+		return 0, "", err
+	}
+
+	if raw.Version <= 0 {
+		return 0, "", fmt.Errorf("getnetworkinfo: %w: version %d", ErrInvalidResponse, raw.Version)
+	}
+
+	return raw.Version, raw.Subversion, nil
+}
+
 // GetBestBlockHash returns the hash of the tip (getbestblockhash).
 func (c *BitcoindClient) GetBestBlockHash(ctx context.Context) (chainhash.Hash, error) {
 	var hexHash string
